@@ -8,7 +8,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -81,8 +81,55 @@ let currentRemotePin = CONFIGURED_PIN || (PIN_DEFAULT_SEEDED ? '123456' : '');
 
 const APP_DATA_DIR = process.env.ANTIGRAVITY_APP_DATA_DIR
   || path.join(os.homedir(), '.gemini', 'antigravity');
+const CLI_APP_DATA_DIR = process.env.ANTIGRAVITY_CLI_APP_DATA_DIR
+  || path.join(os.homedir(), '.gemini', 'antigravity-cli');
+const APP_DATA_DIRS = Array.from(
+  new Set([APP_DATA_DIR, CLI_APP_DATA_DIR].map((d) => path.resolve(d))),
+);
 const BRAIN_DIR = path.resolve(process.env.BRAIN_DIR || path.join(APP_DATA_DIR, 'brain'));
+const BRAIN_DIRS = Array.from(
+  new Set([BRAIN_DIR, ...APP_DATA_DIRS.map((d) => path.resolve(d, 'brain'))]),
+);
 const DAEMON_DIR = path.resolve(path.join(APP_DATA_DIR, 'daemon'));
+const DAEMON_DIRS = Array.from(
+  new Set([DAEMON_DIR, ...APP_DATA_DIRS.map((d) => path.resolve(d, 'daemon'))]),
+);
+
+let cachedAgyCliBin = undefined;
+function resolveAgyCliBinary() {
+  if (cachedAgyCliBin !== undefined) return cachedAgyCliBin;
+  const candidates = [
+    (process.env.AGY_BIN || '').trim(),
+    '/usr/local/bin/agy',
+    '/usr/bin/agy',
+    path.join(os.homedir(), '.local', 'bin', 'agy'),
+    path.join(CLI_APP_DATA_DIR, 'bin', process.platform === 'win32' ? 'agy.exe' : 'agy'),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) {
+        cachedAgyCliBin = c;
+        return cachedAgyCliBin;
+      }
+    } catch {}
+  }
+  try {
+    const out = execFileSync(
+      process.platform === 'win32' ? 'where.exe' : 'which',
+      ['agy'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 },
+    )
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find(Boolean);
+    if (out && fs.existsSync(out)) {
+      cachedAgyCliBin = out;
+      return cachedAgyCliBin;
+    }
+  } catch {}
+  cachedAgyCliBin = null;
+  return null;
+}
 
 const CONVERSATION_ID_RE = /^[0-9a-f-]{36}$/i;
 const VALID_HOLO_STATES = new Set(['idle', 'thinking', 'working', 'subagents', 'waiting_input', 'error', 'celebrate']);
@@ -533,8 +580,25 @@ function isSameOriginRequest(req) {
 function isValidConversationId(id) {
   if (typeof id !== 'string' || !CONVERSATION_ID_RE.test(id)) return false;
   if (id.includes('..')) return false;
-  const resolved = path.resolve(BRAIN_DIR, id);
-  return resolved.startsWith(BRAIN_DIR + path.sep);
+  return BRAIN_DIRS.every((dir) => path.resolve(dir, id).startsWith(dir + path.sep));
+}
+
+function resolveBrainConversationDir(id) {
+  if (!isValidConversationId(id)) return null;
+  for (const dir of BRAIN_DIRS) {
+    const candidate = path.resolve(dir, id);
+    if (!candidate.startsWith(dir + path.sep)) continue;
+    if (fs.existsSync(path.join(candidate, '.system_generated', 'logs', 'transcript.jsonl'))) {
+      return candidate;
+    }
+  }
+  for (const dir of BRAIN_DIRS) {
+    const candidate = path.resolve(dir, id);
+    if (candidate.startsWith(dir + path.sep) && fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return path.resolve(BRAIN_DIRS[0], id);
 }
 
 function sendJson(res, statusCode, payload, extraHeaders = {}) {
@@ -887,17 +951,24 @@ async function discoverLocalLsConfig(forceRefresh = false) {
     return cachedLsConfig;
   }
 
-  // 2. Auto-discover from ~/.gemini/antigravity/daemon/hub_*.json
+  // 2. Auto-discover from ~/.gemini/antigravity/daemon/hub_*.json AND ~/.gemini/antigravity-cli/daemon/hub_*.json
   try {
-    const files = await fsp.readdir(DAEMON_DIR);
     const hubFiles = [];
-    for (const f of files) {
-      if (!f.startsWith('hub_') || !f.endsWith('.json')) continue;
-      const fp = path.join(DAEMON_DIR, f);
+    for (const dDir of DAEMON_DIRS) {
+      let files = [];
       try {
-        const st = await fsp.stat(fp);
-        hubFiles.push({ fp, mtimeMs: st.mtimeMs });
-      } catch {}
+        files = await fsp.readdir(dDir);
+      } catch {
+        continue;
+      }
+      for (const f of files) {
+        if (!f.startsWith('hub_') || !f.endsWith('.json')) continue;
+        const fp = path.join(dDir, f);
+        try {
+          const st = await fsp.stat(fp);
+          hubFiles.push({ fp, mtimeMs: st.mtimeMs });
+        } catch {}
+      }
     }
     hubFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
@@ -997,14 +1068,16 @@ async function getLocalAgyPresence(forceHolo = false) {
     discoverLocalLsConfig(false),
     ROLE === 'hub' ? Promise.resolve({ holoOnline: false, holoState: null }) : getKemiHoloStatus(forceHolo),
   ]);
-  const hasBrainDir = fs.existsSync(BRAIN_DIR);
-  const hasAppData = fs.existsSync(APP_DATA_DIR);
+  const agyCliBin = resolveAgyCliBinary();
+  const hasAnyBrainDir = BRAIN_DIRS.some((d) => fs.existsSync(d));
+  const hasAnyAppData = APP_DATA_DIRS.some((d) => fs.existsSync(d));
+  const cliReady = Boolean(agyCliBin);
   return {
-    hasLocalAgy: Boolean(ls.available || hasBrainDir || hasAppData),
-    agyRunning: Boolean(ls.available),
-    lsConnected: Boolean(ls.available),
-    lsSource: ls.source,
-    lsAddress: ls.address || null,
+    hasLocalAgy: Boolean(ls.available || cliReady || hasAnyBrainDir || hasAnyAppData),
+    agyRunning: Boolean(ls.available || cliReady),
+    lsConnected: Boolean(ls.available || cliReady),
+    lsSource: ls.available ? ls.source : (cliReady ? 'agy_cli' : 'none'),
+    lsAddress: ls.address || (cliReady ? agyCliBin : null),
     holoOnline: Boolean(holo.holoOnline),
     holoState: holo.holoState || null,
     latestActivity: getFreshActivity(latestNodeHookActivity),
@@ -1083,8 +1156,8 @@ async function inspectBrainConversation(conversationId, maxMessages = 14, maxMsg
   if (!isValidConversationId(conversationId)) {
     return { exists: false, recentMessages: [] };
   }
-  const convDir = path.resolve(BRAIN_DIR, conversationId);
-  if (!convDir.startsWith(BRAIN_DIR + path.sep)) {
+  const convDir = resolveBrainConversationDir(conversationId);
+  if (!convDir) {
     return { exists: false, recentMessages: [] };
   }
   const transcriptPath = path.join(convDir, '.system_generated', 'logs', 'transcript.jsonl');
@@ -1176,18 +1249,31 @@ async function inspectBrainConversation(conversationId, maxMessages = 14, maxMsg
 
 async function scanBrainSessions(limit = 25) {
   try {
-    const entries = await fsp.readdir(BRAIN_DIR, { withFileTypes: true });
-    const dirs = [];
-    for (const ent of entries) {
-      if (!ent.isDirectory()) continue;
-      if (!isValidConversationId(ent.name)) continue;
-      const fullPath = path.resolve(BRAIN_DIR, ent.name);
+    const byId = new Map();
+    const cliBrainResolved = path.resolve(CLI_APP_DATA_DIR, 'brain');
+    for (const bDir of BRAIN_DIRS) {
+      let entries = [];
       try {
-        const transcriptPath = path.join(fullPath, '.system_generated', 'logs', 'transcript.jsonl');
-        const st = await fsp.stat(transcriptPath);
-        dirs.push({ id: ent.name, mtimeMs: st.mtimeMs });
-      } catch {}
+        entries = await fsp.readdir(bDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      const isCliBrain = path.resolve(bDir) === cliBrainResolved;
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        if (!isValidConversationId(ent.name)) continue;
+        const fullPath = path.resolve(bDir, ent.name);
+        try {
+          const transcriptPath = path.join(fullPath, '.system_generated', 'logs', 'transcript.jsonl');
+          const st = await fsp.stat(transcriptPath);
+          const prev = byId.get(ent.name);
+          if (!prev || st.mtimeMs >= prev.mtimeMs) {
+            byId.set(ent.name, { id: ent.name, mtimeMs: st.mtimeMs, isCliBrain });
+          }
+        } catch {}
+      }
     }
+    const dirs = Array.from(byId.values());
     dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
     const topDirs = dirs.slice(0, limit);
 
@@ -1195,6 +1281,8 @@ async function scanBrainSessions(limit = 25) {
     for (const d of topDirs) {
       const info = await inspectBrainConversation(d.id, 6);
       if (!info.exists) continue;
+      const baseTags = info.isSystemOnly ? ['agent'] : [];
+      if (d.isCliBrain && !baseTags.includes('cli')) baseTags.push('cli');
       sessions.push({
         id: d.id,
         title: info.title,
@@ -1204,8 +1292,8 @@ async function scanBrainSessions(limit = 25) {
         createTime: info.createTime,
         pinned: false,
         starred: false,
-        tags: info.isSystemOnly ? ['agent'] : [],
-        source: 'brain_fs',
+        tags: baseTags,
+        source: d.isCliBrain ? 'agy_cli' : 'brain_fs',
         deviceId: 'local',
         deviceName: DEVICE_NAME,
         recentMessages: info.recentMessages,
@@ -1325,6 +1413,16 @@ async function getLocalSessions() {
         };
       }),
     );
+    // Also merge any local antigravity-cli sessions not tracked by the IDE Language Server
+    const extraBrainSessions = await scanBrainSessions(20);
+    const seenIds = new Set(enriched.map((s) => s.id));
+    for (const extra of extraBrainSessions) {
+      if (!seenIds.has(extra.id)) {
+        enriched.push(extra);
+        seenIds.add(extra.id);
+      }
+    }
+    enriched.sort((a, b) => (Date.parse(b.updateTime || '') || 0) - (Date.parse(a.updateTime || '') || 0));
     const attached = attachLiveHookActivities(enriched);
     for (const s of attached) {
       if (s.subagentCount > 0 && s.liveActivity) {
@@ -1340,8 +1438,17 @@ async function getLocalSessions() {
   }
 
   const fallbackSessions = await scanBrainSessions(25);
-  const hasLocalAgy = fallbackSessions.length > 0 || fs.existsSync(BRAIN_DIR) || fs.existsSync(APP_DATA_DIR);
-  return { lsConnected: false, hasLocalAgy, sessions: attachLiveHookActivities(fallbackSessions) };
+  const agyCliBin = resolveAgyCliBinary();
+  const hasLocalAgy =
+    fallbackSessions.length > 0 ||
+    Boolean(agyCliBin) ||
+    BRAIN_DIRS.some((d) => fs.existsSync(d)) ||
+    APP_DATA_DIRS.some((d) => fs.existsSync(d));
+  return {
+    lsConnected: Boolean(agyCliBin),
+    hasLocalAgy,
+    sessions: attachLiveHookActivities(fallbackSessions),
+  };
 }
 
 async function getLocalSessionDetail(conversationId) {
@@ -1767,6 +1874,156 @@ const dynamicHubUrls = new Set(HUB_URLS);
 let heartbeatDebounceTimer = null;
 let lastHeartbeatAt = 0;
 
+function listExistingCliBrainIdsSync() {
+  const ids = new Set();
+  for (const bDir of BRAIN_DIRS) {
+    try {
+      for (const name of fs.readdirSync(bDir)) {
+        if (CONVERSATION_ID_RE.test(name)) ids.add(name);
+      }
+    } catch {}
+  }
+  return ids;
+}
+
+async function spawnAgyCliPrompt({ agyBin, text, mode, conversationId }) {
+  const beforeIds = mode === 'new_conversation' ? listExistingCliBrainIdsSync() : null;
+  const args =
+    mode === 'reply_conversation' && conversationId
+      ? ['-r', conversationId, '-p', text]
+      : ['-p', text];
+
+  let activeConvId = mode === 'reply_conversation' ? conversationId : '';
+  if (activeConvId) {
+    recordHookActivity({
+      conversationId: activeConvId,
+      state: 'thinking',
+      message: '收到会话内消息，AGY CLI 正在执行',
+      event: 'AgyCliReply',
+    });
+  } else {
+    recordHookActivity({
+      state: 'thinking',
+      message: '收到指令，AGY CLI 正在创建会话',
+      event: 'AgyCliDispatch',
+    });
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let stderrText = '';
+    let child;
+    try {
+      child = spawn(agyBin, args, {
+        cwd: os.homedir(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env },
+      });
+    } catch (err) {
+      resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+
+    if (child.stdout) {
+      child.stdout.on('data', () => {
+        // Consume stdout stream so pipe buffer never stalls long responses
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on('data', (chunk) => {
+        if (stderrText.length < 1024) stderrText += chunk.toString('utf8');
+      });
+    }
+
+    child.on('error', (err) => {
+      if (activeConvId) {
+        recordHookActivity({
+          conversationId: activeConvId,
+          state: 'error',
+          message: `AGY CLI 启动失败: ${err.message}`,
+          event: 'AgyCliError',
+        });
+      }
+      if (!settled) {
+        settled = true;
+        resolve({ ok: false, error: err.message });
+      }
+    });
+
+    child.on('close', (code) => {
+      if (!activeConvId && beforeIds) {
+        const afterIds = listExistingCliBrainIdsSync();
+        for (const id of afterIds) {
+          if (!beforeIds.has(id)) {
+            activeConvId = id;
+            break;
+          }
+        }
+      }
+      if (code === 0) {
+        recordHookActivity({
+          ...(activeConvId ? { conversationId: activeConvId } : {}),
+          state: 'celebrate',
+          message: 'AGY CLI 执行已完成',
+          event: 'AgyCliDone',
+        });
+        if (!settled) {
+          settled = true;
+          resolve({ ok: true, conversationId: activeConvId || undefined });
+        }
+      } else {
+        const errMsg = cleanSnippet(stderrText, 120) || `agy exited with code ${code}`;
+        recordHookActivity({
+          ...(activeConvId ? { conversationId: activeConvId } : {}),
+          state: 'error',
+          message: `AGY CLI 异常退出 (${code})`,
+          event: 'AgyCliError',
+        });
+        if (!settled) {
+          settled = true;
+          resolve({ ok: false, error: errMsg });
+        }
+      }
+      scheduleImmediateHeartbeat();
+    });
+
+    // Poll briefly (up to ~2.2s) to detect fast startup failure or newly created brain/<uuid> folder
+    let polls = 0;
+    const pollTimer = setInterval(() => {
+      polls += 1;
+      if (settled) {
+        clearInterval(pollTimer);
+        return;
+      }
+      if (!activeConvId && beforeIds) {
+        const nowIds = listExistingCliBrainIdsSync();
+        for (const id of nowIds) {
+          if (!beforeIds.has(id)) {
+            activeConvId = id;
+            recordHookActivity({
+              conversationId: activeConvId,
+              state: 'thinking',
+              message: 'AGY CLI 正在思考与执行',
+              event: 'AgyCliRunning',
+            });
+            clearInterval(pollTimer);
+            settled = true;
+            resolve({ ok: true, conversationId: activeConvId });
+            return;
+          }
+        }
+      }
+      if (polls >= (mode === 'reply_conversation' ? 6 : 14)) {
+        clearInterval(pollTimer);
+        if (!settled) {
+          settled = true;
+          resolve({ ok: true, conversationId: activeConvId || undefined });
+        }
+      }
+    }, 160);
+  });
+}
+
 async function executeLocalSendCommand(body) {
   const text = String(body.text || '').trim();
   if (!text) return { statusCode: 400, payload: { ok: false, error: '发送内容不能为空' } };
@@ -1816,6 +2073,51 @@ async function executeLocalSendCommand(body) {
         },
       };
     }
+
+    // Fallback to non-interactive Antigravity CLI (`agy -r <conversationId> -p <text>`) when installed locally!
+    const agyBin = resolveAgyCliBinary();
+    if (agyBin) {
+      const cliOut = await spawnAgyCliPrompt({
+        agyBin,
+        text,
+        mode: 'reply_conversation',
+        conversationId,
+      });
+      if (cliOut.ok) {
+        const kemiNotified = await notifyKemiHolo({
+          state: 'thinking',
+          type: 'mobile_prompt',
+          mode: 'reply_conversation',
+          deviceName: DEVICE_NAME,
+          conversationId,
+          message: cleanSnippet(text, 48),
+          text,
+          source: 'agy-cli-hub',
+          timestamp: new Date().toISOString(),
+        });
+        return {
+          statusCode: 200,
+          payload: {
+            ok: true,
+            delivered: 'agy_cli',
+            mode: 'reply_conversation',
+            lsConnected: true,
+            deviceName: DEVICE_NAME,
+            conversationId,
+            kemiNotified,
+            message: `已通过 ${DEVICE_NAME} Antigravity CLI 继续当前会话并派发指令`,
+          },
+        };
+      }
+      return {
+        statusCode: 502,
+        payload: {
+          ok: false,
+          error: `向 ${DEVICE_NAME} AGY CLI 会话发送消息失败 (${cliOut.error || 'CLI 执行异常'})`,
+        },
+      };
+    }
+
     return {
       statusCode: 502,
       payload: {
@@ -1868,6 +2170,42 @@ async function executeLocalSendCommand(body) {
           message: `已向 ${DEVICE_NAME} 创建 AGY 会话并派发指令${kemiNotified ? '（裸眼3D桌宠已同步联动）' : ''}`,
         },
       };
+    }
+
+    // Fallback to non-interactive Antigravity CLI (`agy -p <text>`) when installed locally!
+    const agyBin = resolveAgyCliBinary();
+    if (agyBin) {
+      const cliOut = await spawnAgyCliPrompt({
+        agyBin,
+        text,
+        mode: 'new_conversation',
+      });
+      if (cliOut.ok) {
+        const kemiNotified = await notifyKemiHolo({
+          state: 'thinking',
+          type: 'mobile_prompt',
+          mode: 'new_conversation',
+          deviceName: DEVICE_NAME,
+          conversationId: cliOut.conversationId,
+          title: title || cleanSnippet(text, 36),
+          message: cleanSnippet(text, 48),
+          text,
+          source: 'agy-cli-hub',
+          timestamp: new Date().toISOString(),
+        });
+        return {
+          statusCode: 200,
+          payload: {
+            ok: true,
+            delivered: 'agy_cli',
+            lsConnected: true,
+            deviceName: DEVICE_NAME,
+            ...(cliOut.conversationId ? { conversationId: cliOut.conversationId } : {}),
+            kemiNotified,
+            message: `已向 ${DEVICE_NAME} Antigravity CLI 创建新会话并派发指令`,
+          },
+        };
+      }
     }
   }
 
@@ -3010,7 +3348,9 @@ async function handleApi(req, res, urlObj) {
     if (!CONVERSATION_ID_RE.test(sessionId) || sessionId.includes('..')) {
       return sendJson(res, 400, { ok: false, error: '无效的会话 ID 格式 (需为 36 位 UUID)' });
     }
-    const targetDevice = urlObj.searchParams.get('device') || 'local';
+    const rawTargetDevice = urlObj.searchParams.get('device') || 'local';
+    const targetDevice =
+      rawTargetDevice === NODE_UID || rawTargetDevice === DEVICE_NAME ? 'local' : rawTargetDevice;
     const wantFresh = urlObj.searchParams.get('fresh') === '1';
 
     if (targetDevice !== 'local') {
@@ -3282,8 +3622,21 @@ async function handleApi(req, res, urlObj) {
     const characterName = body.characterName ? String(body.characterName).trim() : '';
     const tags = Array.isArray(body.tags) ? body.tags : undefined;
     let targetDevice = String(body.targetDevice || '').trim();
+    if (targetDevice === NODE_UID || targetDevice === DEVICE_NAME) {
+      targetDevice = 'local';
+    }
 
     const localPresence = await getLocalAgyPresence(false);
+    if (!targetDevice && mode === 'reply_conversation' && conversationId) {
+      const localConvExists = BRAIN_DIRS.some((d) => fs.existsSync(path.resolve(d, conversationId)));
+      if (!localConvExists) {
+        const peers = await getCombinedPeerNodes();
+        const owner = peers.find(
+          (p) => Array.isArray(p.pushedSessions) && p.pushedSessions.some((s) => s.id === conversationId),
+        );
+        if (owner) targetDevice = owner.id;
+      }
+    }
     if ((!targetDevice || targetDevice === 'local') && ROLE === 'hub' && !localPresence.hasLocalAgy) {
       const peers = await getCombinedPeerNodes();
       const sessionOwner = conversationId
