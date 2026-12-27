@@ -75,6 +75,43 @@ export interface ChangeRemoteHubPinResult {
   message: string;
 }
 
+export interface RemoteHubProbeResult {
+  ok: boolean;
+  configured: boolean;
+  hubReachable: boolean;
+  authValid: boolean;
+  hubUrl: string;
+  nodeCount: number;
+  sessionCount: number;
+  localLsConnected: boolean;
+  pluginInstalled: boolean;
+  localNodeAgentRunning: boolean;
+  topologyMode: 'desktop_only' | 'web_only' | 'tri_link';
+  selectedWebModelSlug?: string;
+  message: string;
+}
+
+export interface GoOnlineHubResult {
+  ok: boolean;
+  mode?: string;
+  sessionCount?: number;
+  hubRegistered?: boolean;
+  hubUrl?: string | null;
+  message: string;
+}
+
+export interface SyncStageToWebHubResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface SyncModelToWebHubResult {
+  ok: boolean;
+  slug?: string;
+  modelName?: string;
+  message: string;
+}
+
 export type ActorRole = 'main' | 'subagent';
 
 export type AgentCompletionFeedbackMode = 'both' | 'sound_only' | 'motion_only' | 'off';
@@ -380,6 +417,8 @@ export interface AppSettings {
   hubUrl: string;
   /** Custom PIN key for Remote Hub & Node Agent auth (4..64 printable ASCII chars, default '123456') */
   hubPin: string;
+  /** Automatically push Desktop stage lighting/spectrum/background/trail adjustments to configured Web Hub (default true) */
+  syncStageToWebHub?: boolean;
   /** Persisted custom dragged/resized floating window bounds keyed by display ID */
   windowBoundsByDisplay?: Record<string, WindowBounds>;
   /** Preferred 3D render mode when displayed fullscreen on Companion 1 (default 'swizzle') */
@@ -702,6 +741,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   agyExecutablePath: '',
   hubUrl: '',
   hubPin: '123456',
+  syncStageToWebHub: true,
   windowBoundsByDisplay: {},
   preferred3dRenderMode: 'swizzle',
   force2dDisplayRenderMode: null,
@@ -829,6 +869,11 @@ export interface KemiElectronAPI {
   discoverAgyExecutables(): Promise<AgyExecutableDiscovery>;
   selectCustomAgyExecutable(): Promise<{ ok: boolean; path?: string; message?: string }>;
   changeRemoteHubPin(payload: ChangeRemoteHubPinPayload): Promise<ChangeRemoteHubPinResult>;
+  probeRemoteHubStatus(payload?: { hubUrl?: string; hubPin?: string }): Promise<RemoteHubProbeResult>;
+  goOnlineToWebHub(): Promise<GoOnlineHubResult>;
+  openRemoteHubInBrowser(hubUrl?: string): Promise<{ ok: boolean; url?: string; message: string }>;
+  syncStageToWebHubNow(): Promise<SyncStageToWebHubResult>;
+  syncModelToWebHubNow(): Promise<SyncModelToWebHubResult>;
   onSettingsChanged(cb: (settings: AppSettings) => void): () => void;
   onPetStateChanged(cb: (state: PetRuntimeState) => void): () => void;
   onDisplaysChanged(cb: (displays: DisplayInfo[]) => void): () => void;

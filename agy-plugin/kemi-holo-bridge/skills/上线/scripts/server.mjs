@@ -107,22 +107,22 @@ function getDynamicClusterAuth() {
   const shared = loadSharedClusterConfig();
   const saved = loadPersistedRuntimeEnv();
   const pin = String(
-    process.env.REMOTE_PIN ||
-      process.env.PIN ||
-      shared.pin ||
+    shared.pin ||
       saved.REMOTE_PIN ||
+      process.env.REMOTE_PIN ||
+      process.env.PIN ||
       CLUSTER_CFG.pin ||
       '123456'
   ).trim();
   const clusterToken = String(
-    process.env.CLUSTER_TOKEN ||
-      shared.clusterToken ||
+    shared.clusterToken ||
       saved.CLUSTER_TOKEN ||
+      process.env.CLUSTER_TOKEN ||
       CLUSTER_CFG.clusterToken ||
       ''
   ).trim();
   const hubUrls = String(
-    process.env.HUB_URL || shared.hubUrl || saved.HUB_URL || CLUSTER_CFG.hubUrl || ''
+    shared.hubUrl || saved.HUB_URL || process.env.HUB_URL || CLUSTER_CFG.hubUrl || ''
   )
     .split(',')
     .map((s) => s.trim().replace(/\/+$/, ''))

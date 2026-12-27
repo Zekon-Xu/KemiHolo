@@ -85,6 +85,7 @@ flowchart LR
 | :--- | :--- |
 | **`KemiHolo-1.0.0-portable.exe`** | Windows 免安装单文件便携版全息桌宠与控制台（双击即运行，托盘常驻） |
 | **`AGY-Holo-Hub-Plugin.zip`** | Antigravity 纯中文桥接插件包（含生命周期 Hooks、MCP 服务与 `/上线` 斜杠技能） |
+| **`KemiHolo-Web-Hub-v1.0.0.zip`** | 网页端 WebGL2 3D 全息语音中枢独立一键部署包（内置流萤 3.0 PMX + 15 组 60FPS VRMA 动捕 + Windows/Linux/Docker 一键脚本，零 npm 依赖） |
 
 安装 AGY 插件（二选一）：
 1. 打开 `KemiHolo-1.0.0-portable.exe` 控制台 -> 点击 **「🚀 一键安装 AGY 插件」**；
@@ -93,22 +94,57 @@ flowchart LR
    powershell -ExecutionPolicy Bypass -File .\install-plugin.ps1
    ```
 
+### 🔗 三种灵活部署拓扑（按需任选 · 互相解耦又无缝协同）
+
+1. **模式 A · 纯桌面端直连 (`AGY 客户端 ↔ KemiHolo.exe`)**：无需部署任何远端服务器（0 远端请求），本机安装 `KemiHolo` 与 `AGY 插件` 即可享受裸眼 3D / 2D 手办伴侣、实时活跃 Subagents 星灵环绕、剩余额度看板与快问语音对话。
+2. **模式 B · 纯网页中枢直连 (`AGY 客户端 ↔ WebGL2 3D 网页中枢`)**：无需打开桌面端 `.exe`（例如无显卡办公机、远程开发机或 Mac/Linux 节点），任意电脑 AGY 输入 **`/上线`** 即可接入网页中枢，在手机 PWA 或浏览器享受完整 3D 流萤舞台、多设备会话监控与语音派单。
+3. **模式 C · 三端全联动 (`AGY 客户端 ↔ KemiHolo.exe ↔ WebGL2 3D 网页中枢`)**：三者同时启用时，AGY 同时与本机桌面端及远端网页中枢保持稳定双向连接；**桌面端控制台还支持实时联动控制网页端**（一键测试/打开网页中枢、一键将本机 AGY 上线、调整桌面灯光/频谱/背景/粒子拖尾时自动同步到网页端舞台，以及一键将桌面当前 3D 角色同步至网页端）。
+
 ---
 
-## 🌐 部署手机 / 网页 WebGL2 语音多端中枢（可选）
+## 🌐 网页端 3D 全息语音中枢 · 一键本地部署指南
 
-在局域网常驻主机、Linux 服务器或 NAS 上运行 [`mobile-remote/`](./mobile-remote/README.md)（仅需 Node.js 18+，**零外部 npm 依赖**）：
+[`mobile-remote/`](./mobile-remote/README.md) 采用 **100% 零外部 npm 依赖**纯原生 Node.js 架构，开箱内置 **流萤 3.0 (`.pmx`)** 与 **15 组 60FPS `.vrma` / `.vmd` 动作库**，单一端口 `19541` 自动完成 HTTPS/HTTP 智能分流（默认初始 PIN：**`123456`**，网页与桌面端均可一键热修改并持久化于 `data/hub-auth.json`）。
+
+### 方式一：Linux / Debian / Ubuntu 一行命令自动部署（`systemd` 开机自启 · 推荐）
+
+在任意 Debian / Ubuntu / Rocky / CentOS 服务器或迷你主机终端执行以下**一行命令**（自动检测并安装 Node.js 20 LTS 与 OpenSSL、自动拉取最新 Release 独立包、注册 `kemi-holo-hub.service` 开机自启并保留 `/opt/kemi-holo-hub/data` 持久化数据）：
 
 ```bash
-cd mobile-remote
-ROLE=hub HOST=0.0.0.0 PORT=19541 REMOTE_PIN=123456 node server.mjs
+curl -fsSL https://raw.githubusercontent.com/Zekon-Xu/KemiHolo/main/mobile-remote/deploy-linux-hub.sh | sudo bash
 ```
 
-1. **手机或浏览器访问**：打开 `https://<your-hub-host>:19541`（首次自签证书点「高级 -> 继续前往」，可添加到手机主屏幕作为全屏 PWA 使用），输入初始默认 PIN **`123456`** 解锁 3D 舞台；
-2. **桌面端绑定与一键改 PIN**：打开 `KemiHolo` 控制台 -> **「⚡ Antigravity (AGY) 联动插件」** -> **「🌐 远端语音中枢与自定义 PIN 密钥」**：
-   - 填入 `https://<your-hub-host>:19541` 与当前 PIN `123456`，点击 **「💾 仅保存本机连接配置」**；
-   - 如需升级为专属强口令，直接输入新的 **4~64 位英文+数字+符号密钥**，点击 **「🔐 同步修改远端中枢 PIN」**，即可一键同步修改远端服务器、本机桌宠与 AGY 插件！
-3. **多设备一键上线**：在任意电脑的 Antigravity 对话框输入 **`/上线`**，即可在手机端实时监控该电脑的所有会话、活跃 Subagents 进度并随时语音派单。
+> 支持自定义端口、初始 PIN 或安装目录：
+> ```bash
+> curl -fsSL https://raw.githubusercontent.com/Zekon-Xu/KemiHolo/main/mobile-remote/deploy-linux-hub.sh | sudo bash -s -- --port 19541 --pin 123456 --dir /opt/kemi-holo-hub
+> ```
+> 若已离线下载并解压 `KemiHolo-Web-Hub-v1.0.0.zip`，也可直接进入解压目录执行 `sudo bash deploy-linux-hub.sh`（自动离线复制，无需重复下载）。
+
+### 方式二：Windows 免安装压缩包双击一键启动
+
+1. 确保电脑已安装 [Node.js 18+ (推荐 22 LTS)](https://nodejs.org/)；
+2. 下载并解压 Release 中的 [**`KemiHolo-Web-Hub-v1.0.0.zip`**](https://github.com/Zekon-Xu/KemiHolo/releases/download/v1.0.0/KemiHolo-Web-Hub-v1.0.0.zip)；
+3. 直接双击运行文件夹内的 **`一键启动网页中枢.bat`** —— 自动生成自签 HTTPS 证书、创建 `data/` 持久化目录、打印所有局域网手机访问地址 `https://<LAN-IP>:19541` 并自动在浏览器打开 3D 舞台！
+
+### 方式三：群晖 Synology / 飞牛 fnOS / Unraid / Docker 一键部署
+
+解压 `KemiHolo-Web-Hub-v1.0.0.zip`（或进入仓库 `mobile-remote/` 目录），一行命令后台常驻启动：
+
+```bash
+cd mobile-remote   # 若使用独立压缩包则为 cd KemiHolo-Web-Hub-v1.0.0
+docker compose up -d
+```
+
+- 容器内持久化卷自动映射至当前目录 `./data:/app/data`（自定义 PIN `hub-auth.json`、上传的 `.pmx`/`.vrm` 模型、自定义壁纸与 HTTPS 证书重启/升级永不丢失）。
+
+### 📱 手机接入与三端联动步骤
+
+1. **手机或浏览器访问**：打开终端输出的 `https://<中枢局域网IP>:19541`（首次自签证书点「高级 -> 继续前往」，可添加到手机主屏幕作为全屏 PWA 使用），输入初始默认 PIN **`123456`** 解锁 3D 舞台；
+2. **桌面端联动绑定与一键改 PIN**：打开 `KemiHolo` 控制台 -> **「🌐 远端语音中枢与三端联动配置」**：
+   - 在「远端中枢地址」填入 `https://<中枢局域网IP>:19541`，输入「当前连接 PIN 密钥」并点击 **「💾 保存本机连接配置」**；
+   - 如需升级专属强口令，在下方「修改远端服务器新 PIN」输入 **4~64 位英文+数字+符号密钥**，点击 **「🔐 一键修改服务器与本机 PIN」** 即可同时更新服务器、本机桌宠与 AGY 插件；
+   - 开启 **「🔗 调整桌面灯光 / 频谱 / 背景 / 拖尾时自动同步联动网页端舞台」** 或点击 **「🎭 将当前角色同步至网页端」**，即可直接从桌面端实时遥控网页端 3D 舞台效果！
+3. **多设备 AGY 一键上线**：点击桌面控制台 **「⚡ 一键将本机 AGY 上线至网页中枢」**，或在任意电脑的 Antigravity 对话框输入 **`/上线`**，即可在手机与网页端实时监控多台电脑会话、活跃 Subagents 进度并随时语音派单。
 
 ---
 

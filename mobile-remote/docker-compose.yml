@@ -1,0 +1,15 @@
+services:
+  kemi-holo-hub:
+    build: .
+    container_name: kemi-holo-hub
+    restart: unless-stopped
+    ports:
+      - "${PORT:-19541}:19541"
+    environment:
+      - ROLE=hub
+      - HOST=0.0.0.0
+      - PORT=19541
+      - DATA_DIR=/app/data
+      - REMOTE_PIN=${REMOTE_PIN:-123456}
+    volumes:
+      - ./data:/app/data

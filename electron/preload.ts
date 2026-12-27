@@ -61,6 +61,13 @@ const api: KemiElectronAPI & {
   selectCustomAgyExecutable: () => ipcRenderer.invoke('kemi:select-custom-agy-exe'),
   changeRemoteHubPin: (payload: ChangeRemoteHubPinPayload) =>
     ipcRenderer.invoke('kemi:change-remote-hub-pin', payload),
+  probeRemoteHubStatus: (payload?: { hubUrl?: string; hubPin?: string }) =>
+    ipcRenderer.invoke('kemi:probe-remote-hub', payload),
+  goOnlineToWebHub: () => ipcRenderer.invoke('kemi:go-online-hub'),
+  openRemoteHubInBrowser: (hubUrl?: string) =>
+    ipcRenderer.invoke('kemi:open-hub-browser', hubUrl),
+  syncStageToWebHubNow: () => ipcRenderer.invoke('kemi:sync-stage-to-web-hub'),
+  syncModelToWebHubNow: () => ipcRenderer.invoke('kemi:sync-model-to-web-hub'),
 
   onSettingsChanged: (cb: (settings: AppSettings) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, data: AppSettings) => cb(data);

@@ -279,6 +279,52 @@ body {
   flex-shrink: 0;
 }
 
+.tri-link-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 820px) {
+  .tri-link-strip {
+    grid-template-columns: 1fr;
+  }
+}
+
+.tri-link-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(12, 19, 38, 0.78);
+  border: 1px solid rgba(125, 185, 255, 0.16);
+}
+
+.tri-link-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: #b7ccf0;
+  letter-spacing: 0.2px;
+}
+
+.tri-link-status {
+  font-size: 11.5px;
+  color: #eaf2ff;
+  line-height: 1.4;
+}
+
+.web-linkage-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 9px;
+  border-top: 1px dashed rgba(125, 185, 255, 0.16);
+}
+
 .btn-size.active {
   background: linear-gradient(135deg, rgba(56, 189, 248, 0.3), rgba(167, 123, 255, 0.34));
   border-color: rgba(125, 211, 252, 0.6);

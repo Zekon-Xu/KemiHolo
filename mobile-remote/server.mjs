@@ -14,7 +14,18 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
-const DATA_DIR = path.resolve(process.env.DATA_DIR || __dirname);
+const DEFAULT_DATA_SUBDIR = path.join(__dirname, 'data');
+const DATA_DIR = path.resolve(
+  process.env.DATA_DIR ||
+    (!fs.existsSync(path.join(__dirname, 'hub-auth.json')) &&
+    (fs.existsSync(DEFAULT_DATA_SUBDIR) ||
+      (process.env.ROLE || '').trim().toLowerCase() === 'hub')
+      ? DEFAULT_DATA_SUBDIR
+      : __dirname),
+);
+try {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+} catch {}
 const NODES_FILE = path.join(DATA_DIR, 'nodes.json');
 const INBOX_FILE = path.join(DATA_DIR, 'inbox.json');
 const PREFS_FILE = path.join(DATA_DIR, 'web-preferences.json');
@@ -78,6 +89,7 @@ const VALID_HOLO_STATES = new Set(['idle', 'thinking', 'working', 'subagents', '
 const PIN_RATE_WINDOW_MS = 5 * 60 * 1000;
 const PIN_MAX_FAILURES = 10;
 const failedPinAttempts = new Map();
+const failedAdminPinAttempts = new Map();
 
 // Live auto-discovered peer nodes: Map<nodeUid, DiscoveredNode>
 const discoveredNodes = new Map();
@@ -476,12 +488,12 @@ function isTrustedLocalLoopbackCli(req) {
   return ip === '127.0.0.1' || ip === '::1';
 }
 
-function checkRateLimit(ip) {
-  const entry = failedPinAttempts.get(ip);
+function checkRateLimit(ip, attemptMap = failedPinAttempts) {
+  const entry = attemptMap.get(ip);
   if (!entry) return { limited: false };
   const now = Date.now();
   if (now >= entry.resetAt) {
-    failedPinAttempts.delete(ip);
+    attemptMap.delete(ip);
     return { limited: false };
   }
   if (entry.count >= PIN_MAX_FAILURES) {
@@ -493,12 +505,12 @@ function checkRateLimit(ip) {
   return { limited: false };
 }
 
-function recordPinFailure(ip) {
+function recordPinFailure(ip, attemptMap = failedPinAttempts) {
   const now = Date.now();
-  const existing = failedPinAttempts.get(ip);
+  const existing = attemptMap.get(ip);
   if (!existing || now >= existing.resetAt) {
     const next = { count: 1, resetAt: now + PIN_RATE_WINDOW_MS };
-    failedPinAttempts.set(ip, next);
+    attemptMap.set(ip, next);
     return next;
   }
   existing.count += 1;
@@ -2130,6 +2142,129 @@ function startDiscoveryEngine() {
 // Self-Signed HTTPS Certificate Auto-Generator (Single-Port TLS Mux on 19541)
 // ============================================================================
 
+function derLen(len) {
+  if (len < 0x80) return Buffer.from([len]);
+  const bytes = [];
+  let n = len;
+  while (n > 0) {
+    bytes.unshift(n & 0xff);
+    n >>>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function derTag(tag, contentBuf) {
+  return Buffer.concat([Buffer.from([tag]), derLen(contentBuf.length), contentBuf]);
+}
+
+function derSeq(...items) {
+  return derTag(0x30, Buffer.concat(items));
+}
+
+function derOid(oidStr) {
+  const parts = oidStr.split('.').map(Number);
+  const out = [40 * parts[0] + parts[1]];
+  for (let i = 2; i < parts.length; i += 1) {
+    let val = parts[i];
+    if (val === 0) {
+      out.push(0);
+      continue;
+    }
+    const stack = [];
+    while (val > 0) {
+      stack.unshift(val & 0x7f);
+      val >>>= 7;
+    }
+    for (let j = 0; j < stack.length - 1; j += 1) stack[j] |= 0x80;
+    out.push(...stack);
+  }
+  return derTag(0x06, Buffer.from(out));
+}
+
+function formatAsn1UtcTime(date) {
+  const pad = (v) => String(v).padStart(2, '0');
+  const yy = pad(date.getUTCFullYear() % 100);
+  return derTag(
+    0x17,
+    Buffer.from(
+      `${yy}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`,
+      'ascii',
+    ),
+  );
+}
+
+function generateSelfSignedCertPureNode(commonName, dnsNames, ipv4List) {
+  const { publicKey: spkiDer, privateKey: privateKeyPem } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'der' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+
+  const serialRaw = crypto.randomBytes(16);
+  serialRaw[0] = (serialRaw[0] & 0x7f) | 0x01;
+  const serialDer = derTag(0x02, serialRaw);
+  const sha256RsaAlg = derSeq(derOid('1.2.840.113549.1.1.11'), Buffer.from([0x05, 0x00]));
+  const nameDer = derSeq(
+    derTag(0x31, derSeq(derOid('2.5.4.3'), derTag(0x0c, Buffer.from(commonName, 'utf8')))),
+  );
+
+  const now = new Date(Date.now() - 60_000);
+  const exp = new Date(now.getTime() + 3650 * 24 * 3600 * 1000);
+  const validityDer = derSeq(formatAsn1UtcTime(now), formatAsn1UtcTime(exp));
+
+  const sanItems = [];
+  for (const d of dnsNames) {
+    if (/^[A-Za-z0-9.-]+$/.test(d)) {
+      sanItems.push(derTag(0x82, Buffer.from(d, 'ascii')));
+    }
+  }
+  for (const ip of ipv4List) {
+    const octets = ip.split('.').map(Number);
+    if (octets.length === 4 && octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+      sanItems.push(derTag(0x87, Buffer.from(octets)));
+    }
+  }
+
+  const basicConstraintsExt = derSeq(derOid('2.5.29.19'), derTag(0x04, derSeq()));
+  const extKeyUsageExt = derSeq(
+    derOid('2.5.29.37'),
+    derTag(0x04, derSeq(derOid('1.3.6.1.5.5.7.3.1'))),
+  );
+  const sanExt = derSeq(derOid('2.5.29.17'), derTag(0x04, derSeq(...sanItems)));
+  const extensionsDer = derTag(0xa3, derSeq(basicConstraintsExt, extKeyUsageExt, sanExt));
+
+  const tbsDer = derSeq(
+    derTag(0xa0, Buffer.from([0x02, 0x01, 0x02])),
+    serialDer,
+    sha256RsaAlg,
+    nameDer,
+    validityDer,
+    nameDer,
+    spkiDer,
+    extensionsDer,
+  );
+
+  const signature = crypto.sign('sha256', tbsDer, privateKeyPem);
+  const sigBitString = derTag(0x03, Buffer.concat([Buffer.from([0x00]), signature]));
+  const certDer = derSeq(tbsDer, sha256RsaAlg, sigBitString);
+  const b64Lines = (certDer.toString('base64').match(/.{1,64}/g) || []).join('\n');
+  const certPem = `-----BEGIN CERTIFICATE-----\n${b64Lines}\n-----END CERTIFICATE-----\n`;
+  return { certPem, keyPem: privateKeyPem };
+}
+
+function resolveOpenSslBinary() {
+  if (process.platform !== 'win32') return 'openssl';
+  const winCandidates = [
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'usr', 'bin', 'openssl.exe'),
+    path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Git', 'usr', 'bin', 'openssl.exe'),
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'OpenSSL-Win64', 'bin', 'openssl.exe'),
+  ];
+  for (const candidate of winCandidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return 'openssl';
+}
+
 function ensureSelfSignedTlsCert() {
   if (!ENABLE_TLS) return null;
   const certPath = path.join(CERTS_DIR, 'cert.pem');
@@ -2144,27 +2279,41 @@ function ensureSelfSignedTlsCert() {
     }
 
     fs.mkdirSync(CERTS_DIR, { recursive: true });
-    const lanIps = getLanAddresses().map((a) => a.address);
+    const cleanCn = DEVICE_NAME.replace(/[^a-zA-Z0-9._-]/g, '') || 'KemiHolo-Web-Hub';
+    const cleanHost = os.hostname().replace(/[^a-zA-Z0-9.-]/g, '');
+    const dnsList = Array.from(new Set(['localhost', ...(cleanHost ? [cleanHost] : [])]));
+    const ipList = Array.from(new Set(['127.0.0.1', ...getLanAddresses().map((a) => a.address)]));
     const sanEntries = [
-      'DNS:localhost',
-      `DNS:${os.hostname()}`,
-      'IP:127.0.0.1',
-      ...lanIps.map((ip) => `IP:${ip}`),
+      ...dnsList.map((d) => `DNS:${d}`),
+      ...ipList.map((ip) => `IP:${ip}`),
     ];
-    const sanValue = Array.from(new Set(sanEntries)).join(',');
+    const sanValue = sanEntries.join(',');
 
-    execFileSync(
-      'openssl',
-      [
-        'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256',
-        '-days', '3650',
-        '-keyout', keyPath,
-        '-out', certPath,
-        '-subj', `/CN=${DEVICE_NAME.replace(/[^a-zA-Z0-9._-]/g, '') || 'AGY-Mobile-Hub'}`,
-        '-addext', `subjectAltName=${sanValue}`,
-      ],
-      { stdio: 'ignore', timeout: 8000 },
-    );
+    let generated = false;
+    try {
+      execFileSync(
+        resolveOpenSslBinary(),
+        [
+          'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256',
+          '-days', '3650',
+          '-keyout', keyPath,
+          '-out', certPath,
+          '-subj', `/CN=${cleanCn}`,
+          '-addext', `subjectAltName=${sanValue}`,
+        ],
+        { stdio: 'ignore', timeout: 8000 },
+      );
+      generated = fs.existsSync(certPath) && fs.existsSync(keyPath);
+    } catch {
+      generated = false;
+    }
+
+    // Zero-dependency pure node:crypto X.509v3 fallback (e.g. bare Windows PC without Git/OpenSSL installed)
+    if (!generated) {
+      const pure = generateSelfSignedCertPureNode(cleanCn, dnsList, ipList);
+      fs.writeFileSync(keyPath, pure.keyPem, { encoding: 'utf8', mode: 0o600 });
+      fs.writeFileSync(certPath, pure.certPem, { encoding: 'utf8' });
+    }
 
     if (fs.existsSync(certPath) && fs.existsSync(keyPath)) {
       return {
@@ -2286,9 +2435,10 @@ async function handleApi(req, res, urlObj) {
   }
 
   // POST /api/admin/change-pin (Live hot-update of custom alphanumeric+symbol PIN persisted to hub-auth.json)
+  // Isolated from background /api/sessions polling rate-limit map so editing local PIN never 429-locks out change-pin!
   if (pathname === '/api/admin/change-pin' && req.method === 'POST') {
     const clientIp = getClientIp(req);
-    const rate = checkRateLimit(clientIp);
+    const rate = checkRateLimit(clientIp, failedAdminPinAttempts);
     if (rate.limited) {
       return sendJson(
         res,
@@ -2297,7 +2447,7 @@ async function handleApi(req, res, urlObj) {
           ok: false,
           rateLimited: true,
           retryAfterSec: rate.retryAfterSec,
-          error: `PIN 验证失败次数过多，请在 ${rate.retryAfterSec} 秒后重试`,
+          error: `修改 PIN 验证失败次数过多，请在 ${rate.retryAfterSec} 秒后重试`,
         },
         { 'Retry-After': String(rate.retryAfterSec) }
       );
@@ -2315,7 +2465,7 @@ async function handleApi(req, res, urlObj) {
       const validByHeader = checkPinAuth(req);
       const validByBody = bodyCurrentPin ? safeEqual(bodyCurrentPin, currentRemotePin) : false;
       if (!validByHeader && !validByBody) {
-        const failState = recordPinFailure(clientIp);
+        const failState = recordPinFailure(clientIp, failedAdminPinAttempts);
         return sendJson(res, 401, {
           ok: false,
           authRequired: true,
@@ -2344,6 +2494,7 @@ async function handleApi(req, res, urlObj) {
       await fsp.chmod(HUB_AUTH_FILE, 0o600);
     } catch {}
     failedPinAttempts.clear();
+    failedAdminPinAttempts.clear();
 
     return sendJson(res, 200, {
       ok: true,
@@ -3291,11 +3442,12 @@ async function handleStatic(req, res, urlObj) {
     }
   }
 
-  const ext = path.extname(resolved).toLowerCase();
+  let ext = path.extname(resolved).toLowerCase();
   const isModelOrMotionAsset =
     reqPath.startsWith('/models/') ||
     reqPath.startsWith('/user-models/') ||
     reqPath.startsWith('/holo-bundle/models/') ||
+    reqPath.startsWith('/holo-bundle/animations/') ||
     reqPath.startsWith('/animations/');
 
   let stat = null;
@@ -3323,6 +3475,35 @@ async function handleStatic(req, res, urlObj) {
         }
       } catch {}
     }
+  }
+
+  // Out-of-the-box fallback for 60FPS VRMA & VMD motions in fresh Git clones / standalone Web Hub zip where only public/holo-bundle/animations exists
+  if (!stat && reqPath.startsWith('/animations/')) {
+    const subMotion = reqPath.slice('/animations/'.length);
+    const bundleAnimRoot = path.join(PUBLIC_DIR, 'holo-bundle', 'animations');
+    const candidate = path.resolve(bundleAnimRoot, subMotion);
+    if (candidate.startsWith(bundleAnimRoot + path.sep)) {
+      try {
+        const ast = await fsp.stat(candidate);
+        if (ast.isFile()) {
+          resolved = candidate;
+          stat = ast;
+        }
+      } catch {}
+    }
+  }
+
+  // Clean SVG icon fallback when browsers probe /favicon.ico
+  if (!stat && reqPath === '/favicon.ico') {
+    const svgIcon = path.join(PUBLIC_DIR, 'icon.svg');
+    try {
+      const ist = await fsp.stat(svgIcon);
+      if (ist.isFile()) {
+        resolved = svgIcon;
+        ext = '.svg';
+        stat = ist;
+      }
+    } catch {}
   }
 
   if (!stat) {

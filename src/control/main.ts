@@ -852,8 +852,33 @@ function renderShell(): void {
         </div>
 
         <div class="hub-pin-subsection">
-          <div class="sub-label" style="color: #dce8ff; font-size: 12.5px;">🌐 远端语音中枢与自定义 PIN 密钥</div>
-          <div class="hub-pin-grid">
+          <div class="row" style="justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px;">
+            <div class="sub-label" style="color: #dce8ff; font-size: 12.5px;">🌐 远端语音中枢与三端联动配置（支持纯桌面 / 纯网页 / 三端全联动）</div>
+            <div class="row" style="gap: 6px;">
+              <button class="btn" id="btn-probe-hub" type="button" style="padding: 4px 10px; font-size: 11.5px;">🔍 测试中枢连接</button>
+              <button class="btn" id="btn-open-hub-browser" type="button" style="padding: 4px 10px; font-size: 11.5px;">🌐 浏览器打开网页中枢</button>
+            </div>
+          </div>
+
+          <div class="tri-link-strip">
+            <div class="tri-link-card">
+              <div class="tri-link-title">① 本机 AGY ↔ 桌面端</div>
+              <div class="tri-link-status" id="tri-link-local">🟢 本机直连稳定（无需远端即可独立联动）</div>
+            </div>
+            <div class="tri-link-card">
+              <div class="tri-link-title">② 本机 AGY ↔ 网页中枢</div>
+              <div class="tri-link-status" id="tri-link-agent">检测中…</div>
+              <div>
+                <button class="btn btn-primary" id="btn-go-online-hub" type="button" style="padding: 4px 9px; font-size: 11px; margin-top: 2px;">⚡ 一键将本机 AGY 上线至网页中枢</button>
+              </div>
+            </div>
+            <div class="tri-link-card">
+              <div class="tri-link-title">③ 桌面端 ↔ 网页中枢</div>
+              <div class="tri-link-status" id="tri-link-hub">⚪ 未配置远端（纯本地桌面模式）</div>
+            </div>
+          </div>
+
+          <div class="hub-pin-grid" style="margin-top: 2px;">
             <div class="hub-pin-field">
               <label for="input-hub-url">远端中枢地址 (Hub URL)</label>
               <input
@@ -865,25 +890,50 @@ function renderShell(): void {
               />
             </div>
             <div class="hub-pin-field">
-              <label for="input-hub-pin">连接 / 新设 PIN 密钥</label>
+              <label for="input-hub-pin">当前连接 PIN 密钥</label>
               <div class="hub-pin-input-wrap">
                 <input
                   type="password"
                   id="input-hub-pin"
                   class="hub-text-input"
                   maxlength="64"
-                  placeholder="支持英文大小写 + 数字 + 符号（4~64位）"
-                  autocomplete="new-password"
+                  placeholder="当前服务器 PIN（默认 123456）"
+                  autocomplete="current-password"
                 />
-                <button class="btn btn-ghost hub-pin-eye-btn" id="btn-toggle-hub-pin" type="button" title="显示 / 隐藏 PIN 密钥">👁️</button>
+                <button class="btn btn-ghost hub-pin-eye-btn" id="btn-toggle-hub-pin" type="button" title="显示 / 隐藏当前连接 PIN">👁️</button>
+                <button class="btn" id="btn-save-local-hub" type="button" style="flex-shrink: 0;">💾 保存本机连接配置</button>
               </div>
             </div>
           </div>
-          <div class="row" style="gap: 8px; margin-top: 2px;">
-            <button class="btn" id="btn-save-local-hub" type="button">💾 仅保存本机连接配置</button>
-            <button class="btn btn-primary" id="btn-sync-remote-pin" type="button">🔐 同步修改远端中枢 PIN</button>
+
+          <div class="hub-pin-field" style="margin-top: 4px; padding-top: 8px; border-top: 1px dashed rgba(125, 185, 255, 0.16);">
+            <label for="input-hub-new-pin">修改远端服务器新 PIN（同步更新服务器 + 本机 + AGY /上线 插件）</label>
+            <div class="hub-pin-input-wrap">
+              <input
+                type="password"
+                id="input-hub-new-pin"
+                class="hub-text-input"
+                maxlength="64"
+                placeholder="输入要改的新 PIN（4~64位英文+数字+符号）"
+                autocomplete="new-password"
+              />
+              <button class="btn btn-ghost hub-pin-eye-btn" id="btn-toggle-hub-new-pin" type="button" title="显示 / 隐藏新 PIN">👁️</button>
+              <button class="btn btn-primary" id="btn-sync-remote-pin" type="button" style="flex-shrink: 0;">🔐 一键修改服务器与本机 PIN</button>
+            </div>
           </div>
-          <div class="agy-exe-hint" id="hub-pin-hint">默认初始 PIN 为 123456；支持 4~64 位英文大小写、数字与符号，修改后自动同步至本机 AGY /上线 插件。</div>
+
+          <div class="web-linkage-bar">
+            <label class="row" style="gap: 7px; font-size: 12px; color: #dce8ff; cursor: pointer;">
+              <input type="checkbox" id="chk-syncStageToWebHub" checked />
+              <span>🔗 调整桌面灯光 / 频谱 / 背景 / 拖尾时自动同步联动网页端舞台</span>
+            </label>
+            <div class="row" style="gap: 6px; flex-wrap: wrap;">
+              <button class="btn" id="btn-push-stage-web" type="button" style="padding: 5px 10px; font-size: 11.5px;">🔄 立即将桌面舞台配置同步到网页端</button>
+              <button class="btn btn-primary" id="btn-push-model-web" type="button" style="padding: 5px 10px; font-size: 11.5px;">🎭 将当前角色同步至网页端</button>
+            </div>
+          </div>
+
+          <div class="agy-exe-hint" id="hub-pin-hint">默认初始 PIN 为 123456；只装桌面端或只装网页端均可与 AGY 稳定连接，三端同装时支持桌面端实时联动控制网页端舞台与角色。</div>
         </div>
       </section>
     </main>
@@ -1587,6 +1637,15 @@ function bindEvents(): void {
     if (eyeBtn) eyeBtn.textContent = showing ? '👁️' : '🙈';
   });
 
+  document.getElementById('btn-toggle-hub-new-pin')?.addEventListener('click', () => {
+    const newPinInput = document.getElementById('input-hub-new-pin') as HTMLInputElement | null;
+    const eyeBtn = document.getElementById('btn-toggle-hub-new-pin');
+    if (!newPinInput) return;
+    const showing = newPinInput.type === 'text';
+    newPinInput.type = showing ? 'password' : 'text';
+    if (eyeBtn) eyeBtn.textContent = showing ? '👁️' : '🙈';
+  });
+
   document.getElementById('btn-save-local-hub')?.addEventListener('click', async () => {
     const urlInput = document.getElementById('input-hub-url') as HTMLInputElement | null;
     const pinInput = document.getElementById('input-hub-pin') as HTMLInputElement | null;
@@ -1600,30 +1659,180 @@ function bindEvents(): void {
       hubUrl: rawUrl,
       hubPin: rawPin || DEFAULT_APP_SETTINGS.hubPin,
     });
-    showToast('💾 已保存本机中枢连接地址与 PIN 密钥（已同步至 AGY 插件）');
+    showToast('💾 已保存本机中枢连接地址与当前 PIN（已同步至 AGY /上线 插件）');
+    void refreshTriLinkStatus(false);
   });
 
   document.getElementById('btn-sync-remote-pin')?.addEventListener('click', async () => {
     if (!window.kemiAPI?.changeRemoteHubPin) {
-      showToast('同步修改远端中枢 PIN 需在 Electron 桌面端运行');
+      showToast('一键修改服务器 PIN 需在 Electron 桌面端运行');
+      return;
+    }
+    const urlInput = document.getElementById('input-hub-url') as HTMLInputElement | null;
+    const curPinInput = document.getElementById('input-hub-pin') as HTMLInputElement | null;
+    const newPinInput = document.getElementById('input-hub-new-pin') as HTMLInputElement | null;
+    const targetUrl = (urlInput?.value ?? settings.hubUrl ?? '').trim();
+    const typedCurPin = (curPinInput?.value ?? '').trim();
+    const nextPin = (newPinInput?.value ?? '').trim();
+    if (!nextPin) {
+      newPinInput?.focus();
+      showToast('⚠️ 请在「修改远端服务器新 PIN」输入框填写要设置的新 PIN（4~64位英文+数字+符号）');
+      return;
+    }
+    if (!/^[\x21-\x7E]{4,64}$/.test(nextPin)) {
+      newPinInput?.focus();
+      showToast('⚠️ 新 PIN 密钥需为 4~64 位英文大小写、数字或可见符号（不含空格）');
+      return;
+    }
+    showToast('🔐 正在同步修改远端服务器与本机 PIN 密钥…');
+    const res = await window.kemiAPI.changeRemoteHubPin({
+      hubUrl: targetUrl,
+      currentPin: typedCurPin || settings.hubPin,
+      newPin: nextPin,
+    });
+    if (res.ok) {
+      if (newPinInput) newPinInput.value = '';
+      if (curPinInput) curPinInput.value = nextPin;
+    }
+    showToast(res.message);
+    void refreshTriLinkStatus(false);
+  });
+
+  document.getElementById('btn-probe-hub')?.addEventListener('click', async () => {
+    await refreshTriLinkStatus(true);
+  });
+
+  document.getElementById('btn-open-hub-browser')?.addEventListener('click', async () => {
+    const urlInput = document.getElementById('input-hub-url') as HTMLInputElement | null;
+    const targetUrl = (urlInput?.value ?? settings.hubUrl ?? '').trim();
+    if (window.kemiAPI?.openRemoteHubInBrowser) {
+      const res = await window.kemiAPI.openRemoteHubInBrowser(targetUrl);
+      showToast(res.message || '已打开浏览器');
+    } else if (targetUrl) {
+      window.open(targetUrl, '_blank');
+    } else {
+      showToast('⚠️ 请先填写远端网页中枢地址 (Hub URL)');
+    }
+  });
+
+  document.getElementById('btn-go-online-hub')?.addEventListener('click', async () => {
+    if (!window.kemiAPI?.goOnlineToWebHub) {
+      showToast('该功能需在 Electron 桌面端运行');
       return;
     }
     const urlInput = document.getElementById('input-hub-url') as HTMLInputElement | null;
     const pinInput = document.getElementById('input-hub-pin') as HTMLInputElement | null;
-    const targetUrl = (urlInput?.value ?? settings.hubUrl ?? '').trim();
-    const nextPin = (pinInput?.value ?? '').trim();
-    if (!/^[\x21-\x7E]{4,64}$/.test(nextPin)) {
-      showToast('⚠️ 新 PIN 密钥需为 4~64 位英文大小写、数字或可见符号（不含空格）');
+    const rawUrl = (urlInput?.value ?? '').trim();
+    const rawPin = (pinInput?.value ?? '').trim();
+    if (rawUrl !== (settings.hubUrl || '') || (rawPin && rawPin !== settings.hubPin)) {
+      await patchSettings({
+        hubUrl: rawUrl,
+        ...(rawPin && /^[\x21-\x7E]{4,64}$/.test(rawPin) ? { hubPin: rawPin } : {}),
+      });
+    }
+    showToast('⚡ 正在将本机 Antigravity 上线至网页中枢…');
+    const res = await window.kemiAPI.goOnlineToWebHub();
+    showToast(res.message);
+    void refreshTriLinkStatus(false);
+  });
+
+  document.getElementById('chk-syncStageToWebHub')?.addEventListener('change', async (e) => {
+    const checked = (e.target as HTMLInputElement).checked;
+    await patchSettings({ syncStageToWebHub: checked });
+    showToast(
+      checked
+        ? '🔗 已开启桌面舞台配置自动同步至网页端'
+        : '已关闭自动同步（仍可随时点击手动同步按钮）'
+    );
+  });
+
+  document.getElementById('btn-push-stage-web')?.addEventListener('click', async () => {
+    if (!window.kemiAPI?.syncStageToWebHubNow) {
+      showToast('该功能需在 Electron 桌面端运行');
       return;
     }
-    showToast('🔐 正在同步修改远端中枢与本机 PIN 密钥…');
-    const res = await window.kemiAPI.changeRemoteHubPin({
-      hubUrl: targetUrl,
-      currentPin: settings.hubPin,
-      newPin: nextPin,
-    });
+    showToast('🔄 正在将桌面舞台灯光、频谱、背景与拖尾配置同步至网页端…');
+    const res = await window.kemiAPI.syncStageToWebHubNow();
     showToast(res.message);
   });
+
+  document.getElementById('btn-push-model-web')?.addEventListener('click', async () => {
+    if (!window.kemiAPI?.syncModelToWebHubNow) {
+      showToast('该功能需在 Electron 桌面端运行');
+      return;
+    }
+    showToast('🎭 正在将当前 3D 角色模型同步至网页端…');
+    const res = await window.kemiAPI.syncModelToWebHubNow();
+    showToast(res.message);
+  });
+
+  void refreshTriLinkStatus(false);
+}
+
+let triLinkProbeInFlight = false;
+
+async function refreshTriLinkStatus(showResultToast = false): Promise<void> {
+  const localEl = document.getElementById('tri-link-local');
+  const agentEl = document.getElementById('tri-link-agent');
+  const hubEl = document.getElementById('tri-link-hub');
+
+  if (localEl) {
+    localEl.textContent = agyStatus.connected
+      ? '🟢 本机直连稳定（实时 Subagents & 额度已同步）'
+      : agyStatus.pluginInstalled
+        ? '🟢 插件已就绪（无远端中枢亦可本机独立联动）'
+        : '⚪ 待安装本机 AGY 插件';
+  }
+
+  if (!window.kemiAPI?.probeRemoteHubStatus || triLinkProbeInFlight) return;
+  triLinkProbeInFlight = true;
+  try {
+    const urlInput = document.getElementById('input-hub-url') as HTMLInputElement | null;
+    const pinInput = document.getElementById('input-hub-pin') as HTMLInputElement | null;
+    const probe = await window.kemiAPI.probeRemoteHubStatus({
+      hubUrl: urlInput ? urlInput.value.trim() : settings.hubUrl,
+      hubPin: pinInput ? pinInput.value.trim() : settings.hubPin,
+    });
+
+    if (localEl) {
+      localEl.textContent = probe.localLsConnected
+        ? '🟢 本机直连稳定（AGY LS 已连通）'
+        : probe.pluginInstalled
+          ? '🟢 插件已就绪（启动 AGY 即自动联动）'
+          : '⚪ 待安装 AGY 桥接插件';
+    }
+    if (agentEl) {
+      if (!probe.configured) {
+        agentEl.textContent = probe.localNodeAgentRunning
+          ? '🟢 本地代理运行中（填写中枢地址即可跨端上线）'
+          : '⚪ 纯本地桌面模式（按需点击下方一键上线）';
+      } else if (probe.authValid && probe.localNodeAgentRunning) {
+        agentEl.textContent = '🟢 已上线并保持双向心跳同步';
+      } else if (probe.localNodeAgentRunning) {
+        agentEl.textContent = '🟡 本地代理已启动，待与网页中枢对齐 PIN';
+      } else {
+        agentEl.textContent = '🟡 待上线（点击下方按钮或 AGY 输入 /上线）';
+      }
+    }
+    if (hubEl) {
+      if (!probe.configured) {
+        hubEl.textContent = '⚪ 未配置远端（纯本地桌面模式，0 远端请求）';
+      } else if (probe.authValid) {
+        hubEl.textContent = `🟢 网页中枢已连通 · ${probe.nodeCount} 台设备 / ${probe.sessionCount} 个会话`;
+      } else if (probe.hubReachable) {
+        hubEl.textContent = '🔴 网页中枢在线，但 PIN 待校验';
+      } else {
+        hubEl.textContent = '🔴 网页中枢未连通（请检查地址或服务端）';
+      }
+    }
+    if (showResultToast) {
+      showToast(probe.message);
+    }
+  } catch {
+    // ignore transient probe errors
+  } finally {
+    triLinkProbeInFlight = false;
+  }
 }
 
 function syncUI(): void {
@@ -2154,12 +2363,24 @@ function syncUI(): void {
   if (hubPinInput && document.activeElement !== hubPinInput) {
     hubPinInput.value = settings.hubPin ?? DEFAULT_APP_SETTINGS.hubPin;
   }
+  const syncWebChk = document.getElementById('chk-syncStageToWebHub') as HTMLInputElement | null;
+  if (syncWebChk) {
+    syncWebChk.checked = settings.syncStageToWebHub !== false;
+  }
+  const localTriEl = document.getElementById('tri-link-local');
+  if (localTriEl && !triLinkProbeInFlight) {
+    localTriEl.textContent = agyStatus.connected
+      ? '🟢 本机直连稳定（实时 Subagents & 额度已同步）'
+      : agyStatus.pluginInstalled
+        ? '🟢 插件已就绪（无远端中枢亦可本机独立联动）'
+        : '⚪ 待安装本机 AGY 插件';
+  }
   const hubPinHint = document.getElementById('hub-pin-hint');
   if (hubPinHint) {
     const curUrl = (settings.hubUrl || '').trim();
     hubPinHint.textContent = curUrl
-      ? `当前已配置远端中枢：${curUrl} · 点击「同步修改远端中枢 PIN」可一键同时更新服务器与本机密钥`
-      : '未填写远端中枢地址时仅运行本机桌宠与本地 AGY 联动（0 远端请求）；默认初始 PIN 为 123456';
+      ? `当前三端全联动中枢：${curUrl} · 桌面端可实时联动同步网页舞台配置与角色，也可在下方一键改密`
+      : '当前为纯桌面本地模式（0 远端请求，本机 AGY ↔ KemiHolo 直连稳定）；填写网页中枢地址即可升级为三端全联动';
   }
 
   // AGY info

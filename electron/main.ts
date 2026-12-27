@@ -47,6 +47,7 @@ import {
   EventPayload,
   FixedWidgetSizePreset,
   GeminiModelQuotaItem,
+  GoOnlineHubResult,
   HoloWindowRuntimeState,
   HudClickActionMode,
   InitSnapshot,
@@ -60,11 +61,14 @@ import {
   QuickAskSendPayload,
   QuickAskStateResponse,
   QuickAskSttResponse,
+  RemoteHubProbeResult,
   RenderMode,
   SettingsPatch,
   StudioLightChannel,
   StudioLightingConfig,
   StudioLightingPresetId,
+  SyncModelToWebHubResult,
+  SyncStageToWebHubResult,
   WIDGET_SIZE_PRESETS,
   WidgetSizePreset,
   WidgetSize,
@@ -109,6 +113,71 @@ function detectAvatarFormatByExt(filePathOrName: string): AvatarFormat {
 }
 
 const CUSTOM_PIN_REGEX = /^[\x21-\x7E]{4,64}$/;
+const previousHubPinsHistory: string[] = [DEFAULT_APP_SETTINGS.hubPin];
+
+function recordPreviousHubPin(pin: unknown): void {
+  if (typeof pin !== 'string') return;
+  const clean = pin.trim();
+  if (!CUSTOM_PIN_REGEX.test(clean)) return;
+  const existingIdx = previousHubPinsHistory.indexOf(clean);
+  if (existingIdx >= 0) {
+    previousHubPinsHistory.splice(existingIdx, 1);
+  }
+  previousHubPinsHistory.unshift(clean);
+  if (previousHubPinsHistory.length > 10) {
+    previousHubPinsHistory.length = 10;
+  }
+  if (!previousHubPinsHistory.includes(DEFAULT_APP_SETTINGS.hubPin)) {
+    previousHubPinsHistory.push(DEFAULT_APP_SETTINGS.hubPin);
+  }
+}
+
+function resolveSystemNodeBinary(): string {
+  if (process.platform === 'win32') {
+    const candidates = [
+      path.join(process.env.ProgramFiles || 'C:\\Program Files', 'nodejs', 'node.exe'),
+      path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'nodejs', 'node.exe'),
+      process.env.LOCALAPPDATA
+        ? path.join(process.env.LOCALAPPDATA, 'Programs', 'nodejs', 'node.exe')
+        : '',
+    ].filter(Boolean);
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+  }
+  return 'node';
+}
+
+function triggerLocalAgyGoOnlineBackground(): void {
+  try {
+    const goOnlineScript = path.join(
+      os.homedir(),
+      '.gemini',
+      'config',
+      'plugins',
+      'kemi-holo-bridge',
+      'skills',
+      '上线',
+      'scripts',
+      'go-online.mjs'
+    );
+    if (!fs.existsSync(goOnlineScript)) return;
+    const nodeBin = resolveSystemNodeBinary();
+    execFile(
+      nodeBin,
+      [goOnlineScript],
+      {
+        timeout: 12_000,
+        windowsHide: true,
+      },
+      () => {
+        // Non-blocking background sync for local /上线 agent
+      }
+    );
+  } catch {
+    // Ignore if node or plugin is unavailable
+  }
+}
 
 function getKemiClusterConfigPath(): string {
   return path.join(os.homedir(), '.gemini', 'kemi-cluster.json');
@@ -3733,6 +3802,8 @@ function loadPersistedSettings(): void {
         agyExecutablePath: normalizeAgyExecutablePath(raw.agyExecutablePath),
         hubUrl: loadedHubUrl,
         hubPin: loadedHubPin,
+        syncStageToWebHub:
+          typeof raw.syncStageToWebHub === 'boolean' ? raw.syncStageToWebHub : true,
         windowBoundsByDisplay: normalizeWindowBoundsMap(raw.windowBoundsByDisplay),
         preferred3dRenderMode: migratedPreferred3dMode,
         force2dDisplayRenderMode: null,
@@ -3868,6 +3939,11 @@ function loadPersistedSettings(): void {
         settings.hubUrl = normalizeHubUrl(sharedCluster.hubUrl);
         settings.hubPin = normalizeHubPin(sharedCluster.pin, DEFAULT_APP_SETTINGS.hubPin);
       }
+    }
+    recordPreviousHubPin(settings.hubPin);
+    const initialShared = readSharedKemiClusterConfig();
+    if (initialShared.pin) {
+      recordPreviousHubPin(initialShared.pin);
     }
   } catch {
     // Keep defaults on parse error
@@ -4419,10 +4495,12 @@ function applySettingsPatch(patch: SettingsPatch): AppSettings {
     cleanPatch.hubUrl = normalizeHubUrl(cleanPatch.hubUrl);
   }
   if ('hubPin' in cleanPatch) {
+    recordPreviousHubPin(settings.hubPin);
     cleanPatch.hubPin = normalizeHubPin(
       cleanPatch.hubPin,
       settings.hubPin || DEFAULT_APP_SETTINGS.hubPin
     );
+    recordPreviousHubPin(cleanPatch.hubPin);
   }
   if ('mainAgentDoneMode' in cleanPatch) {
     cleanPatch.mainAgentDoneMode = normalizeCompletionMode(
@@ -4645,12 +4723,163 @@ function applySettingsPatch(patch: SettingsPatch): AppSettings {
 
   if (clusterConfigPatched) {
     writeSharedKemiClusterConfig(settings.hubUrl, settings.hubPin);
+    triggerLocalAgyGoOnlineBackground();
+  }
+  const stageLinkageKeys: (keyof SettingsPatch)[] = [
+    'characterVisible',
+    'spectrumEnabled',
+    'dioramaEnabled',
+    'showStageBox',
+    'sceneBrightness',
+    'studioLighting',
+    'characterScale',
+    'backgroundMode',
+    'backgroundColor',
+    'backgroundGradientEnd',
+    'cursorTrailMode',
+    'cursorTrailColor',
+    'hudClickAction',
+    'syncStageToWebHub',
+  ];
+  if (
+    settings.syncStageToWebHub !== false &&
+    Boolean(normalizeHubUrl(settings.hubUrl)) &&
+    stageLinkageKeys.some((k) => k in cleanPatch)
+  ) {
+    scheduleAutoSyncStageToWebHub();
   }
   savePersistedSettings();
   trayMenuUpdater?.();
   sendToAllWindows('kemi:settings-changed', settings);
   eventServer?.broadcast({ type: 'settings', payload: settings });
   return settings;
+}
+
+let webStageSyncTimer: NodeJS.Timeout | null = null;
+
+function buildWebHubStagePreferencesPatch(): Record<string, unknown> {
+  const patch: Record<string, unknown> = {
+    characterVisible: settings.characterVisible !== false,
+    spectrumEnabled: settings.spectrumEnabled !== false,
+    dioramaEnabled: Boolean(settings.dioramaEnabled),
+    sceneBrightness: Number((settings.sceneBrightness ?? 0.76).toFixed(2)),
+    characterScale: Number((settings.characterScale ?? 1.12).toFixed(2)),
+    backgroundColor: settings.backgroundColor || '#070b19',
+    backgroundGradientEnd: settings.backgroundGradientEnd || '#161b33',
+    cursorTrailMode: settings.cursorTrailMode || 'fluorescence',
+    cursorTrailColor: settings.cursorTrailColor || '#4fd1c5',
+    hudClickAction: settings.hudClickAction || 'walk_away',
+  };
+  if (settings.studioLighting?.presetId && settings.studioLighting.presetId !== 'custom') {
+    patch.lightingPreset = settings.studioLighting.presetId;
+  }
+  if (settings.studioLighting?.shadingMode) {
+    patch.shadingMode = settings.studioLighting.shadingMode;
+  }
+  if (settings.backgroundMode === 'default' || settings.backgroundMode === 'color') {
+    patch.backgroundMode = settings.backgroundMode;
+  }
+  return patch;
+}
+
+async function pushStagePreferencesToWebHub(): Promise<SyncStageToWebHubResult> {
+  const { hubUrl, hubPin } = getEffectiveClusterConfig();
+  const candidates = buildHubCandidateUrls(hubUrl);
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      message: '⚠️ 请先填写并保存远端网页中枢地址 (Hub URL)',
+    };
+  }
+  const headers: Record<string, string> = hubPin ? { 'X-Remote-Pin': hubPin } : {};
+  const payload = { preferences: buildWebHubStagePreferencesPatch() };
+  let res = await postLocalJson(`${candidates[0]}/api/preferences`, payload, headers, 4500);
+  if (!res.ok && candidates[1] && res.status === 0) {
+    res = await postLocalJson(`${candidates[1]}/api/preferences`, payload, headers, 4500);
+  }
+  if (!res.ok || res.data?.ok === false) {
+    const reason =
+      res.status === 401
+        ? 'PIN 验证失败，请检查「当前连接 PIN 密钥」'
+        : res.status > 0
+          ? `HTTP ${res.status}`
+          : '无法连接到网页中枢';
+    return { ok: false, message: `❌ 同步舞台配置失败：${reason}` };
+  }
+  return {
+    ok: true,
+    message: '✅ 已将桌面端灯光、频谱、背景与粒子拖尾配置同步至网页中枢！',
+  };
+}
+
+function scheduleAutoSyncStageToWebHub(): void {
+  if (webStageSyncTimer) clearTimeout(webStageSyncTimer);
+  webStageSyncTimer = setTimeout(() => {
+    webStageSyncTimer = null;
+    void pushStagePreferencesToWebHub().catch(() => {});
+  }, 520);
+}
+
+async function runLocalAgyGoOnlineInteractive(): Promise<GoOnlineHubResult> {
+  const goOnlineScript = path.join(
+    os.homedir(),
+    '.gemini',
+    'config',
+    'plugins',
+    'kemi-holo-bridge',
+    'skills',
+    '上线',
+    'scripts',
+    'go-online.mjs'
+  );
+  if (!fs.existsSync(goOnlineScript)) {
+    return {
+      ok: false,
+      message: '⚠️ 尚未安装 AGY 桥接插件，请先点击上方「🚀 一键安装 AGY 插件」',
+    };
+  }
+  const nodeBin = resolveSystemNodeBinary();
+  return new Promise((resolve) => {
+    execFile(
+      nodeBin,
+      [goOnlineScript],
+      { timeout: 14_000, windowsHide: true, encoding: 'utf8' },
+      (err, stdout) => {
+        try {
+          const parsed = JSON.parse(String(stdout || '').trim()) as {
+            ok?: boolean;
+            statusSummary?: string;
+            mode?: string;
+            localAgent?: { activeSessionCount?: number };
+            remoteHub?: { registered?: boolean; url?: string | null; error?: string };
+          };
+          if (parsed && typeof parsed === 'object') {
+            resolve({
+              ok: Boolean(parsed.ok),
+              mode: parsed.mode,
+              sessionCount: parsed.localAgent?.activeSessionCount ?? 0,
+              hubRegistered: Boolean(parsed.remoteHub?.registered),
+              hubUrl: parsed.remoteHub?.url ?? null,
+              message:
+                parsed.statusSummary ||
+                (parsed.ok
+                  ? '✅ 本机 AGY 已上线至网页中枢'
+                  : `⚠️ 上线未完全就绪：${parsed.remoteHub?.error || '请检查中枢连接'}`),
+            });
+            return;
+          }
+        } catch {
+          // fall through
+        }
+        resolve({
+          ok: !err,
+          message: err
+            ? `❌ 执行 /上线 失败：${err.message}`
+            : '✅ 已触发本机 AGY 节点上线同步',
+        });
+      }
+    );
+  });
 }
 
 const SUBAGENT_ROOT_FALLBACK_KEY = '__default_project__';
@@ -5970,28 +6199,60 @@ function registerIpcHandlers(): void {
           message: '⚠️ 请先填写有效的远端中枢地址 (Hub URL)，例如 https://<hub-host>:19541',
         };
       }
-      const currentPin =
+      const primaryCurrentPin =
         typeof payload?.currentPin === 'string' && payload.currentPin.trim()
           ? payload.currentPin.trim()
           : getEffectiveClusterConfig().hubPin;
-      const headers: Record<string, string> = currentPin ? { 'X-Remote-Pin': currentPin } : {};
-      const body = { currentPin, newPin };
-
-      let remoteRes = await postLocalJson(
-        `${candidates[0]}/api/admin/change-pin`,
-        body,
-        headers,
-        6000
+      const sharedCluster = readSharedKemiClusterConfig();
+      const candidateCurrentPins = Array.from(
+        new Set(
+          [
+            primaryCurrentPin,
+            getEffectiveClusterConfig().hubPin,
+            sharedCluster.pin,
+            ...previousHubPinsHistory,
+            DEFAULT_APP_SETTINGS.hubPin,
+          ]
+            .map((p) => (typeof p === 'string' ? p.trim() : ''))
+            .filter((p) => Boolean(p))
+        )
       );
-      if (!remoteRes.ok && candidates[1]) {
-        const fbRes = await postLocalJson(
-          `${candidates[1]}/api/admin/change-pin`,
+
+      const attemptChangeWithPin = async (tryPin: string) => {
+        const headers: Record<string, string> = tryPin ? { 'X-Remote-Pin': tryPin } : {};
+        const body = { currentPin: tryPin, newPin };
+        let res = await postLocalJson(
+          `${candidates[0]}/api/admin/change-pin`,
           body,
           headers,
           6000
         );
-        if (fbRes.ok || remoteRes.status === 0) {
-          remoteRes = fbRes;
+        if (!res.ok && candidates[1] && res.status === 0) {
+          const fbRes = await postLocalJson(
+            `${candidates[1]}/api/admin/change-pin`,
+            body,
+            headers,
+            6000
+          );
+          if (fbRes.ok || fbRes.status > 0) {
+            res = fbRes;
+          }
+        }
+        return res;
+      };
+
+      let remoteRes = await attemptChangeWithPin(candidateCurrentPins[0] || DEFAULT_APP_SETTINGS.hubPin);
+      if (!remoteRes.ok && remoteRes.status === 401) {
+        for (let i = 1; i < candidateCurrentPins.length; i += 1) {
+          const altRes = await attemptChangeWithPin(candidateCurrentPins[i]);
+          if (altRes.ok && altRes.data?.ok !== false) {
+            remoteRes = altRes;
+            break;
+          }
+          if (altRes.status !== 401) {
+            remoteRes = altRes;
+            break;
+          }
         }
       }
 
@@ -5999,7 +6260,7 @@ function registerIpcHandlers(): void {
         const errDetail = String(
           remoteRes.data?.error ||
             (remoteRes.status === 401
-              ? '当前 PIN 验证失败（请先用「仅保存本机连接配置」对齐现有服务器 PIN）'
+              ? '当前连接 PIN 验证失败（请先在上方「当前连接 PIN 密钥」填入服务器现有 PIN）'
               : remoteRes.status > 0
                 ? `HTTP ${remoteRes.status}`
                 : '无法连接到远端中枢服务器')
@@ -6010,16 +6271,251 @@ function registerIpcHandlers(): void {
         };
       }
 
+      recordPreviousHubPin(primaryCurrentPin);
+      recordPreviousHubPin(newPin);
       applySettingsPatch({
         hubUrl: targetHubUrl,
         hubPin: newPin,
       });
       return {
         ok: true,
-        message: '✅ 远端中枢与本机 PIN 密钥已同步修改！',
+        message: '✅ 远端中枢、本机桌宠与 AGY /上线 插件 PIN 密钥已同步更新！',
       };
     }
   );
+
+  ipcMain.handle(
+    'kemi:probe-remote-hub',
+    async (_e, payload?: { hubUrl?: string; hubPin?: string }): Promise<RemoteHubProbeResult> => {
+      const targetUrl = normalizeHubUrl(
+        payload?.hubUrl !== undefined ? payload.hubUrl : settings.hubUrl
+      );
+      const targetPin = normalizeHubPin(
+        payload?.hubPin !== undefined ? payload.hubPin : settings.hubPin,
+        DEFAULT_APP_SETTINGS.hubPin
+      );
+      const pluginInstalled = fs.existsSync(getAgyPluginTargetDir());
+      const [lsInfo, localAgentHealth] = await Promise.all([
+        discoverAntigravityLs().catch(() => null),
+        getJsonFast('http://127.0.0.1:19541/api/health', {}, 900).catch(() => ({
+          ok: false,
+          status: 0,
+          data: {},
+        })),
+      ]);
+      const localLsConnected = Boolean(lsInfo) || Boolean(agyStatus.connected);
+      const localNodeAgentRunning = Boolean(localAgentHealth.ok);
+
+      if (!targetUrl) {
+        return {
+          ok: true,
+          configured: false,
+          hubReachable: false,
+          authValid: false,
+          hubUrl: '',
+          nodeCount: 0,
+          sessionCount: 0,
+          localLsConnected,
+          pluginInstalled,
+          localNodeAgentRunning,
+          topologyMode: 'desktop_only',
+          message: '当前为纯桌面直连模式（本机 AGY ↔ KemiHolo 稳定联动，未配置远端网页中枢）',
+        };
+      }
+
+      const candidates = buildHubCandidateUrls(targetUrl);
+      const headers: Record<string, string> = targetPin ? { 'X-Remote-Pin': targetPin } : {};
+      let sessRes = await getJsonFast(`${candidates[0]}/api/sessions`, headers, 3200);
+      if (!sessRes.ok && candidates[1] && sessRes.status === 0) {
+        sessRes = await getJsonFast(`${candidates[1]}/api/sessions`, headers, 3200);
+      }
+
+      if (!sessRes.ok) {
+        let pingOk = false;
+        const pingRes = await getJsonFast(`${candidates[0]}/api/ping`, {}, 2000);
+        pingOk = pingRes.ok;
+        if (!pingOk && candidates[1]) {
+          const pingFb = await getJsonFast(`${candidates[1]}/api/ping`, {}, 2000);
+          pingOk = pingFb.ok;
+        }
+        return {
+          ok: false,
+          configured: true,
+          hubReachable: pingOk || sessRes.status === 401 || sessRes.status === 429,
+          authValid: false,
+          hubUrl: targetUrl,
+          nodeCount: 0,
+          sessionCount: 0,
+          localLsConnected,
+          pluginInstalled,
+          localNodeAgentRunning,
+          topologyMode: 'desktop_only',
+          message:
+            sessRes.status === 401
+              ? '⚠️ 网页中枢在线，但当前连接 PIN 不匹配（请对齐当前 PIN）'
+              : sessRes.status === 429
+                ? '⚠️ PIN 校验请求过于频繁，请稍候或直接点击下方一键修改 PIN'
+                : '❌ 无法连接到网页中枢，请检查地址或确认服务端已启动',
+        };
+      }
+
+      const raw = sessRes.data as unknown as {
+        nodes?: Array<{ online?: boolean }>;
+        sessions?: unknown[];
+      };
+      const nodes = Array.isArray(raw?.nodes) ? raw.nodes : [];
+      const onlineNodes = nodes.filter((n) => n?.online !== false).length || nodes.length;
+      const sessionCount = Array.isArray(raw?.sessions) ? raw.sessions.length : 0;
+
+      return {
+        ok: true,
+        configured: true,
+        hubReachable: true,
+        authValid: true,
+        hubUrl: targetUrl,
+        nodeCount: onlineNodes,
+        sessionCount,
+        localLsConnected,
+        pluginInstalled,
+        localNodeAgentRunning,
+        topologyMode: 'tri_link',
+        message: `🟢 三端全联动就绪（网页中枢在线 · ${onlineNodes} 台设备 / ${sessionCount} 个会话）`,
+      };
+    }
+  );
+
+  ipcMain.handle('kemi:go-online-hub', async (): Promise<GoOnlineHubResult> => {
+    writeSharedKemiClusterConfig(settings.hubUrl, settings.hubPin);
+    return runLocalAgyGoOnlineInteractive();
+  });
+
+  ipcMain.handle('kemi:open-hub-browser', async (_e, rawUrl?: string) => {
+    const targetUrl = normalizeHubUrl(rawUrl || settings.hubUrl);
+    if (!targetUrl) {
+      return { ok: false, message: '⚠️ 请先填写远端网页中枢地址 (Hub URL)' };
+    }
+    await shell.openExternal(targetUrl);
+    return { ok: true, url: targetUrl, message: `🌐 已在默认浏览器打开 ${targetUrl}` };
+  });
+
+  ipcMain.handle('kemi:sync-stage-to-web-hub', async (): Promise<SyncStageToWebHubResult> => {
+    return pushStagePreferencesToWebHub();
+  });
+
+  ipcMain.handle('kemi:sync-model-to-web-hub', async (): Promise<SyncModelToWebHubResult> => {
+    const { hubUrl, hubPin } = getEffectiveClusterConfig();
+    const candidates = buildHubCandidateUrls(hubUrl);
+    if (candidates.length === 0) {
+      return { ok: false, message: '⚠️ 请先填写并保存远端网页中枢地址 (Hub URL)' };
+    }
+    const headers: Record<string, string> = hubPin ? { 'X-Remote-Pin': hubPin } : {};
+    const activeBase = candidates[0];
+
+    // Built-in default Firefly 3.0
+    if (!persistedCustomModelFilePath || !fs.existsSync(persistedCustomModelFilePath)) {
+      let prefRes = await postLocalJson(
+        `${activeBase}/api/preferences`,
+        { preferences: { selectedModelSlug: 'firefly-3-0' } },
+        headers,
+        4500
+      );
+      if (!prefRes.ok && candidates[1] && prefRes.status === 0) {
+        prefRes = await postLocalJson(
+          `${candidates[1]}/api/preferences`,
+          { preferences: { selectedModelSlug: 'firefly-3-0' } },
+          headers,
+          4500
+        );
+      }
+      if (!prefRes.ok) {
+        return { ok: false, message: `❌ 同步角色至网页中枢失败 (HTTP ${prefRes.status || '离线'})` };
+      }
+      return {
+        ok: true,
+        slug: 'firefly-3-0',
+        modelName: '流萤 3.0',
+        message: '✅ 已将网页端 3D 角色同步切换为默认高精模「流萤 3.0」！',
+      };
+    }
+
+    const fileName = path.basename(persistedCustomModelFilePath);
+    const ext = path.extname(fileName).toLowerCase();
+    const displayTitle = settings.customModelName || path.basename(fileName, ext);
+
+    // Check if an identical model already exists on the Web Hub
+    const modelsRes = await getJsonFast(`${activeBase}/api/models`, headers, 3500);
+    if (modelsRes.ok) {
+      const rawModels = (
+        modelsRes.data as unknown as {
+          models?: Array<{ slug: string; name?: string; modelFile?: string }>;
+        }
+      )?.models;
+      if (Array.isArray(rawModels)) {
+        const matched = rawModels.find(
+          (m) =>
+            (m.modelFile && m.modelFile.toLowerCase() === fileName.toLowerCase()) ||
+            (m.name && m.name.toLowerCase() === displayTitle.toLowerCase())
+        );
+        if (matched?.slug) {
+          const sw = await postLocalJson(
+            `${activeBase}/api/preferences`,
+            { preferences: { selectedModelSlug: matched.slug } },
+            headers,
+            4500
+          );
+          if (sw.ok) {
+            return {
+              ok: true,
+              slug: matched.slug,
+              modelName: matched.name || displayTitle,
+              message: `✅ 已将网页端 3D 角色同步切换为「${matched.name || displayTitle}」！`,
+            };
+          }
+        }
+      }
+    }
+
+    if (ext !== '.vrm' && ext !== '.pmx') {
+      return {
+        ok: false,
+        message: '⚠️ 网页端支持同步内置「流萤 3.0」或自定义 .vrm / .pmx 角色模型',
+      };
+    }
+
+    try {
+      const fileBuf = fs.readFileSync(persistedCustomModelFilePath);
+      if (fileBuf.length > 82 * 1024 * 1024) {
+        return { ok: false, message: '⚠️ 模型文件超过 82MB 上传上限，请在网页端直接上传' };
+      }
+      const uploadRes = await postLocalJson(
+        `${activeBase}/api/models/upload`,
+        {
+          fileName,
+          dataBase64: fileBuf.toString('base64'),
+        },
+        headers,
+        30_000
+      );
+      if (!uploadRes.ok || uploadRes.data?.ok === false) {
+        return {
+          ok: false,
+          message: `❌ 上传同步模型至网页端失败：${String(uploadRes.data?.error || `HTTP ${uploadRes.status}`)}`,
+        };
+      }
+      const newSlug = String(uploadRes.data?.slug || '');
+      return {
+        ok: true,
+        slug: newSlug,
+        modelName: displayTitle,
+        message: `✅ 已将「${displayTitle}」上传并同步设为网页端当前 3D 角色！`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message: `❌ 读取本地模型文件失败：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  });
 
   ipcMain.handle('kemi:select-custom-agy-exe', async () => {
     const parent = controlWindow && !controlWindow.isDestroyed() ? controlWindow : undefined;
