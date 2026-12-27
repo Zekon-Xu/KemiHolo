@@ -1,0 +1,3517 @@
+import net from 'node:net';
+import http from 'node:http';
+import https from 'node:https';
+import dgram from 'node:dgram';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+import { execFile, execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PUBLIC_DIR = path.resolve(__dirname, 'public');
+const DATA_DIR = path.resolve(process.env.DATA_DIR || __dirname);
+const NODES_FILE = path.join(DATA_DIR, 'nodes.json');
+const INBOX_FILE = path.join(DATA_DIR, 'inbox.json');
+const PREFS_FILE = path.join(DATA_DIR, 'web-preferences.json');
+const HUB_AUTH_FILE = path.join(DATA_DIR, 'hub-auth.json');
+const USER_MODELS_DIR = path.join(DATA_DIR, 'user-models');
+const WALLPAPER_DIR = path.join(DATA_DIR, 'wallpapers');
+const CERTS_DIR = path.resolve(process.env.CERTS_DIR || path.join(DATA_DIR, 'certs'));
+
+const PORT = Number.parseInt(process.env.PORT || '19541', 10) || 19541;
+const HOST = (process.env.HOST || '0.0.0.0').trim();
+const DEVICE_NAME = (process.env.DEVICE_NAME || os.hostname() || 'AGY-PC').trim();
+const ROLE = (process.env.ROLE || 'auto').trim().toLowerCase(); // 'hub' | 'agent' | 'auto'
+const ENABLE_TLS = process.env.ENABLE_TLS !== undefined
+  ? process.env.ENABLE_TLS !== '0'
+  : ROLE !== 'agent';
+
+const KEMI_BASE_URL = (process.env.KEMI_BASE_URL || 'http://127.0.0.1:19540').replace(/\/+$/, '');
+const KEMI_EVENT_URL = process.env.KEMI_EVENT_URL || `${KEMI_BASE_URL}/event`;
+
+// Cluster / Zero-Port-Scan Discovery configuration
+const CLUSTER_TOKEN = (process.env.CLUSTER_TOKEN || '').trim();
+const HUB_URLS = (process.env.HUB_URL || '')
+  .split(',')
+  .map((s) => s.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+const DISCOVERY_ENABLED = process.env.DISCOVERY !== '0';
+const DISCOVERY_UDP_PORT = Number.parseInt(process.env.DISCOVERY_UDP_PORT || String(PORT), 10) || PORT;
+
+const NODE_UID = (process.env.NODE_UID || '').trim()
+  || `node_${crypto.createHash('sha256').update(`${os.hostname()}:${PORT}`).digest('hex').slice(0, 12)}`;
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+const IS_LOOPBACK_HOST = LOOPBACK_HOSTS.has(HOST.toLowerCase());
+const ALLOW_NO_PIN = process.env.ALLOW_NO_PIN === '1' || process.env.ALLOW_NO_PIN === 'true';
+const CUSTOM_PIN_RE = /^[\x21-\x7E]{4,64}$/;
+
+function loadPersistedHubPinSync() {
+  try {
+    if (fs.existsSync(HUB_AUTH_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(HUB_AUTH_FILE, 'utf8'));
+      if (typeof parsed?.pin === 'string' && CUSTOM_PIN_RE.test(parsed.pin.trim())) {
+        return parsed.pin.trim();
+      }
+    }
+  } catch {}
+  return '';
+}
+
+const PERSISTED_PIN = loadPersistedHubPinSync();
+const CONFIGURED_PIN = (PERSISTED_PIN || process.env.REMOTE_PIN || process.env.PIN || '').trim();
+const PIN_DEFAULT_SEEDED = !CONFIGURED_PIN && !IS_LOOPBACK_HOST && !ALLOW_NO_PIN;
+let currentRemotePin = CONFIGURED_PIN || (PIN_DEFAULT_SEEDED ? '123456' : '');
+
+const APP_DATA_DIR = process.env.ANTIGRAVITY_APP_DATA_DIR
+  || path.join(os.homedir(), '.gemini', 'antigravity');
+const BRAIN_DIR = path.resolve(process.env.BRAIN_DIR || path.join(APP_DATA_DIR, 'brain'));
+const DAEMON_DIR = path.resolve(path.join(APP_DATA_DIR, 'daemon'));
+
+const CONVERSATION_ID_RE = /^[0-9a-f-]{36}$/i;
+const VALID_HOLO_STATES = new Set(['idle', 'thinking', 'working', 'subagents', 'waiting_input', 'error', 'celebrate']);
+const PIN_RATE_WINDOW_MS = 5 * 60 * 1000;
+const PIN_MAX_FAILURES = 10;
+const failedPinAttempts = new Map();
+
+// Live auto-discovered peer nodes: Map<nodeUid, DiscoveredNode>
+const discoveredNodes = new Map();
+// Pending commands for one-way NAT tunnel nodes: Map<nodeUid, Command[]>
+const pendingCommandQueues = new Map();
+// In-flight waiters for command execution acks: Map<commandId, (result) => void>
+const pendingCommandWaiters = new Map();
+
+// Live AGY Hook granular states: Map<conversationId, LiveActivity>
+const liveHookStates = new Map();
+let latestNodeHookActivity = null;
+let runtimeLsOverride = null;
+let tlsMuxActive = false;
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.spa': 'image/png',
+  '.sph': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.vrma': 'model/gltf-binary',
+  '.vrm': 'model/gltf-binary',
+  '.glb': 'model/gltf-binary',
+  '.pmx': 'application/octet-stream',
+  '.pmd': 'application/octet-stream',
+  '.vmd': 'application/octet-stream',
+  '.tga': 'application/octet-stream',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.flac': 'audio/flac',
+};
+
+const MODEL_IMAGE_FALLBACK_EXTS = new Set([
+  '.bmp',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.spa',
+  '.sph',
+  '.tga',
+  '.webp',
+]);
+
+function crc32Buf(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k += 1) {
+      c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, 'ascii');
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32Buf(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
+}
+
+const ONE_BY_ONE_WHITE_PNG = (() => {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(1, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const idat = zlib.deflateSync(Buffer.from([0, 255, 255, 255, 255]));
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    makePngChunk('IHDR', ihdr),
+    makePngChunk('IDAT', idat),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+})();
+
+const CURATED_WEB_MODELS_META = {
+  'firefly-3-0': {
+    order: 1,
+    name: '流萤 3.0',
+    fullName: '流萤 3.0 (Firefly)',
+    personaName: '流萤',
+    tag: '★ 默认高精模 · 星穹铁道',
+    accent: '#34d399',
+  },
+  'default-firefly-pmx': {
+    order: 1,
+    name: '流萤 3.0',
+    fullName: '流萤 3.0 (Firefly)',
+    personaName: '流萤',
+    tag: '★ 默认高精模 · 星穹铁道',
+    accent: '#34d399',
+  },
+  kokomi: {
+    order: 2,
+    name: '珊瑚宫心海',
+    fullName: '珊瑚宫心海 (Kokomi)',
+    personaName: '珊瑚宫心海',
+    tag: '★ 海祇岛现人神巫女 · 原神',
+    accent: '#38bdf8',
+  },
+  furina: {
+    order: 3,
+    name: '小礼帽 芙宁娜',
+    fullName: '小礼帽 芙宁娜 1.0',
+    personaName: '芙宁娜',
+    tag: '★ 枫丹水神大明星 · 原神',
+    accent: '#60a5fa',
+  },
+  reine: {
+    order: 4,
+    name: '兰音Reine',
+    fullName: '兰音Reine · 蝴蝶晚礼服',
+    personaName: '兰音Reine',
+    tag: '★ 虚拟歌姬 · 华丽蝴蝶晚礼服',
+    accent: '#c084fc',
+  },
+  nahida: {
+    order: 5,
+    name: '纳西妲',
+    fullName: '纳西妲 (Nahida)',
+    personaName: '纳西妲',
+    tag: '★ 须弥小吉祥草王 · 原神',
+    accent: '#a3e635',
+  },
+  keqing: {
+    order: 6,
+    name: '刻晴',
+    fullName: '刻晴 (Keqing)',
+    personaName: '刻晴',
+    tag: '★ 璃月七星玉衡星 · 原神',
+    accent: '#a78bfa',
+  },
+  'yae-miko': {
+    order: 7,
+    name: '八重神子',
+    fullName: '八重神子 (Yae Miko)',
+    personaName: '八重神子',
+    accent: '#f472b6',
+    tag: '★ 鸣神大社宫司 · 原神',
+  },
+  nilou: {
+    order: 8,
+    name: '妮露',
+    fullName: '妮露 (Nilou)',
+    personaName: '妮露',
+    tag: '★ 祖拜尔剧场之星 · 原神',
+    accent: '#22d3ee',
+  },
+};
+
+const DEFAULT_WEB_PREFERENCES = {
+  prefsSchemaVersion: 2,
+  selectedModelSlug: 'firefly-3-0',
+  hiddenModelSlugs: [],
+  characterVisible: true,
+  spectrumEnabled: true,
+  dioramaEnabled: true,
+  lightingPreset: 'hsr-figurine',
+  shadingMode: 'soft',
+  sceneBrightness: 0.76,
+  characterScale: 1.12,
+  backgroundMode: 'default',
+  backgroundColor: '#070b19',
+  backgroundGradientEnd: '#161b33',
+  customWallpaperUrl: null,
+  quickAskFamily: 'helium',
+  quickAskEffort: 'medium',
+  quickAskUseRoleCard: true,
+  hudClickAction: 'walk_away',
+  cursorTrailMode: 'fluorescence',
+  cursorTrailColor: '#4fd1c5',
+  updatedAt: null,
+};
+
+let cachedWebPrefs = null;
+
+async function loadWebPreferences() {
+  if (cachedWebPrefs) return cachedWebPrefs;
+  try {
+    const raw = await fsp.readFile(PREFS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) || {};
+    const ver = Number(parsed.prefsSchemaVersion) || 0;
+    let migrated = false;
+    if (ver < 2) {
+      const sc = Number(parsed.characterScale);
+      if (!Number.isFinite(sc) || (sc >= 1.26 && sc <= 1.38)) {
+        parsed.characterScale = 1.12;
+      }
+      parsed.prefsSchemaVersion = 2;
+      migrated = true;
+    }
+    cachedWebPrefs = { ...DEFAULT_WEB_PREFERENCES, ...parsed };
+    if (migrated) {
+      await fsp.writeFile(PREFS_FILE, JSON.stringify(cachedWebPrefs, null, 2), 'utf8').catch(() => {});
+    }
+    return cachedWebPrefs;
+  } catch {
+    cachedWebPrefs = { ...DEFAULT_WEB_PREFERENCES };
+    return cachedWebPrefs;
+  }
+}
+
+async function saveWebPreferences(patch = {}) {
+  const prev = await loadWebPreferences();
+  const allowedKeys = Object.keys(DEFAULT_WEB_PREFERENCES);
+  const next = { ...prev };
+  for (const k of allowedKeys) {
+    if (patch[k] !== undefined && k !== 'updatedAt') {
+      next[k] = patch[k];
+    }
+  }
+  if (!Array.isArray(next.hiddenModelSlugs)) next.hiddenModelSlugs = [];
+  next.updatedAt = new Date().toISOString();
+  cachedWebPrefs = next;
+  await fsp.mkdir(path.dirname(PREFS_FILE), { recursive: true });
+  await fsp.writeFile(PREFS_FILE, JSON.stringify(next, null, 2), 'utf8');
+  return next;
+}
+
+async function scanModelSubfolders(rootDir, urlPrefix, isUserUploaded = false) {
+  const out = [];
+  try {
+    const dirs = await fsp.readdir(rootDir, { withFileTypes: true });
+    for (const ent of dirs) {
+      if (!ent.isDirectory()) continue;
+      const slug = ent.name;
+      const dirPath = path.join(rootDir, slug);
+      let files = [];
+      try {
+        files = await fsp.readdir(dirPath);
+      } catch {
+        continue;
+      }
+      const modelFile = files.find((f) => /\.(pmx|vrm)$/i.test(f));
+      if (!modelFile) continue;
+      const ext = path.extname(modelFile).toLowerCase();
+      const format = ext === '.vrm' ? 'vrm' : 'pmx';
+      const baseName = path.basename(modelFile, ext);
+      let customMeta = null;
+      if (files.includes('meta.json')) {
+        try {
+          customMeta = JSON.parse(await fsp.readFile(path.join(dirPath, 'meta.json'), 'utf8'));
+        } catch {}
+      }
+      const meta = CURATED_WEB_MODELS_META[slug] || {
+        order: isUserUploaded ? 2 : 50,
+        name: customMeta?.name || baseName,
+        fullName: customMeta?.fullName || baseName,
+        personaName: customMeta?.personaName || baseName,
+        tag:
+          customMeta?.tag ||
+          (isUserUploaded
+            ? `★ 用户上传 ${format.toUpperCase()} 模型 (.${format})`
+            : format === 'vrm'
+              ? '3D VRM 角色 (.vrm)'
+              : '高精 MMD 角色 (.pmx)'),
+        accent: format === 'vrm' ? '#ec4899' : '#38bdf8',
+      };
+      const modelUrl = `${urlPrefix}/${encodeURIComponent(slug)}/${encodeURIComponent(modelFile)}`;
+      out.push({
+        slug,
+        order: meta.order,
+        name: meta.name,
+        fullName: meta.fullName,
+        personaName: meta.personaName,
+        tag: meta.tag,
+        accent: meta.accent,
+        format,
+        isUserUploaded,
+        modelFile,
+        modelUrl,
+        pmxFile: modelFile,
+        pmxUrl: modelUrl,
+      });
+    }
+  } catch {}
+  return out;
+}
+
+async function discoverHostedWebModels() {
+  const [publicModels, bundleFallbackModels, userModels] = await Promise.all([
+    scanModelSubfolders(path.join(PUBLIC_DIR, 'models'), '/models', false),
+    scanModelSubfolders(path.join(PUBLIC_DIR, 'holo-bundle', 'models'), '/holo-bundle/models', false),
+    scanModelSubfolders(USER_MODELS_DIR, '/user-models', true),
+  ]);
+
+  const bySlug = new Map();
+  for (const m of publicModels) bySlug.set(m.slug, m);
+  // If public/models has neither firefly-3-0 nor default-firefly-pmx (fresh Git clone), include bundled Firefly 3.0!
+  if (!bySlug.has('firefly-3-0') && !bySlug.has('default-firefly-pmx')) {
+    for (const m of bundleFallbackModels) {
+      const normalizedSlug = m.slug === 'default-firefly-pmx' ? 'firefly-3-0' : m.slug;
+      bySlug.set(normalizedSlug, { ...m, slug: normalizedSlug });
+    }
+  }
+  for (const m of userModels) {
+    bySlug.set(m.slug, m);
+  }
+
+  const results = Array.from(bySlug.values());
+  const hasFireflySlug = results.some((m) => m.slug === 'firefly-3-0');
+  const filtered = hasFireflySlug
+    ? results.filter((m) => m.slug !== 'default-firefly-pmx')
+    : results;
+  filtered.sort((a, b) => a.order - b.order || a.name.localeCompare(b.name, 'zh-CN'));
+  return filtered;
+}
+
+// ============================================================================
+// Network, HTTP/HTTPS Client (Self-Signed TLS Safe & Proxy-Free) & Security
+// ============================================================================
+
+function getLanAddresses() {
+  const nets = os.networkInterfaces();
+  const addrs = [];
+  for (const [iface, infos] of Object.entries(nets)) {
+    if (!infos) continue;
+    for (const info of infos) {
+      if (info.family === 'IPv4' && !info.internal) {
+        addrs.push({
+          interface: iface,
+          address: info.address,
+          netmask: info.netmask || '255.255.255.0',
+          cidr: info.cidr || `${info.address}/24`,
+        });
+      }
+    }
+  }
+  return addrs;
+}
+
+function getDirectedBroadcastAddresses() {
+  const targets = new Set(['255.255.255.255']);
+  for (const item of getLanAddresses()) {
+    const ipParts = item.address.split('.').map(Number);
+    const maskParts = (item.netmask || '255.255.255.0').split('.').map(Number);
+    if (ipParts.length === 4 && maskParts.length === 4) {
+      const bcast = ipParts.map((octet, idx) => (octet | (~maskParts[idx] & 255))).join('.');
+      if (bcast !== item.address) targets.add(bcast);
+    }
+  }
+  return Array.from(targets);
+}
+
+function safeEqual(a, b) {
+  const bufA = Buffer.from(String(a), 'utf8');
+  const bufB = Buffer.from(String(b), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function checkClusterTokenAuth(req) {
+  if (!CLUSTER_TOKEN) return false;
+  const headerToken = req.headers['x-cluster-token'];
+  const provided = Array.isArray(headerToken) ? headerToken[0] : (headerToken || '');
+  if (!provided) return false;
+  return safeEqual(provided.trim(), CLUSTER_TOKEN);
+}
+
+function checkPinAuth(req) {
+  if (checkClusterTokenAuth(req)) return true;
+  if (!currentRemotePin) return true;
+  const headerPin = req.headers['x-remote-pin'];
+  const provided = Array.isArray(headerPin) ? headerPin[0] : (headerPin || '');
+  if (!provided) return false;
+  return safeEqual(provided.trim(), currentRemotePin);
+}
+
+function normalizeRemoteIp(rawIp) {
+  const ip = String(rawIp || '').trim();
+  return ip.startsWith('::ffff:') ? ip.slice(7) : ip;
+}
+
+function getClientIp(req) {
+  return normalizeRemoteIp(req.socket?.remoteAddress || 'unknown');
+}
+
+function isTrustedLocalLoopbackCli(req) {
+  if (req.headers.origin) return false; // Never bypass PIN for browser requests carrying Origin
+  const ip = getClientIp(req);
+  return ip === '127.0.0.1' || ip === '::1';
+}
+
+function checkRateLimit(ip) {
+  const entry = failedPinAttempts.get(ip);
+  if (!entry) return { limited: false };
+  const now = Date.now();
+  if (now >= entry.resetAt) {
+    failedPinAttempts.delete(ip);
+    return { limited: false };
+  }
+  if (entry.count >= PIN_MAX_FAILURES) {
+    return {
+      limited: true,
+      retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)),
+    };
+  }
+  return { limited: false };
+}
+
+function recordPinFailure(ip) {
+  const now = Date.now();
+  const existing = failedPinAttempts.get(ip);
+  if (!existing || now >= existing.resetAt) {
+    const next = { count: 1, resetAt: now + PIN_RATE_WINDOW_MS };
+    failedPinAttempts.set(ip, next);
+    return next;
+  }
+  existing.count += 1;
+  return existing;
+}
+
+function isSameOriginRequest(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  const host = (req.headers.host || '').trim().toLowerCase();
+  if (!host) return false;
+  try {
+    const originHost = new URL(String(origin)).host.toLowerCase();
+    return originHost === host;
+  } catch {
+    return false;
+  }
+}
+
+function isValidConversationId(id) {
+  if (typeof id !== 'string' || !CONVERSATION_ID_RE.test(id)) return false;
+  if (id.includes('..')) return false;
+  const resolved = path.resolve(BRAIN_DIR, id);
+  return resolved.startsWith(BRAIN_DIR + path.sep);
+}
+
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+async function readRawBody(req, maxBytes = 85 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let tooLarge = false;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      if (tooLarge) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        tooLarge = true;
+        req.resume();
+        const err = new Error('上传文件体积超出限制 (最大 85MB)');
+        err.statusCode = 413;
+        reject(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (tooLarge) return;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on('error', reject);
+  });
+}
+
+async function readJsonBody(req, maxBytes = 256 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let tooLarge = false;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      if (tooLarge) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        tooLarge = true;
+        req.resume();
+        const err = new Error('Request body too large');
+        err.statusCode = 413;
+        reject(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (tooLarge) return;
+      if (chunks.length === 0) return resolve({});
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        reject(new Error('Invalid JSON body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+// Direct http/https request helper (bypasses system HTTP_PROXY for LAN & accepts self-signed cluster TLS)
+function fetchJsonWithTimeout(urlStr, options = {}, timeoutMs = 3000) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(urlStr);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const isHttps = parsed.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const bodyBuf = options.body !== undefined
+      ? (Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body), 'utf8'))
+      : null;
+
+    const headers = { ...(options.headers || {}) };
+    if (bodyBuf && headers['Content-Length'] === undefined) {
+      headers['Content-Length'] = bodyBuf.length;
+    }
+
+    const reqOpts = {
+      protocol: parsed.protocol,
+      hostname: parsed.hostname,
+      port: parsed.port || (isHttps ? 443 : 80),
+      path: `${parsed.pathname}${parsed.search}`,
+      method: options.method || 'GET',
+      headers,
+      ...(isHttps ? { rejectUnauthorized: false } : {}),
+    };
+
+    let settled = false;
+    const req = transport.request(reqOpts, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const text = Buffer.concat(chunks).toString('utf8');
+        let data = {};
+        try {
+          data = text ? JSON.parse(text) : {};
+        } catch {
+          data = { raw: text };
+        }
+        resolve({
+          ok: res.statusCode >= 200 && res.statusCode < 300,
+          status: res.statusCode || 0,
+          data,
+        });
+      });
+    });
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const err = new Error('Request timed out');
+      err.name = 'AbortError';
+      req.destroy();
+      reject(err);
+    }, timeoutMs);
+
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
+}
+
+// ============================================================================
+// 3-Way Linkage: KemiHolo.exe (127.0.0.1:19540) + Live AGY Hook Activity
+// ============================================================================
+
+let cachedHoloStatus = { holoOnline: false, holoState: null, checkedAt: 0 };
+
+async function getKemiHoloStatus(force = false) {
+  const now = Date.now();
+  if (!force && now - cachedHoloStatus.checkedAt < 4000) {
+    return cachedHoloStatus;
+  }
+  try {
+    const res = await fetchJsonWithTimeout(`${KEMI_BASE_URL}/health`, {}, 550);
+    if (res.ok) {
+      let holoState = res.data?.state || res.data?.currentState || null;
+      if (!holoState) {
+        try {
+          const stRes = await fetchJsonWithTimeout(`${KEMI_BASE_URL}/state`, {}, 450);
+          if (stRes.ok) holoState = stRes.data?.state || stRes.data?.currentState || 'idle';
+        } catch {}
+      }
+      cachedHoloStatus = { holoOnline: true, holoState: holoState || 'idle', checkedAt: now };
+      return cachedHoloStatus;
+    }
+  } catch {}
+  cachedHoloStatus = { holoOnline: false, holoState: null, checkedAt: now };
+  return cachedHoloStatus;
+}
+
+async function notifyKemiHolo(payload) {
+  try {
+    const res = await fetchJsonWithTimeout(KEMI_EVENT_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }, 800);
+    if (res.ok) {
+      cachedHoloStatus = {
+        holoOnline: true,
+        holoState: payload.state || cachedHoloStatus.holoState || 'idle',
+        checkedAt: Date.now(),
+      };
+    }
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+function formatHookActivityLabel(state, toolName, subagentCount, message) {
+  const custom = cleanSnippet(message || '', 36);
+  switch (state) {
+    case 'thinking':
+      return { icon: '🧠', label: custom || '思考规划中' };
+    case 'working':
+      return { icon: '🛠️', label: toolName ? `执行 ${toolName}` : (custom || '调用工具中') };
+    case 'subagents':
+      return { icon: '🐝', label: subagentCount ? `${subagentCount} 个子代理协作` : (custom || '多代理并行中') };
+    case 'waiting_input':
+      return { icon: '❓', label: custom || '等待你确认!' };
+    case 'error':
+      return { icon: '⚠️', label: custom || '执行异常' };
+    case 'celebrate':
+      return { icon: '✨', label: custom || '任务已完成' };
+    default:
+      return { icon: '😌', label: custom || '空闲待机' };
+  }
+}
+
+function getFreshActivity(activity) {
+  if (!activity) return null;
+  const ageMs = Date.now() - activity.updatedAtMs;
+  const ttlMs = activity.state === 'waiting_input' || activity.state === 'error'
+    ? 15 * 60 * 1000
+    : (activity.state === 'celebrate' ? 60 * 1000 : 120 * 1000);
+  if (ageMs > ttlMs) return null;
+  if (activity.state === 'idle') return null;
+  return {
+    state: activity.state,
+    icon: activity.icon,
+    label: activity.label,
+    toolName: activity.toolName || '',
+    subagentCount: Number(activity.subagentCount) || 0,
+    hookEventName: activity.hookEventName || '',
+    updatedAt: activity.updatedAt,
+  };
+}
+
+function recordHookActivity(body) {
+  const rawState = String(body.state || 'working').trim().toLowerCase();
+  const state = VALID_HOLO_STATES.has(rawState) ? rawState : 'working';
+  const toolName = String(body.toolName || '').trim().slice(0, 48);
+  const subagentCount = Number(body.subagentCount) || 0;
+  const hookEventName = String(body.hookEventName || body.event || '').trim().slice(0, 40);
+  const convId = String(body.conversationId || '').trim();
+  const rootConvId = String(body.rootConversationId || '').trim();
+  const { icon, label } = formatHookActivityLabel(state, toolName, subagentCount, body.message);
+
+  const entry = {
+    conversationId: convId,
+    rootConversationId: rootConvId,
+    state,
+    icon: String(body.icon || icon).slice(0, 8),
+    label,
+    toolName,
+    subagentCount,
+    hookEventName,
+    updatedAtMs: Date.now(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (convId) liveHookStates.set(convId, entry);
+  if (rootConvId) liveHookStates.set(rootConvId, entry);
+  latestNodeHookActivity = entry;
+
+  // Prune old hook entries
+  if (liveHookStates.size > 100) {
+    for (const [k, v] of liveHookStates.entries()) {
+      if (Date.now() - v.updatedAtMs > 20 * 60 * 1000) liveHookStates.delete(k);
+    }
+  }
+  return entry;
+}
+
+// ============================================================================
+// Live Antigravity Process & Daemon Port Auto-Discovery
+// ============================================================================
+
+let cachedLsConfig = null;
+let cachedLsCheckedAt = 0;
+
+function isPidAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+async function probeLsEndpoint(address, csrfToken, timeoutMs = 1200) {
+  if (!address || !csrfToken) return false;
+  try {
+    const res = await fetchJsonWithTimeout(
+      `http://${address}/product.v1.ConversationService/ListConversations`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': csrfToken,
+          'x-codeium-csrf-token': csrfToken,
+        },
+        body: JSON.stringify({ pageSize: 1 }),
+      },
+      timeoutMs,
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function discoverLocalLsConfig(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedLsConfig && now - cachedLsCheckedAt < 18_000) {
+    if (!cachedLsConfig.pid || isPidAlive(cachedLsConfig.pid)) {
+      return cachedLsConfig;
+    }
+  }
+
+  const defaultProjectId = (runtimeLsOverride?.projectId || process.env.ANTIGRAVITY_PROJECT_ID || '').trim();
+
+  // 0. Try hot-refreshed credentials from /agy-online (`POST /api/refresh-ls`)
+  if (runtimeLsOverride?.address && runtimeLsOverride?.csrfToken) {
+    if (await probeLsEndpoint(runtimeLsOverride.address, runtimeLsOverride.csrfToken, 1000)) {
+      cachedLsConfig = {
+        available: true,
+        address: runtimeLsOverride.address,
+        csrfToken: runtimeLsOverride.csrfToken,
+        projectId: defaultProjectId,
+        pid: 0,
+        source: 'plugin_refresh',
+      };
+      cachedLsCheckedAt = now;
+      return cachedLsConfig;
+    }
+  }
+
+  // 1. Try inherited environment variables
+  const envAddr = (process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  const envCsrf = (process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  if (envAddr && envCsrf && await probeLsEndpoint(envAddr, envCsrf, 1000)) {
+    cachedLsConfig = {
+      available: true,
+      address: envAddr,
+      csrfToken: envCsrf,
+      projectId: defaultProjectId,
+      pid: 0,
+      source: 'env',
+    };
+    cachedLsCheckedAt = now;
+    return cachedLsConfig;
+  }
+
+  // 2. Auto-discover from ~/.gemini/antigravity/daemon/hub_*.json
+  try {
+    const files = await fsp.readdir(DAEMON_DIR);
+    const hubFiles = [];
+    for (const f of files) {
+      if (!f.startsWith('hub_') || !f.endsWith('.json')) continue;
+      const fp = path.join(DAEMON_DIR, f);
+      try {
+        const st = await fsp.stat(fp);
+        hubFiles.push({ fp, mtimeMs: st.mtimeMs });
+      } catch {}
+    }
+    hubFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    for (const item of hubFiles.slice(0, 8)) {
+      try {
+        const raw = await fsp.readFile(item.fp, 'utf8');
+        const info = JSON.parse(raw);
+        if (!info.httpPort || !info.csrfToken) continue;
+        if (info.pid && !isPidAlive(info.pid)) continue;
+        const candidateAddr = `127.0.0.1:${info.httpPort}`;
+        if (await probeLsEndpoint(candidateAddr, info.csrfToken, 1000)) {
+          cachedLsConfig = {
+            available: true,
+            address: candidateAddr,
+            csrfToken: String(info.csrfToken),
+            projectId: defaultProjectId,
+            pid: Number(info.pid) || 0,
+            lsVersion: info.lsVersion || '',
+            source: 'daemon_json',
+          };
+          cachedLsCheckedAt = now;
+          return cachedLsConfig;
+        }
+      } catch {}
+    }
+  } catch {}
+
+  cachedLsConfig = {
+    available: false,
+    address: '',
+    csrfToken: '',
+    projectId: defaultProjectId,
+    pid: 0,
+    source: 'none',
+  };
+  cachedLsCheckedAt = now;
+  return cachedLsConfig;
+}
+
+async function callLsRpc(rpcPath, body = {}, timeoutMs = 4000) {
+  let ls = await discoverLocalLsConfig(false);
+  if (!ls.available) {
+    return { ok: false, reason: 'ls_unavailable' };
+  }
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const endpoint = `http://${ls.address}${rpcPath}`;
+    try {
+      const res = await fetchJsonWithTimeout(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': ls.csrfToken,
+          'x-codeium-csrf-token': ls.csrfToken,
+        },
+        body: JSON.stringify(body),
+      }, timeoutMs);
+      if (res.ok) {
+        return { ok: true, data: res.data, lsSource: ls.source };
+      }
+      if (attempt === 0 && (res.status === 401 || res.status === 403 || res.status >= 500)) {
+        ls = await discoverLocalLsConfig(true);
+        if (!ls.available) return { ok: false, reason: `http_${res.status}`, error: res.data };
+        continue;
+      }
+      return { ok: false, reason: `http_${res.status}`, error: res.data };
+    } catch (err) {
+      if (attempt === 0) {
+        ls = await discoverLocalLsConfig(true);
+        if (!ls.available) return { ok: false, reason: 'unreachable', error: err.message };
+        continue;
+      }
+      return { ok: false, reason: 'unreachable', error: err.message };
+    }
+  }
+  return { ok: false, reason: 'unreachable' };
+}
+
+async function callConversationService(method, body = {}, timeoutMs = 3500) {
+  return callLsRpc(`/product.v1.ConversationService/${method}`, body, timeoutMs);
+}
+
+async function sendReplyToConversation(conversationId, text, timeoutMs = 6500) {
+  return callLsRpc(
+    '/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage',
+    {
+      cascadeId: conversationId,
+      items: [{ text }],
+    },
+    timeoutMs,
+  );
+}
+
+async function getLocalAgyPresence(forceHolo = false) {
+  const [ls, holo] = await Promise.all([
+    discoverLocalLsConfig(false),
+    ROLE === 'hub' ? Promise.resolve({ holoOnline: false, holoState: null }) : getKemiHoloStatus(forceHolo),
+  ]);
+  const hasBrainDir = fs.existsSync(BRAIN_DIR);
+  const hasAppData = fs.existsSync(APP_DATA_DIR);
+  return {
+    hasLocalAgy: Boolean(ls.available || hasBrainDir || hasAppData),
+    agyRunning: Boolean(ls.available),
+    lsConnected: Boolean(ls.available),
+    lsSource: ls.source,
+    lsAddress: ls.address || null,
+    holoOnline: Boolean(holo.holoOnline),
+    holoState: holo.holoState || null,
+    latestActivity: getFreshActivity(latestNodeHookActivity),
+  };
+}
+
+// ============================================================================
+// Local Brain Transcript Reader (Read-only Fallback & Message Enrichment)
+// ============================================================================
+
+function cleanSnippet(text, maxLen = 140) {
+  if (!text || typeof text !== 'string') return '';
+  let cleaned = text
+    .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/g, ' ')
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, ' ')
+    .replace(/<\/?USER_REQUEST>/g, ' ')
+    .replace(/\[KEMI_ROLE_CARD_START\][\s\S]*?\[KEMI_ROLE_CARD_END\]\s*/g, ' ')
+    .replace(/\[KEMI_ROLE_CARD_START\][\s\S]*$/g, ' ')
+    .replace(/```[\s\S]*?```/g, '[代码块]')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length > maxLen) {
+    cleaned = cleaned.slice(0, maxLen - 1) + '…';
+  }
+  return cleaned;
+}
+
+function cleanMessageText(text, maxLen = 1800) {
+  if (!text || typeof text !== 'string') return '';
+  let cleaned = text
+    .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/g, '')
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
+    .replace(/<\/?USER_REQUEST>/g, '')
+    .replace(/\[KEMI_ROLE_CARD_START\][\s\S]*?\[KEMI_ROLE_CARD_END\]\s*/g, '')
+    .replace(/\[KEMI_ROLE_CARD_START\][\s\S]*$/g, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (cleaned.length > maxLen) {
+    cleaned = cleaned.slice(0, maxLen - 1) + '…';
+  }
+  return cleaned;
+}
+
+async function readHeadAndTailLines(filePath, headBytes = 48 * 1024, tailBytes = 192 * 1024) {
+  const stat = await fsp.stat(filePath);
+  if (stat.size === 0) return [];
+  if (stat.size <= headBytes + tailBytes) {
+    const raw = await fsp.readFile(filePath, 'utf8');
+    return raw.split('\n').filter(Boolean);
+  }
+  const fh = await fsp.open(filePath, 'r');
+  try {
+    const headBuf = Buffer.alloc(headBytes);
+    const { bytesRead: hRead } = await fh.read(headBuf, 0, headBytes, 0);
+    const tailOffset = Math.max(0, stat.size - tailBytes);
+    const tailBuf = Buffer.alloc(stat.size - tailOffset);
+    const { bytesRead: tRead } = await fh.read(tailBuf, 0, tailBuf.length, tailOffset);
+
+    const headText = headBuf.subarray(0, hRead).toString('utf8');
+    const tailText = tailBuf.subarray(0, tRead).toString('utf8');
+
+    const headLines = headText.split('\n');
+    headLines.pop();
+    const tailLines = tailText.split('\n');
+    tailLines.shift();
+
+    return [...headLines, ...tailLines].filter(Boolean);
+  } finally {
+    await fh.close();
+  }
+}
+
+async function inspectBrainConversation(conversationId, maxMessages = 14, maxMsgChars = 1600) {
+  if (!isValidConversationId(conversationId)) {
+    return { exists: false, recentMessages: [] };
+  }
+  const convDir = path.resolve(BRAIN_DIR, conversationId);
+  if (!convDir.startsWith(BRAIN_DIR + path.sep)) {
+    return { exists: false, recentMessages: [] };
+  }
+  const transcriptPath = path.join(convDir, '.system_generated', 'logs', 'transcript.jsonl');
+  try {
+    const stat = await fsp.stat(transcriptPath);
+    const lines = await readHeadAndTailLines(transcriptPath);
+    const messages = [];
+    let firstUserText = '';
+    let firstTimestamp = '';
+    let lastTimestamp = stat.mtime.toISOString();
+    let lastStatus = 'DONE';
+    let lastActiveTool = '';
+    let isSystemOnly = true;
+
+    for (const line of lines) {
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (entry.created_at) {
+        if (!firstTimestamp) firstTimestamp = entry.created_at;
+        lastTimestamp = entry.created_at;
+      }
+      if (entry.status) {
+        lastStatus = entry.status;
+      }
+
+      if (entry.source === 'USER_EXPLICIT' && entry.type === 'USER_INPUT' && entry.content) {
+        isSystemOnly = false;
+        const cleanMsg = cleanMessageText(String(entry.content), maxMsgChars);
+        if (cleanMsg && !firstUserText) firstUserText = cleanMsg;
+        if (cleanMsg) {
+          lastActiveTool = '';
+          messages.push({
+            role: 'user',
+            text: cleanMsg,
+            timestamp: entry.created_at || lastTimestamp,
+          });
+        }
+      } else if (entry.source === 'MODEL' && entry.type === 'PLANNER_RESPONSE') {
+        if (Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0) {
+          const toolNames = entry.tool_calls
+            .map((tc) => tc?.name)
+            .filter((n) => n && n !== 'update_focus');
+          lastActiveTool = toolNames[0] || entry.tool_calls[0]?.name || '';
+        }
+        if (entry.content) {
+          const cleanMsg = cleanMessageText(String(entry.content), maxMsgChars);
+          if (cleanMsg) {
+            lastActiveTool = '';
+            messages.push({
+              role: 'assistant',
+              text: cleanMsg,
+              timestamp: entry.created_at || lastTimestamp,
+            });
+          }
+        }
+      } else if (entry.source === 'SYSTEM' && entry.type === 'SYSTEM_MESSAGE' && entry.content && !firstUserText) {
+        const match = String(entry.content).match(/Your assignment[^:]*:\s*([^\n]+)/i);
+        if (match) {
+          firstUserText = match[1].trim();
+        }
+      }
+    }
+
+    const recentMessages = messages.slice(-maxMessages);
+    const lastMsg = recentMessages[recentMessages.length - 1];
+    const mtimeAgeMs = Date.now() - stat.mtimeMs;
+    const inferredRunning = lastStatus !== 'DONE' && mtimeAgeMs < 90_000;
+
+    return {
+      exists: true,
+      isSystemOnly,
+      title: cleanSnippet(firstUserText, 46) || `会话 ${conversationId.slice(0, 8)}`,
+      summary: lastMsg ? cleanSnippet(lastMsg.text, 120) : '',
+      createTime: firstTimestamp || stat.birthtime.toISOString(),
+      updateTime: lastTimestamp,
+      runState: inferredRunning ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE',
+      inferredTool: lastActiveTool,
+      recentMessages,
+      messageCount: messages.length,
+    };
+  } catch {
+    return { exists: false, recentMessages: [] };
+  }
+}
+
+async function scanBrainSessions(limit = 25) {
+  try {
+    const entries = await fsp.readdir(BRAIN_DIR, { withFileTypes: true });
+    const dirs = [];
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      if (!isValidConversationId(ent.name)) continue;
+      const fullPath = path.resolve(BRAIN_DIR, ent.name);
+      try {
+        const transcriptPath = path.join(fullPath, '.system_generated', 'logs', 'transcript.jsonl');
+        const st = await fsp.stat(transcriptPath);
+        dirs.push({ id: ent.name, mtimeMs: st.mtimeMs });
+      } catch {}
+    }
+    dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const topDirs = dirs.slice(0, limit);
+
+    const sessions = [];
+    for (const d of topDirs) {
+      const info = await inspectBrainConversation(d.id, 6);
+      if (!info.exists) continue;
+      sessions.push({
+        id: d.id,
+        title: info.title,
+        summary: info.summary || (info.isSystemOnly ? '后台代理会话' : '暂无消息摘要'),
+        runState: info.runState,
+        updateTime: info.updateTime,
+        createTime: info.createTime,
+        pinned: false,
+        starred: false,
+        tags: info.isSystemOnly ? ['agent'] : [],
+        source: 'brain_fs',
+        deviceId: 'local',
+        deviceName: DEVICE_NAME,
+        recentMessages: info.recentMessages,
+      });
+    }
+    return sessions;
+  } catch {
+    return [];
+  }
+}
+
+function attachLiveHookActivities(sessions) {
+  if (!Array.isArray(sessions) || sessions.length === 0) return sessions;
+  let matchedAny = false;
+
+  for (const s of sessions) {
+    const direct = getFreshActivity(liveHookStates.get(s.id));
+    if (direct) {
+      s.liveActivity = direct;
+      if (direct.state === 'thinking' || direct.state === 'working' || direct.state === 'subagents') {
+        s.runState = 'RUN_STATE_RUNNING';
+      }
+      matchedAny = true;
+    }
+  }
+
+  // If a child subagent fired a hook (different UUID from root session), bind it to the active running/top session
+  const fallbackNodeAct = getFreshActivity(latestNodeHookActivity);
+  if (!matchedAny && fallbackNodeAct) {
+    const target = sessions.find((s) => s.runState === 'RUN_STATE_RUNNING') || sessions[0];
+    if (target) {
+      target.liveActivity = fallbackNodeAct;
+      if (fallbackNodeAct.state === 'thinking' || fallbackNodeAct.state === 'working' || fallbackNodeAct.state === 'subagents') {
+        target.runState = 'RUN_STATE_RUNNING';
+      }
+    }
+  }
+  return sessions;
+}
+
+async function countRunningChildSubagents(rootId) {
+  if (!rootId) return 0;
+  try {
+    const childRes = await callConversationService('ListConversations', {
+      pageSize: 100,
+      parentConversationId: rootId,
+      includeArchived: false,
+    });
+    if (!childRes.ok || !Array.isArray(childRes.data?.conversations)) return 0;
+    return childRes.data.conversations.filter((ch) => {
+      const cid = String(ch?.id || '').trim();
+      const tags = Array.isArray(ch?.metadata?.tags) ? ch.metadata.tags : [];
+      return cid && cid !== rootId && !tags.includes('kemi-quick-ask') && ch?.state?.runState === 'RUN_STATE_RUNNING';
+    }).length;
+  } catch {
+    return 0;
+  }
+}
+
+async function getLocalSessions() {
+  const lsRes = await callConversationService('ListConversations', {
+    pageSize: 30,
+    includeArchived: false,
+  });
+
+  if (lsRes.ok && Array.isArray(lsRes.data?.conversations)) {
+    const enriched = await Promise.all(
+      lsRes.data.conversations.map(async (conv, idx) => {
+        const isCandidateActive =
+          idx < 3 ||
+          conv.state?.runState === 'RUN_STATE_RUNNING' ||
+          Boolean(getFreshActivity(liveHookStates.get(conv.id)));
+        const [brainInfo, activeSubCount] = await Promise.all([
+          inspectBrainConversation(conv.id, 14, 1500),
+          isCandidateActive ? countRunningChildSubagents(conv.id) : Promise.resolve(0),
+        ]);
+        const title = (conv.annotations?.title || '').trim()
+          || cleanSnippet(conv.state?.summary || '', 48)
+          || brainInfo.title
+          || `会话 ${conv.id.slice(0, 8)}`;
+        const summary = cleanSnippet(brainInfo.summary || conv.state?.summary || '', 140);
+        const runState =
+          activeSubCount > 0 ? 'RUN_STATE_RUNNING' : (conv.state?.runState || 'RUN_STATE_IDLE');
+        const inferredAct =
+          activeSubCount > 0
+            ? {
+                state: 'subagents',
+                icon: '🐝',
+                label: `${activeSubCount} 个子代理协作`,
+                subagentCount: activeSubCount,
+              }
+            : runState === 'RUN_STATE_RUNNING'
+              ? {
+                  state: brainInfo.inferredTool ? 'working' : 'thinking',
+                  icon: brainInfo.inferredTool ? '🛠️' : '🧠',
+                  label: brainInfo.inferredTool ? `执行 ${brainInfo.inferredTool}` : '思考中',
+                  subagentCount: 0,
+                }
+              : null;
+        return {
+          id: conv.id,
+          title,
+          summary,
+          runState,
+          subagentCount: activeSubCount,
+          updateTime: conv.state?.updateTime || conv.metadata?.createTime || brainInfo.updateTime || new Date().toISOString(),
+          createTime: conv.metadata?.createTime || brainInfo.createTime || '',
+          pinned: Boolean(conv.annotations?.pinned),
+          starred: Boolean(conv.annotations?.starred),
+          tags: Array.from(new Set([...(conv.metadata?.tags || []), ...(conv.annotations?.tags || [])])),
+          projectId: conv.metadata?.projectId || '',
+          ...(inferredAct ? { liveActivity: inferredAct } : {}),
+          source: 'ls',
+          deviceId: 'local',
+          deviceName: DEVICE_NAME,
+          recentMessages: brainInfo.recentMessages || [],
+        };
+      }),
+    );
+    const attached = attachLiveHookActivities(enriched);
+    for (const s of attached) {
+      if (s.subagentCount > 0 && s.liveActivity) {
+        s.liveActivity.subagentCount = s.subagentCount;
+        if (s.liveActivity.state === 'subagents' || s.liveActivity.state === 'thinking' || s.liveActivity.state === 'working') {
+          s.liveActivity.state = 'subagents';
+          s.liveActivity.icon = '🐝';
+          s.liveActivity.label = `${s.subagentCount} 个子代理协作`;
+        }
+      }
+    }
+    return { lsConnected: true, hasLocalAgy: true, sessions: attached };
+  }
+
+  const fallbackSessions = await scanBrainSessions(25);
+  const hasLocalAgy = fallbackSessions.length > 0 || fs.existsSync(BRAIN_DIR) || fs.existsSync(APP_DATA_DIR);
+  return { lsConnected: false, hasLocalAgy, sessions: attachLiveHookActivities(fallbackSessions) };
+}
+
+async function getLocalSessionDetail(conversationId) {
+  if (!isValidConversationId(conversationId)) {
+    return null;
+  }
+  const [lsRes, brainInfo] = await Promise.all([
+    callConversationService('GetConversation', { conversationId }),
+    inspectBrainConversation(conversationId, 50, 4000),
+  ]);
+
+  if (lsRes.ok && lsRes.data?.id) {
+    const conv = lsRes.data;
+    const runState = conv.state?.runState || 'RUN_STATE_IDLE';
+    const hookAct = getFreshActivity(liveHookStates.get(conv.id));
+    const liveActivity = hookAct || (runState === 'RUN_STATE_RUNNING'
+      ? {
+          state: brainInfo.inferredTool ? 'working' : 'thinking',
+          icon: brainInfo.inferredTool ? '🛠️' : '🧠',
+          label: brainInfo.inferredTool ? `执行 ${brainInfo.inferredTool}` : '思考中',
+        }
+      : null);
+    return {
+      id: conv.id,
+      title: (conv.annotations?.title || '').trim() || cleanSnippet(conv.state?.summary || '', 48) || brainInfo.title,
+      summary: cleanSnippet(brainInfo.summary || conv.state?.summary || '', 180),
+      runState,
+      updateTime: conv.state?.updateTime || brainInfo.updateTime || '',
+      createTime: conv.metadata?.createTime || brainInfo.createTime || '',
+      pinned: Boolean(conv.annotations?.pinned),
+      starred: Boolean(conv.annotations?.starred),
+      liveActivity,
+      source: 'ls',
+      deviceId: 'local',
+      deviceName: DEVICE_NAME,
+      recentMessages: brainInfo.recentMessages || [],
+    };
+  }
+
+  if (brainInfo.exists) {
+    return {
+      id: conversationId,
+      title: brainInfo.title,
+      summary: brainInfo.summary,
+      runState: brainInfo.runState,
+      updateTime: brainInfo.updateTime,
+      createTime: brainInfo.createTime,
+      pinned: false,
+      starred: false,
+      liveActivity: getFreshActivity(liveHookStates.get(conversationId)),
+      source: 'brain_fs',
+      deviceId: 'local',
+      deviceName: DEVICE_NAME,
+      recentMessages: brainInfo.recentMessages,
+    };
+  }
+  return null;
+}
+
+// ============================================================================
+// Multi-Device Peer Nodes Storage + Huorong-Safe Heartbeat & UDP Discovery
+// ============================================================================
+
+async function loadManualPeerNodes() {
+  try {
+    const raw = await fsp.readFile(NODES_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function saveManualPeerNodes(nodes) {
+  await fsp.mkdir(path.dirname(NODES_FILE), { recursive: true });
+  await fsp.writeFile(NODES_FILE, JSON.stringify(nodes, null, 2), 'utf8');
+}
+
+function normalizeNodeUrl(rawUrl) {
+  let u = String(rawUrl || '').trim();
+  if (!u) throw new Error('节点地址不能为空');
+  if (!/^https?:\/\//i.test(u)) {
+    u = `http://${u}`;
+  }
+  const parsed = new URL(u);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('仅支持 http:// 或 https:// 协议');
+  }
+  return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+}
+
+function buildPeerAuthHeaders(node, extra = {}) {
+  const headers = { ...extra };
+  if (node?.pin) headers['X-Remote-Pin'] = node.pin;
+  else if (currentRemotePin) headers['X-Remote-Pin'] = currentRemotePin;
+  if (CLUSTER_TOKEN) headers['X-Cluster-Token'] = CLUSTER_TOKEN;
+  return headers;
+}
+
+function upsertDiscoveredNode(info, method) {
+  if (!info || !info.nodeUid || info.nodeUid === NODE_UID) return null;
+  if (info.role === 'hub' && !info.hasLocalAgy) return null;
+  const existing = discoveredNodes.get(info.nodeUid);
+  const nextPushedSessions = Array.isArray(info.pushedSessions)
+    ? (info.pushedSessions.length > 0 || !existing?.pushedSessions?.length
+        ? info.pushedSessions
+        : existing.pushedSessions)
+    : (existing?.pushedSessions || []);
+  const record = {
+    id: info.nodeUid,
+    nodeUid: info.nodeUid,
+    name: info.deviceName || existing?.name || info.url,
+    url: info.url || existing?.url || '',
+    pin: existing?.pin || '',
+    autoDiscovered: true,
+    directReachable: info.directReachable !== undefined ? Boolean(info.directReachable) : (existing?.directReachable ?? true),
+    discoveryMethod: method || existing?.discoveryMethod || 'heartbeat',
+    hasLocalAgy: Boolean(info.hasLocalAgy),
+    agyRunning: Boolean(info.agyRunning),
+    lsConnected: Boolean(info.lsConnected),
+    holoOnline: Boolean(info.holoOnline ?? existing?.holoOnline),
+    holoState: info.holoState || existing?.holoState || null,
+    desktopAudio: info.desktopAudio !== undefined ? info.desktopAudio : (existing?.desktopAudio || null),
+    planName: info.planName || existing?.planName || null,
+    quotaGroups: Array.isArray(info.quotaGroups) && info.quotaGroups.length > 0
+      ? info.quotaGroups
+      : (existing?.quotaGroups || []),
+    latestActivity: info.latestActivity || existing?.latestActivity || null,
+    pushedSessions: nextPushedSessions,
+    lastSeenAt: Date.now(),
+    addedAt: existing?.addedAt || new Date().toISOString(),
+  };
+  discoveredNodes.set(info.nodeUid, record);
+  return record;
+}
+
+function enqueueNodeCommand(nodeUid, type, payload, waitMs = 6500) {
+  const id = `cmd_${crypto.randomBytes(5).toString('hex')}`;
+  const cmd = { id, type, payload, createdAt: Date.now() };
+  const q = pendingCommandQueues.get(nodeUid) || [];
+  q.push(cmd);
+  if (q.length > 30) q.splice(0, q.length - 30);
+  pendingCommandQueues.set(nodeUid, q);
+
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingCommandWaiters.delete(id);
+      resolve({ timedOut: true, commandId: id });
+    }, waitMs);
+    pendingCommandWaiters.set(id, (ack) => {
+      clearTimeout(timer);
+      pendingCommandWaiters.delete(id);
+      resolve({ timedOut: false, commandId: id, ack });
+    });
+  });
+}
+
+async function probeCandidatePing(baseUrl, timeoutMs = 1000) {
+  try {
+    const res = await fetchJsonWithTimeout(`${baseUrl}/api/ping`, {}, timeoutMs);
+    if (res.ok && res.data?.ok && res.data?.service === 'agy-mobile-remote') {
+      return { ...res.data, url: baseUrl };
+    }
+  } catch {}
+  return null;
+}
+
+async function getCombinedPeerNodes() {
+  const manual = await loadManualPeerNodes();
+  const combined = [];
+  const seenUrls = new Set();
+  const seenUids = new Set([NODE_UID]);
+
+  for (const m of manual) {
+    seenUrls.add(m.url);
+    if (m.nodeUid) seenUids.add(m.nodeUid);
+    combined.push({ ...m, autoDiscovered: false });
+  }
+
+  for (const d of discoveredNodes.values()) {
+    if (seenUids.has(d.nodeUid) || seenUrls.has(d.url)) continue;
+    if (Date.now() - d.lastSeenAt > 24 * 60 * 60 * 1000) {
+      discoveredNodes.delete(d.nodeUid);
+      continue;
+    }
+    seenUids.add(d.nodeUid);
+    seenUrls.add(d.url);
+    combined.push(d);
+  }
+  return combined;
+}
+
+async function probePeerNode(node) {
+  const isFreshHeartbeat = node.autoDiscovered && node.lastSeenAt && (Date.now() - node.lastSeenAt < 45_000);
+  if (isFreshHeartbeat && node.directReachable === false) {
+    return {
+      id: node.id,
+      nodeUid: node.nodeUid || '',
+      name: node.name || node.url,
+      url: node.url || 'tunnel://heartbeat-push',
+      hasPin: Boolean(node.pin),
+      isLocal: false,
+      autoDiscovered: true,
+      discoveryMethod: 'tunnel_push',
+      online: true,
+      hasLocalAgy: Boolean(node.hasLocalAgy),
+      agyRunning: Boolean(node.agyRunning),
+      lsConnected: Boolean(node.lsConnected),
+      holoOnline: Boolean(node.holoOnline),
+      holoState: node.holoState || null,
+      latestActivity: node.latestActivity || null,
+      addedAt: node.addedAt,
+    };
+  }
+
+  const headers = buildPeerAuthHeaders(node);
+  try {
+    const res = await fetchJsonWithTimeout(`${node.url}/api/ping`, { headers }, 2200);
+    if (res.ok && res.data?.ok) {
+      if (res.data.nodeUid && res.data.nodeUid !== NODE_UID && node.autoDiscovered) {
+        upsertDiscoveredNode({ ...res.data, url: node.url }, node.discoveryMethod);
+      }
+      return {
+        id: node.id,
+        nodeUid: res.data.nodeUid || node.nodeUid || '',
+        name: res.data.deviceName || node.name || node.url,
+        url: node.url,
+        hasPin: Boolean(node.pin),
+        isLocal: false,
+        autoDiscovered: Boolean(node.autoDiscovered),
+        discoveryMethod: node.discoveryMethod || 'manual',
+        online: true,
+        hasLocalAgy: Boolean(res.data.hasLocalAgy),
+        agyRunning: Boolean(res.data.agyRunning),
+        lsConnected: Boolean(res.data.lsConnected),
+        holoOnline: Boolean(res.data.holoOnline),
+        holoState: res.data.holoState || null,
+        latestActivity: res.data.latestActivity || null,
+        addedAt: node.addedAt,
+      };
+    }
+    return {
+      id: node.id,
+      name: node.name,
+      url: node.url,
+      hasPin: Boolean(node.pin),
+      isLocal: false,
+      autoDiscovered: Boolean(node.autoDiscovered),
+      discoveryMethod: node.discoveryMethod || 'manual',
+      online: false,
+      lsConnected: false,
+      holoOnline: false,
+      error: `HTTP ${res.status}`,
+      addedAt: node.addedAt,
+    };
+  } catch (err) {
+    return {
+      id: node.id,
+      name: node.name,
+      url: node.url,
+      hasPin: Boolean(node.pin),
+      isLocal: false,
+      autoDiscovered: Boolean(node.autoDiscovered),
+      discoveryMethod: node.discoveryMethod || 'manual',
+      online: false,
+      lsConnected: false,
+      holoOnline: false,
+      error: err.name === 'AbortError' ? '连接超时' : '离线',
+      addedAt: node.addedAt,
+    };
+  }
+}
+
+async function fetchPeerSessions(node) {
+  const isFreshHeartbeat = node.autoDiscovered && node.lastSeenAt && (Date.now() - node.lastSeenAt < 45_000);
+
+  // Fast path for one-way NAT / office tunnel nodes: serve sessions pushed directly via 4s heartbeats!
+  if (isFreshHeartbeat && node.directReachable === false) {
+    const pushed = Array.isArray(node.pushedSessions) ? node.pushedSessions : [];
+    const tagged = pushed.map((s) => ({
+      ...s,
+      deviceId: node.id,
+      deviceName: node.name,
+    }));
+    return {
+      nodeStatus: {
+        id: node.id,
+        name: node.name,
+        url: node.url || 'tunnel://heartbeat-push',
+        hasPin: Boolean(node.pin),
+        isLocal: false,
+        autoDiscovered: true,
+        discoveryMethod: 'tunnel_push',
+        online: true,
+        hasLocalAgy: Boolean(node.hasLocalAgy ?? pushed.length > 0),
+        lsConnected: Boolean(node.lsConnected),
+        holoOnline: Boolean(node.holoOnline),
+        holoState: node.holoState || null,
+        desktopAudio: node.desktopAudio || null,
+        planName: node.planName || null,
+        quotaGroups: node.quotaGroups || [],
+      },
+      sessions: tagged,
+    };
+  }
+
+  const headers = buildPeerAuthHeaders(node);
+  try {
+    const res = await fetchJsonWithTimeout(`${node.url}/api/sessions?localOnly=1`, { headers }, 2600);
+    if (!res.ok) {
+      return {
+        nodeStatus: {
+          id: node.id,
+          name: node.name,
+          url: node.url,
+          hasPin: Boolean(node.pin),
+          isLocal: false,
+          autoDiscovered: Boolean(node.autoDiscovered),
+          discoveryMethod: node.discoveryMethod || 'manual',
+          online: false,
+          lsConnected: false,
+          holoOnline: false,
+          error: res.status === 401 ? 'PIN/集群密钥不匹配' : `HTTP ${res.status}`,
+        },
+        sessions: [],
+      };
+    }
+    if (node.autoDiscovered && node.nodeUid) {
+      const rec = discoveredNodes.get(node.nodeUid);
+      if (rec) {
+        rec.lastSeenAt = Date.now();
+        rec.holoOnline = Boolean(res.data?.holoOnline);
+        rec.holoState = res.data?.holoState || null;
+        if (res.data?.desktopAudio !== undefined) rec.desktopAudio = res.data.desktopAudio;
+        if (res.data?.planName) rec.planName = res.data.planName;
+        if (Array.isArray(res.data?.quotaGroups) && res.data.quotaGroups.length > 0) {
+          rec.quotaGroups = res.data.quotaGroups;
+        }
+        if (Array.isArray(res.data?.sessions) && res.data.sessions.length > 0) {
+          rec.pushedSessions = res.data.sessions;
+        }
+      }
+    }
+    const remoteName = res.data?.deviceName || node.name || node.url;
+    const remoteSessions = Array.isArray(res.data?.sessions) ? res.data.sessions : [];
+    const tagged = remoteSessions.map((s) => ({
+      ...s,
+      deviceId: node.id,
+      deviceName: remoteName,
+    }));
+    return {
+      nodeStatus: {
+        id: node.id,
+        name: remoteName,
+        url: node.url,
+        hasPin: Boolean(node.pin),
+        isLocal: false,
+        autoDiscovered: Boolean(node.autoDiscovered),
+        discoveryMethod: node.discoveryMethod || 'manual',
+        online: true,
+        hasLocalAgy: Boolean(res.data?.hasLocalAgy ?? remoteSessions.length > 0),
+        lsConnected: Boolean(res.data?.lsConnected),
+        holoOnline: Boolean(res.data?.holoOnline),
+        holoState: res.data?.holoState || null,
+        desktopAudio: res.data?.desktopAudio ?? node.desktopAudio ?? null,
+        planName: res.data?.planName || node.planName || null,
+        quotaGroups: Array.isArray(res.data?.quotaGroups) && res.data.quotaGroups.length > 0
+          ? res.data.quotaGroups
+          : (node.quotaGroups || []),
+      },
+      sessions: tagged,
+    };
+  } catch (err) {
+    const cachedTagged = Array.isArray(node.pushedSessions)
+      ? node.pushedSessions.map((s) => ({
+          ...s,
+          deviceId: node.id,
+          deviceName: node.name,
+          ...(isFreshHeartbeat ? {} : { cachedOffline: true }),
+        }))
+      : [];
+    if (isFreshHeartbeat) {
+      return {
+        nodeStatus: {
+          id: node.id,
+          name: node.name,
+          url: node.url,
+          hasPin: Boolean(node.pin),
+          isLocal: false,
+          autoDiscovered: true,
+          discoveryMethod: 'tunnel_push',
+          online: true,
+          hasLocalAgy: Boolean(node.hasLocalAgy ?? cachedTagged.length > 0),
+          lsConnected: Boolean(node.lsConnected),
+          holoOnline: Boolean(node.holoOnline),
+          holoState: node.holoState || null,
+        },
+        sessions: cachedTagged,
+      };
+    }
+    return {
+      nodeStatus: {
+        id: node.id,
+        name: node.name,
+        url: node.url,
+        hasPin: Boolean(node.pin),
+        isLocal: false,
+        autoDiscovered: Boolean(node.autoDiscovered),
+        discoveryMethod: node.discoveryMethod || 'manual',
+        online: false,
+        lsConnected: false,
+        holoOnline: false,
+        error: err.name === 'AbortError' ? '连接超时' : '离线',
+      },
+      sessions: cachedTagged,
+    };
+  }
+}
+
+// --- Outbound HTTP/HTTPS Heartbeat Registration to Hub(s) (Zero Port Scanning!) ---
+
+const dynamicHubUrls = new Set(HUB_URLS);
+let heartbeatDebounceTimer = null;
+let lastHeartbeatAt = 0;
+
+async function executeLocalSendCommand(body) {
+  const text = String(body.text || '').trim();
+  if (!text) return { statusCode: 400, payload: { ok: false, error: '发送内容不能为空' } };
+  const conversationId = String(body.conversationId || '').trim();
+  let mode = 'new_conversation';
+  if (body.mode === 'clipboard_paste') mode = 'clipboard_paste';
+  else if (body.mode === 'reply_conversation' || (conversationId && body.mode !== 'new_conversation')) {
+    mode = 'reply_conversation';
+  }
+  const title = String(body.title || '').trim();
+  const model = String(body.model || 'flash').trim();
+
+  if (mode === 'reply_conversation') {
+    if (!CONVERSATION_ID_RE.test(conversationId)) {
+      return { statusCode: 400, payload: { ok: false, error: '缺少有效的会话 ID (conversationId)' } };
+    }
+    const replyRes = await sendReplyToConversation(conversationId, text, 6500);
+    if (replyRes.ok) {
+      recordHookActivity({
+        conversationId,
+        state: 'thinking',
+        message: '收到会话内消息，思考中',
+        event: 'WebVoiceReply',
+      });
+      const kemiNotified = await notifyKemiHolo({
+        state: 'thinking',
+        type: 'mobile_prompt',
+        mode: 'reply_conversation',
+        deviceName: DEVICE_NAME,
+        conversationId,
+        message: cleanSnippet(text, 48),
+        text,
+        source: 'agy-web-hub',
+        timestamp: new Date().toISOString(),
+      });
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          delivered: 'cascade_reply',
+          mode: 'reply_conversation',
+          lsConnected: true,
+          deviceName: DEVICE_NAME,
+          conversationId,
+          kemiNotified,
+          message: `已发送至 ${DEVICE_NAME} 当前会话，AGY 正在回复`,
+        },
+      };
+    }
+    return {
+      statusCode: 502,
+      payload: {
+        ok: false,
+        error: `向 ${DEVICE_NAME} 当前会话发送消息失败 (${replyRes.reason || 'LS 未就绪'})`,
+      },
+    };
+  }
+
+  if (mode === 'new_conversation') {
+    const ls = await discoverLocalLsConfig(false);
+    const createPayload = {
+      prompt: [{ text }],
+      tags: ['mobile-remote'],
+      model,
+    };
+    if (title) createPayload.title = title;
+    if (ls.projectId) createPayload.projectId = ls.projectId;
+
+    const createRes = await callConversationService('CreateConversation', createPayload, 6000);
+    if (createRes.ok && createRes.data?.conversation) {
+      const conv = createRes.data.conversation;
+      recordHookActivity({
+        conversationId: conv.id,
+        state: 'thinking',
+        message: '收到语音指令，思考中',
+        event: 'WebVoiceDispatch',
+      });
+      const kemiNotified = await notifyKemiHolo({
+        state: 'thinking',
+        type: 'mobile_prompt',
+        mode: 'new_conversation',
+        deviceName: DEVICE_NAME,
+        conversationId: conv.id,
+        title: conv.annotations?.title || title || cleanSnippet(text, 36),
+        message: cleanSnippet(text, 48),
+        text,
+        source: 'agy-web-hub',
+        timestamp: new Date().toISOString(),
+      });
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          delivered: 'conversation_service',
+          lsConnected: true,
+          deviceName: DEVICE_NAME,
+          conversationId: conv.id,
+          kemiNotified,
+          message: `已向 ${DEVICE_NAME} 创建 AGY 会话并派发指令${kemiNotified ? '（裸眼3D桌宠已同步联动）' : ''}`,
+        },
+      };
+    }
+  }
+
+  const clipboardCopied = await copyToClipboard(text);
+  const inboxItem = {
+    id: `msg_${crypto.randomBytes(4).toString('hex')}`,
+    text,
+    title: title || cleanSnippet(text, 40),
+    mode,
+    deviceName: DEVICE_NAME,
+    clipboardCopied,
+    createdAt: new Date().toISOString(),
+  };
+  await appendToInbox(inboxItem);
+  const kemiNotified = await notifyKemiHolo({
+    state: 'waiting_input',
+    type: 'mobile_prompt',
+    mode: mode === 'clipboard_paste' ? 'clipboard_paste' : 'fallback_queue',
+    deviceName: DEVICE_NAME,
+    message: cleanSnippet(text, 48),
+    text,
+    title: inboxItem.title,
+    clipboardCopied,
+    source: 'agy-web-hub',
+    timestamp: inboxItem.createdAt,
+  });
+
+  const delivered = mode === 'clipboard_paste' ? 'clipboard_paste' : 'fallback_clipboard_and_queue';
+  const message = mode === 'clipboard_paste'
+    ? (clipboardCopied
+        ? `已复制到 ${DEVICE_NAME} 剪贴板${kemiNotified ? '并联动 3D 桌宠提醒' : ''}，可直接 Ctrl+V 粘贴`
+        : `已写入 ${DEVICE_NAME} 待办队列`)
+    : (clipboardCopied
+        ? `未检测到运行中的 AGY Language Server，已复制到 ${DEVICE_NAME} 剪贴板并写入队列`
+        : `未检测到运行中的 AGY Language Server，已写入 ${DEVICE_NAME} 待办队列 (inbox.json)`);
+
+  return {
+    statusCode: 200,
+    payload: {
+      ok: true,
+      delivered,
+      lsConnected: false,
+      deviceName: DEVICE_NAME,
+      clipboardCopied,
+      kemiNotified,
+      inboxId: inboxItem.id,
+      message,
+    },
+  };
+}
+
+async function executeLocalHoloCommand(body) {
+  const action = String(body.action || body.state || 'celebrate').trim().toLowerCase();
+  if (!VALID_HOLO_STATES.has(action)) {
+    return { statusCode: 400, payload: { ok: false, error: '无效的 3D 桌宠动作状态' } };
+  }
+  const message = String(body.message || '').trim().slice(0, 80);
+  const ok = await notifyKemiHolo({
+    state: action,
+    type: 'trigger_event',
+    event: 'web_holo_action',
+    message: message || `来自网页控制台的互动: ${action}`,
+    source: 'agy-web-hub',
+    timestamp: new Date().toISOString(),
+  });
+  if (!ok) {
+    return {
+      statusCode: 503,
+      payload: {
+        ok: false,
+        holoOnline: false,
+        deviceName: DEVICE_NAME,
+        error: `${DEVICE_NAME} 上的 KemiHolo.exe 3D 全息桌宠当前未运行`,
+      },
+    };
+  }
+  return {
+    statusCode: 200,
+    payload: {
+      ok: true,
+      holoOnline: true,
+      deviceName: DEVICE_NAME,
+      action,
+      message: `已触发 ${DEVICE_NAME} 裸眼3D桌宠动作：${action}`,
+    },
+  };
+}
+
+async function processPulledCommands(commands) {
+  if (!Array.isArray(commands) || commands.length === 0) return;
+  const results = [];
+  for (const cmd of commands) {
+    if (!cmd || !cmd.id) continue;
+    try {
+      if (cmd.type === 'send') {
+        const out = await executeLocalSendCommand(cmd.payload || {});
+        results.push({ commandId: cmd.id, ok: Boolean(out.payload?.ok), statusCode: out.statusCode, result: out.payload });
+      } else if (cmd.type === 'holo-action') {
+        const out = await executeLocalHoloCommand(cmd.payload || {});
+        results.push({ commandId: cmd.id, ok: Boolean(out.payload?.ok), statusCode: out.statusCode, result: out.payload });
+      } else if (cmd.type === 'get-session') {
+        const detail = await getLocalSessionDetail(String(cmd.payload?.conversationId || ''));
+        results.push({
+          commandId: cmd.id,
+          ok: Boolean(detail),
+          statusCode: detail ? 200 : 404,
+          result: detail ? { ok: true, session: detail } : { ok: false, error: '未找到该会话' },
+        });
+      }
+    } catch (err) {
+      results.push({ commandId: cmd.id, ok: false, statusCode: 500, result: { ok: false, error: err.message } });
+    }
+  }
+  if (results.length > 0) {
+    await sendHeartbeatToHubs(results);
+  }
+}
+
+async function sendHeartbeatToHubs(commandResults = undefined) {
+  if (dynamicHubUrls.size === 0) return false;
+  lastHeartbeatAt = Date.now();
+  const [presence, localSess] = await Promise.all([
+    getLocalAgyPresence(false),
+    ROLE === 'hub' ? Promise.resolve({ sessions: [] }) : getLocalSessions(),
+  ]);
+  const payload = {
+    nodeUid: NODE_UID,
+    deviceName: DEVICE_NAME,
+    role: ROLE,
+    port: PORT,
+    tlsEnabled: tlsMuxActive,
+    addresses: getLanAddresses().map((a) => a.address),
+    ...presence,
+    sessions: localSess.sessions,
+    ...(Array.isArray(commandResults) && commandResults.length > 0 ? { commandResults } : {}),
+  };
+  const headers = buildPeerAuthHeaders(null, { 'Content-Type': 'application/json' });
+
+  let anyOk = false;
+  const pulled = [];
+  await Promise.all(
+    Array.from(dynamicHubUrls).map(async (hubUrl) => {
+      try {
+        const res = await fetchJsonWithTimeout(`${hubUrl}/api/register-node`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        }, 3000);
+        if (res.ok) {
+          anyOk = true;
+          if (Array.isArray(res.data?.pendingCommands) && res.data.pendingCommands.length > 0) {
+            pulled.push(...res.data.pendingCommands);
+          }
+        }
+      } catch {}
+    }),
+  );
+
+  if (pulled.length > 0 && !commandResults) {
+    processPulledCommands(pulled).catch(() => {});
+  }
+  return anyOk;
+}
+
+function scheduleImmediateHeartbeat() {
+  if (dynamicHubUrls.size === 0) return;
+  const elapsed = Date.now() - lastHeartbeatAt;
+  if (elapsed > 1200) {
+    sendHeartbeatToHubs().catch(() => {});
+    return;
+  }
+  if (heartbeatDebounceTimer) return;
+  heartbeatDebounceTimer = setTimeout(() => {
+    heartbeatDebounceTimer = null;
+    sendHeartbeatToHubs().catch(() => {});
+  }, 350);
+}
+
+// --- Gentle Single-Packet UDP LAN Broadcast Announcement ---
+
+let udpSocket = null;
+
+function broadcastUdpPacket(payload) {
+  if (!udpSocket) return;
+  const buf = Buffer.from(JSON.stringify(payload), 'utf8');
+  for (const bcast of getDirectedBroadcastAddresses()) {
+    try {
+      udpSocket.send(buf, 0, buf.length, DISCOVERY_UDP_PORT, bcast);
+    } catch {}
+  }
+}
+
+function startDiscoveryEngine() {
+  if (!DISCOVERY_ENABLED) return;
+
+  try {
+    const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    sock.on('error', (err) => {
+      console.warn(`[discovery] UDP port ${DISCOVERY_UDP_PORT} unavailable (${err.code || err.message}); HTTP heartbeats remain active.`);
+      try { sock.close(); } catch {}
+      udpSocket = null;
+    });
+
+    sock.on('message', async (msg, rinfo) => {
+      let data;
+      try {
+        data = JSON.parse(msg.toString('utf8'));
+      } catch {
+        return;
+      }
+      if (!data || data.service !== 'agy-mobile-remote' || data.nodeUid === NODE_UID) return;
+
+      const senderIp = normalizeRemoteIp(rinfo.address);
+      const senderPort = Number(data.port) || PORT;
+      const scheme = data.tlsEnabled ? 'https' : 'http';
+
+      if (data.type === 'hub_whois' && ROLE !== 'hub') {
+        dynamicHubUrls.add(`${scheme}://${senderIp}:${senderPort}`);
+        sendHeartbeatToHubs().catch(() => {});
+      } else if (data.type === 'node_announce' && ROLE !== 'agent') {
+        const ping = await probeCandidatePing(`${scheme}://${senderIp}:${senderPort}`, 1000)
+          || await probeCandidatePing(`http://${senderIp}:${senderPort}`, 1000);
+        if (ping) {
+          upsertDiscoveredNode(ping, 'udp_lan');
+        }
+      }
+    });
+
+    sock.bind(DISCOVERY_UDP_PORT, '0.0.0.0', () => {
+      try {
+        sock.setBroadcast(true);
+        udpSocket = sock;
+        emitUdpBeacon().catch(() => {});
+      } catch {}
+    });
+  } catch {}
+
+  async function emitUdpBeacon() {
+    if (!udpSocket) return;
+    const presence = await getLocalAgyPresence(false);
+    if (ROLE === 'hub') {
+      broadcastUdpPacket({
+        service: 'agy-mobile-remote',
+        type: 'hub_whois',
+        nodeUid: NODE_UID,
+        deviceName: DEVICE_NAME,
+        port: PORT,
+        tlsEnabled: tlsMuxActive,
+        ts: Date.now(),
+      });
+    } else {
+      broadcastUdpPacket({
+        service: 'agy-mobile-remote',
+        type: 'node_announce',
+        nodeUid: NODE_UID,
+        deviceName: DEVICE_NAME,
+        port: PORT,
+        tlsEnabled: tlsMuxActive,
+        hasLocalAgy: presence.hasLocalAgy,
+        lsConnected: presence.lsConnected,
+        ts: Date.now(),
+      });
+    }
+  }
+
+  setInterval(() => { emitUdpBeacon().catch(() => {}); }, 15_000).unref();
+  setTimeout(() => { sendHeartbeatToHubs().catch(() => {}); }, 400).unref();
+  setInterval(() => { sendHeartbeatToHubs().catch(() => {}); }, 4_000).unref();
+}
+
+// ============================================================================
+// Self-Signed HTTPS Certificate Auto-Generator (Single-Port TLS Mux on 19541)
+// ============================================================================
+
+function ensureSelfSignedTlsCert() {
+  if (!ENABLE_TLS) return null;
+  const certPath = path.join(CERTS_DIR, 'cert.pem');
+  const keyPath = path.join(CERTS_DIR, 'key.pem');
+
+  try {
+    if (fs.existsSync(certPath) && fs.existsSync(keyPath)) {
+      return {
+        cert: fs.readFileSync(certPath),
+        key: fs.readFileSync(keyPath),
+      };
+    }
+
+    fs.mkdirSync(CERTS_DIR, { recursive: true });
+    const lanIps = getLanAddresses().map((a) => a.address);
+    const sanEntries = [
+      'DNS:localhost',
+      `DNS:${os.hostname()}`,
+      'IP:127.0.0.1',
+      ...lanIps.map((ip) => `IP:${ip}`),
+    ];
+    const sanValue = Array.from(new Set(sanEntries)).join(',');
+
+    execFileSync(
+      'openssl',
+      [
+        'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256',
+        '-days', '3650',
+        '-keyout', keyPath,
+        '-out', certPath,
+        '-subj', `/CN=${DEVICE_NAME.replace(/[^a-zA-Z0-9._-]/g, '') || 'AGY-Mobile-Hub'}`,
+        '-addext', `subjectAltName=${sanValue}`,
+      ],
+      { stdio: 'ignore', timeout: 8000 },
+    );
+
+    if (fs.existsSync(certPath) && fs.existsSync(keyPath)) {
+      return {
+        cert: fs.readFileSync(certPath),
+        key: fs.readFileSync(keyPath),
+      };
+    }
+  } catch (err) {
+    console.warn(`[tls] Self-signed TLS cert skipped (${err.message})`);
+  }
+  return null;
+}
+
+// ============================================================================
+// Local Dispatch Helpers (Clipboard & Inbox Queue)
+// ============================================================================
+
+function copyToClipboard(text) {
+  return new Promise((resolve) => {
+    const platform = process.platform;
+    if (platform === 'win32') {
+      const child = execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', '[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $input | Out-String -Stream | Set-Clipboard'],
+        { timeout: 3000 },
+        (err) => resolve(!err),
+      );
+      if (child.stdin) {
+        child.stdin.write(text, 'utf8');
+        child.stdin.end();
+      }
+    } else if (platform === 'darwin') {
+      const child = execFile('pbcopy', [], { timeout: 3000 }, (err) => resolve(!err));
+      if (child.stdin) {
+        child.stdin.write(text, 'utf8');
+        child.stdin.end();
+      }
+    } else {
+      resolve(false);
+    }
+  });
+}
+
+async function appendToInbox(item) {
+  let list = [];
+  try {
+    const raw = await fsp.readFile(INBOX_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) list = parsed;
+  } catch {
+    list = [];
+  }
+  list.unshift(item);
+  if (list.length > 50) list = list.slice(0, 50);
+  await fsp.mkdir(path.dirname(INBOX_FILE), { recursive: true });
+  await fsp.writeFile(INBOX_FILE, JSON.stringify(list, null, 2), 'utf8');
+}
+
+// ============================================================================
+// HTTP / HTTPS API Router
+// ============================================================================
+
+async function handleApi(req, res, urlObj) {
+  const pathname = urlObj.pathname;
+
+  if (!isSameOriginRequest(req)) {
+    return sendJson(res, 403, {
+      ok: false,
+      error: '禁止跨源 API 请求 (Cross-Origin Request Blocked)',
+    });
+  }
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  // Public discovery beacon (zero sensitive session data)
+  if (pathname === '/api/ping' && req.method === 'GET') {
+    const presence = await getLocalAgyPresence(false);
+    return sendJson(res, 200, {
+      ok: true,
+      service: 'agy-mobile-remote',
+      version: '3.0.0',
+      nodeUid: NODE_UID,
+      deviceName: DEVICE_NAME,
+      role: ROLE,
+      port: PORT,
+      tlsEnabled: tlsMuxActive,
+      authRequired: Boolean(currentRemotePin),
+      ...presence,
+    });
+  }
+
+  // Public health endpoint
+  if (pathname === '/api/health' && req.method === 'GET') {
+    const presence = await getLocalAgyPresence(false);
+    return sendJson(res, 200, {
+      ok: true,
+      version: '3.0.0',
+      nodeUid: NODE_UID,
+      deviceName: DEVICE_NAME,
+      role: ROLE,
+      port: PORT,
+      tlsEnabled: tlsMuxActive,
+      authRequired: Boolean(currentRemotePin),
+      lsConfigured: presence.lsConnected,
+      lsConnected: presence.lsConnected,
+      lsSource: presence.lsSource,
+      hasLocalAgy: presence.hasLocalAgy,
+      agyRunning: presence.agyRunning,
+      holoOnline: presence.holoOnline,
+      holoState: presence.holoState,
+      discoveredPeers: discoveredNodes.size,
+      lanAddresses: getLanAddresses(),
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  // POST /api/admin/change-pin (Live hot-update of custom alphanumeric+symbol PIN persisted to hub-auth.json)
+  if (pathname === '/api/admin/change-pin' && req.method === 'POST') {
+    const clientIp = getClientIp(req);
+    const rate = checkRateLimit(clientIp);
+    if (rate.limited) {
+      return sendJson(
+        res,
+        429,
+        {
+          ok: false,
+          rateLimited: true,
+          retryAfterSec: rate.retryAfterSec,
+          error: `PIN 验证失败次数过多，请在 ${rate.retryAfterSec} 秒后重试`,
+        },
+        { 'Retry-After': String(rate.retryAfterSec) }
+      );
+    }
+
+    let body;
+    try {
+      body = await readJsonBody(req, 32 * 1024);
+    } catch (err) {
+      return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+    }
+
+    if (currentRemotePin) {
+      const bodyCurrentPin = typeof body?.currentPin === 'string' ? body.currentPin.trim() : '';
+      const validByHeader = checkPinAuth(req);
+      const validByBody = bodyCurrentPin ? safeEqual(bodyCurrentPin, currentRemotePin) : false;
+      if (!validByHeader && !validByBody) {
+        const failState = recordPinFailure(clientIp);
+        return sendJson(res, 401, {
+          ok: false,
+          authRequired: true,
+          remainingAttempts: Math.max(0, PIN_MAX_FAILURES - failState.count),
+          error: '当前 PIN 密钥验证失败',
+        });
+      }
+    }
+
+    const newPin = typeof body?.newPin === 'string' ? body.newPin.trim() : '';
+    if (!CUSTOM_PIN_RE.test(newPin)) {
+      return sendJson(res, 400, {
+        ok: false,
+        error: '新 PIN 密钥需为 4~64 位英文大小写、数字或可见符号（不含空格）',
+      });
+    }
+
+    currentRemotePin = newPin;
+    await fsp.mkdir(path.dirname(HUB_AUTH_FILE), { recursive: true });
+    await fsp.writeFile(
+      HUB_AUTH_FILE,
+      JSON.stringify({ pin: newPin, updatedAt: new Date().toISOString() }, null, 2),
+      { encoding: 'utf8', mode: 0o600 }
+    );
+    try {
+      await fsp.chmod(HUB_AUTH_FILE, 0o600);
+    } catch {}
+    failedPinAttempts.clear();
+
+    return sendJson(res, 200, {
+      ok: true,
+      message: 'PIN updated',
+    });
+  }
+
+  // Localhost CLI bypass for local AGY hook & `/上线` (strictly 127.0.0.1/::1 with NO Origin header)
+  const localCliBypass = isTrustedLocalLoopbackCli(req)
+    && (pathname === '/api/hook-event' || pathname === '/api/refresh-ls' || pathname === '/api/inbox');
+
+  if (currentRemotePin && !localCliBypass) {
+    const clientIp = getClientIp(req);
+    const rate = checkRateLimit(clientIp);
+    if (rate.limited) {
+      return sendJson(
+        res,
+        429,
+        {
+          ok: false,
+          rateLimited: true,
+          retryAfterSec: rate.retryAfterSec,
+          error: `PIN 验证失败次数过多，请在 ${rate.retryAfterSec} 秒后重试`,
+        },
+        { 'Retry-After': String(rate.retryAfterSec) },
+      );
+    }
+
+    if (!checkPinAuth(req)) {
+      const failState = recordPinFailure(clientIp);
+      if (failState.count >= PIN_MAX_FAILURES) {
+        const retryAfterSec = Math.max(1, Math.ceil((failState.resetAt - Date.now()) / 1000));
+        return sendJson(
+          res,
+          429,
+          {
+            ok: false,
+            rateLimited: true,
+            retryAfterSec,
+            error: `PIN 验证失败次数过多，请在 ${retryAfterSec} 秒后重试`,
+          },
+          { 'Retry-After': String(retryAfterSec) },
+        );
+      }
+      return sendJson(res, 401, {
+        ok: false,
+        authRequired: true,
+        remainingAttempts: Math.max(0, PIN_MAX_FAILURES - failState.count),
+        error: '需要有效的 PIN 码 (X-Remote-Pin 请求头)',
+      });
+    }
+
+    failedPinAttempts.delete(clientIp);
+  }
+
+  // POST /api/hook-event (Live granular lifecycle events from AGY Plugin Hook)
+  if (pathname === '/api/hook-event' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+    }
+    const entry = recordHookActivity(body);
+    scheduleImmediateHeartbeat();
+    return sendJson(res, 200, { ok: true, activity: getFreshActivity(entry) });
+  }
+
+  // POST /api/refresh-ls (Hot-update LS credentials & trigger instant remote hub registration for `/上线`)
+  if (pathname === '/api/refresh-ls' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+    }
+    const lsAddress = String(body.lsAddress || '').trim();
+    const csrfToken = String(body.csrfToken || '').trim();
+    const projectId = String(body.projectId || '').trim();
+    if (lsAddress && csrfToken) {
+      runtimeLsOverride = { address: lsAddress, csrfToken, projectId };
+    }
+    const ls = await discoverLocalLsConfig(true);
+    const [localSess, holo, hubRegistered] = await Promise.all([
+      getLocalSessions(),
+      getKemiHoloStatus(true),
+      body.triggerHeartbeat !== false ? sendHeartbeatToHubs() : Promise.resolve(false),
+    ]);
+
+    return sendJson(res, 200, {
+      ok: true,
+      deviceName: DEVICE_NAME,
+      nodeUid: NODE_UID,
+      lsConnected: ls.available,
+      lsSource: ls.source,
+      lsAddress: ls.address || null,
+      sessionCount: localSess.sessions.length,
+      holoOnline: holo.holoOnline,
+      holoState: holo.holoState,
+      hubRegistered,
+      hubUrl: Array.from(dynamicHubUrls)[0] || null,
+      pin: currentRemotePin || null,
+    });
+  }
+
+  // POST /api/register-node (Push-in-Heartbeat + Pending-Command Pull for LAN & One-Way NAT Tunnels!)
+  if (pathname === '/api/register-node' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readJsonBody(req, 2 * 1024 * 1024);
+    } catch (err) {
+      return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+    }
+    const nodeUid = String(body.nodeUid || '').trim();
+    const remotePort = Number.parseInt(body.port, 10) || PORT;
+    if (!nodeUid || nodeUid === NODE_UID) {
+      return sendJson(res, 400, { ok: false, error: '无效的 nodeUid' });
+    }
+
+    // Resolve any command execution acknowledgements pushed back from one-way NAT nodes
+    if (Array.isArray(body.commandResults)) {
+      for (const item of body.commandResults) {
+        if (item?.commandId && pendingCommandWaiters.has(item.commandId)) {
+          const waiter = pendingCommandWaiters.get(item.commandId);
+          waiter(item);
+        }
+      }
+    }
+
+    const callerIp = getClientIp(req);
+    const advertised = Array.isArray(body.addresses) ? body.addresses.map((ip) => String(ip).trim()) : [];
+    const candidateIps = Array.from(new Set([callerIp, ...advertised])).filter(
+      (ip) => ip && ip !== 'unknown' && ip !== '127.0.0.1' && ip !== '::1',
+    );
+    const scheme = body.tlsEnabled ? 'https' : 'http';
+
+    // Re-probe direct reachability only on initial registration or every 60s so 4s NAT heartbeats return in <5ms!
+    const existing = discoveredNodes.get(nodeUid);
+    let verifiedPing = null;
+    let directReachable = existing?.directReachable ?? false;
+    const shouldProbeDirect = !existing || (Date.now() - (existing.lastDirectProbeAt || 0) > 60_000);
+
+    if (shouldProbeDirect) {
+      for (const ip of candidateIps.slice(0, 3)) {
+        const candidateUrl = `${scheme}://${ip}:${remotePort}`;
+        verifiedPing = await probeCandidatePing(candidateUrl, 650);
+        if (verifiedPing && verifiedPing.nodeUid === nodeUid) break;
+      }
+      directReachable = Boolean(verifiedPing);
+    }
+
+    const chosenUrl = verifiedPing?.url
+      || (directReachable && existing?.url ? existing.url : `${scheme}://${candidateIps[0] || callerIp}:${remotePort}`);
+    const record = upsertDiscoveredNode(
+      {
+        nodeUid,
+        deviceName: String(body.deviceName || verifiedPing?.deviceName || callerIp).trim(),
+        role: body.role || verifiedPing?.role || 'agent',
+        url: chosenUrl,
+        directReachable,
+        hasLocalAgy: Boolean(verifiedPing?.hasLocalAgy ?? body.hasLocalAgy ?? true),
+        agyRunning: Boolean(verifiedPing?.agyRunning ?? body.agyRunning),
+        lsConnected: Boolean(verifiedPing?.lsConnected ?? body.lsConnected),
+        holoOnline: Boolean(verifiedPing?.holoOnline ?? body.holoOnline),
+        holoState: verifiedPing?.holoState || body.holoState || null,
+        desktopAudio: body.desktopAudio !== undefined ? body.desktopAudio : undefined,
+        planName: body.planName || null,
+        quotaGroups: Array.isArray(body.quotaGroups) ? body.quotaGroups : undefined,
+        latestActivity: verifiedPing?.latestActivity || body.latestActivity || null,
+        pushedSessions: Array.isArray(body.sessions) ? body.sessions : undefined,
+      },
+      directReachable ? 'heartbeat' : 'tunnel_push',
+    );
+    if (record && shouldProbeDirect) {
+      record.lastDirectProbeAt = Date.now();
+    }
+
+    // Drain queued pending commands for this node
+    const queued = pendingCommandQueues.get(nodeUid) || [];
+    if (queued.length > 0) {
+      pendingCommandQueues.delete(nodeUid);
+    }
+
+    return sendJson(res, 200, {
+      ok: true,
+      registered: Boolean(record),
+      directReachable,
+      url: chosenUrl,
+      hubName: DEVICE_NAME,
+      pendingCommands: queued,
+    });
+  }
+
+  // POST /api/discover (Gentle single-packet UDP broadcast invite; zero port scanning!)
+  if (pathname === '/api/discover' && req.method === 'POST') {
+    if (udpSocket) {
+      broadcastUdpPacket({
+        service: 'agy-mobile-remote',
+        type: 'hub_whois',
+        nodeUid: NODE_UID,
+        deviceName: DEVICE_NAME,
+        port: PORT,
+        tlsEnabled: tlsMuxActive,
+        ts: Date.now(),
+      });
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      discoveredCount: discoveredNodes.size,
+    });
+  }
+
+  // GET /api/sessions
+  if (pathname === '/api/sessions' && req.method === 'GET') {
+    const localOnly = urlObj.searchParams.get('localOnly') === '1';
+    const [local, holo] = await Promise.all([
+      getLocalSessions(),
+      ROLE === 'hub' ? Promise.resolve({ holoOnline: false, holoState: null }) : getKemiHoloStatus(false),
+    ]);
+    const includeLocalWorkstation = ROLE !== 'hub' || local.hasLocalAgy;
+
+    const localNodeStatus = {
+      id: 'local',
+      nodeUid: NODE_UID,
+      name: DEVICE_NAME,
+      url: `http://127.0.0.1:${PORT}`,
+      isLocal: true,
+      autoDiscovered: false,
+      discoveryMethod: 'local',
+      online: true,
+      hasLocalAgy: local.hasLocalAgy,
+      lsConnected: local.lsConnected,
+      holoOnline: holo.holoOnline,
+      holoState: holo.holoState,
+    };
+
+    if (localOnly) {
+      return sendJson(res, 200, {
+        ok: true,
+        nodeUid: NODE_UID,
+        deviceName: DEVICE_NAME,
+        role: ROLE,
+        hasLocalAgy: local.hasLocalAgy,
+        lsConnected: local.lsConnected,
+        holoOnline: holo.holoOnline,
+        holoState: holo.holoState,
+        nodes: includeLocalWorkstation ? [localNodeStatus] : [],
+        sessions: local.sessions,
+      });
+    }
+
+    const peerNodes = await getCombinedPeerNodes();
+    const peerResults = await Promise.all(peerNodes.map((node) => fetchPeerSessions(node)));
+    const allNodes = [
+      ...(includeLocalWorkstation ? [localNodeStatus] : []),
+      ...peerResults.map((r) => r.nodeStatus),
+    ];
+    const allSessions = [
+      ...(includeLocalWorkstation ? local.sessions : []),
+      ...peerResults.flatMap((r) => r.sessions),
+    ];
+
+    allSessions.sort((a, b) => {
+      const ta = Date.parse(a.updateTime || '') || 0;
+      const tb = Date.parse(b.updateTime || '') || 0;
+      return tb - ta;
+    });
+
+    const anyLsConnected = local.lsConnected || peerResults.some((r) => r.nodeStatus.lsConnected);
+    const anyHoloOnline = holo.holoOnline || peerResults.some((r) => r.nodeStatus.holoOnline);
+
+    // Pick freshest quotaGroups & planName from online lsConnected peer nodes
+    const quotaDonor =
+      peerResults.find(
+        (r) =>
+          r.nodeStatus.online &&
+          r.nodeStatus.lsConnected &&
+          Array.isArray(r.nodeStatus.quotaGroups) &&
+          r.nodeStatus.quotaGroups.length > 0,
+      )?.nodeStatus ||
+      peerResults.find(
+        (r) => Array.isArray(r.nodeStatus.quotaGroups) && r.nodeStatus.quotaGroups.length > 0,
+      )?.nodeStatus ||
+      null;
+
+    // Pick active desktopAudio (nowPlaying / 32-band energy) if any desktop KemiHolo.exe is playing
+    const audioDonor =
+      peerResults.find(
+        (r) =>
+          r.nodeStatus.online &&
+          r.nodeStatus.desktopAudio &&
+          (r.nodeStatus.desktopAudio.audioActive ||
+            r.nodeStatus.desktopAudio.nowPlaying?.playing),
+      )?.nodeStatus ||
+      peerResults.find((r) => r.nodeStatus.online && r.nodeStatus.desktopAudio)?.nodeStatus ||
+      null;
+
+    return sendJson(res, 200, {
+      ok: true,
+      deviceName: DEVICE_NAME,
+      role: ROLE,
+      hasLocalAgy: local.hasLocalAgy,
+      lsConnected: anyLsConnected,
+      holoOnline: anyHoloOnline,
+      localLsConnected: local.lsConnected,
+      planName: quotaDonor?.planName || null,
+      quotaSourceDevice: quotaDonor?.name || null,
+      quotaGroups: quotaDonor?.quotaGroups || [],
+      desktopAudio: audioDonor?.desktopAudio
+        ? { ...audioDonor.desktopAudio, deviceName: audioDonor.name }
+        : null,
+      nodes: allNodes,
+      sessions: allSessions,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  // GET /api/web-models & /api/models (Unified 3D PMX + VRM Character Gallery hosted on Hub)
+  if ((pathname === '/api/web-models' || pathname === '/api/models') && req.method === 'GET') {
+    const [models, prefs] = await Promise.all([
+      discoverHostedWebModels(),
+      loadWebPreferences(),
+    ]);
+    return sendJson(res, 200, {
+      ok: true,
+      defaultSlug: 'firefly-3-0',
+      selectedModelSlug: prefs.selectedModelSlug || 'firefly-3-0',
+      hiddenModelSlugs: prefs.hiddenModelSlugs || [],
+      models,
+    });
+  }
+
+  // POST /api/models/upload (Upload custom .vrm or .pmx model into runtime USER_MODELS_DIR)
+  if (pathname === '/api/models/upload' && req.method === 'POST') {
+    let rawFileName = '';
+    let fileBuf = null;
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+
+    if (ct.includes('application/json')) {
+      let body;
+      try {
+        body = await readJsonBody(req, 90 * 1024 * 1024);
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+      }
+      rawFileName = String(body?.fileName || '').trim();
+      const b64 = String(body?.dataBase64 || '').replace(/^data:[^;]+;base64,/i, '').trim();
+      if (!b64) {
+        return sendJson(res, 400, { ok: false, error: '模型数据为空' });
+      }
+      fileBuf = Buffer.from(b64, 'base64');
+    } else {
+      const hdrName = req.headers['x-model-filename'];
+      const rawHdr = Array.isArray(hdrName) ? hdrName[0] : (hdrName || '');
+      try {
+        rawFileName = decodeURIComponent(String(rawHdr || urlObj.searchParams.get('name') || '')).trim();
+      } catch {
+        rawFileName = String(rawHdr || '').trim();
+      }
+      try {
+        fileBuf = await readRawBody(req, 85 * 1024 * 1024);
+      } catch (err) {
+        return sendJson(res, err.statusCode || 413, { ok: false, error: err.message });
+      }
+    }
+
+    const cleanBase = path.basename(rawFileName || '').replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim();
+    const ext = path.extname(cleanBase).toLowerCase();
+    if ((ext !== '.vrm' && ext !== '.pmx') || !fileBuf || fileBuf.length < 32) {
+      return sendJson(res, 400, {
+        ok: false,
+        error: '仅支持上传有效的 .vrm 或 .pmx 3D 角色模型文件',
+      });
+    }
+
+    const displayTitle = path.basename(cleanBase, ext).trim() || (ext === '.vrm' ? 'VRM角色' : 'PMX角色');
+    const format = ext === '.vrm' ? 'vrm' : 'pmx';
+    const hashSuffix = crypto.createHash('sha1').update(`${cleanBase}:${Date.now()}`).digest('hex').slice(0, 8);
+    const slug = `user-${format}-${hashSuffix}`;
+    const targetDir = path.join(USER_MODELS_DIR, slug);
+
+    await fsp.mkdir(targetDir, { recursive: true });
+    await fsp.writeFile(path.join(targetDir, cleanBase), fileBuf);
+    await fsp.writeFile(
+      path.join(targetDir, 'meta.json'),
+      JSON.stringify(
+        {
+          name: displayTitle,
+          fullName: `${displayTitle} (${format.toUpperCase()})`,
+          personaName: displayTitle,
+          format,
+          tag: `★ 用户上传 ${format.toUpperCase()} 模型 (.${format})`,
+          uploadedAt: new Date().toISOString(),
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+
+    const models = await discoverHostedWebModels();
+    const uploadedModel = models.find((m) => m.slug === slug) || null;
+    const savedPrefs = await saveWebPreferences({ selectedModelSlug: slug });
+    return sendJson(res, 200, {
+      ok: true,
+      slug,
+      model: uploadedModel,
+      models,
+      preferences: savedPrefs,
+    });
+  }
+
+  // DELETE /api/models/:slug (Remove a user-uploaded .vrm / .pmx model from USER_MODELS_DIR)
+  const deleteModelMatch = pathname.match(/^\/api\/models\/([^/]+)$/);
+  if (deleteModelMatch && req.method === 'DELETE') {
+    let targetSlug = '';
+    try {
+      targetSlug = decodeURIComponent(deleteModelMatch[1]).trim();
+    } catch {
+      return sendJson(res, 400, { ok: false, error: '无效的模型标识' });
+    }
+    if (!/^user-(vrm|pmx)-[0-9a-f]{6,16}$/i.test(targetSlug)) {
+      return sendJson(res, 400, { ok: false, error: '仅允许删除用户上传的自定义模型' });
+    }
+    const targetDir = path.resolve(USER_MODELS_DIR, targetSlug);
+    if (!targetDir.startsWith(USER_MODELS_DIR + path.sep)) {
+      return sendJson(res, 403, { ok: false, error: 'Forbidden' });
+    }
+    await fsp.rm(targetDir, { recursive: true, force: true }).catch(() => {});
+    const prefs = await loadWebPreferences();
+    if (prefs.selectedModelSlug === targetSlug) {
+      await saveWebPreferences({ selectedModelSlug: 'firefly-3-0' });
+    }
+    const models = await discoverHostedWebModels();
+    return sendJson(res, 200, { ok: true, deletedSlug: targetSlug, models });
+  }
+
+  // GET / POST /api/preferences (Server-side + Cross-device Model & Stage Persistence!)
+  if (pathname === '/api/preferences' && req.method === 'GET') {
+    const prefs = await loadWebPreferences();
+    return sendJson(res, 200, { ok: true, preferences: prefs });
+  }
+
+  if (pathname === '/api/preferences' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readJsonBody(req, 512 * 1024);
+    } catch (err) {
+      return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+    }
+    const patch = body && typeof body.preferences === 'object' ? body.preferences : body;
+    const saved = await saveWebPreferences(patch || {});
+    return sendJson(res, 200, { ok: true, preferences: saved });
+  }
+
+  // POST / GET /api/wallpaper (Custom uploaded stage wallpaper persisted on Hub)
+  if (pathname === '/api/wallpaper' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readJsonBody(req, 10 * 1024 * 1024);
+    } catch (err) {
+      return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+    }
+    const dataUrl = String(body.dataUrl || '').trim();
+    const m = /^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=]+)$/i.exec(dataUrl);
+    if (!m) {
+      return sendJson(res, 400, { ok: false, error: '请上传有效的 PNG/JPG/WebP/GIF 图片' });
+    }
+    const ext = m[1].toLowerCase() === 'jpeg' ? 'jpg' : m[1].toLowerCase();
+    const buf = Buffer.from(m[2], 'base64');
+    await fsp.mkdir(WALLPAPER_DIR, { recursive: true });
+    const fileName = `custom-wallpaper.${ext}`;
+    await fsp.writeFile(path.join(WALLPAPER_DIR, fileName), buf);
+    const wallpaperUrl = `/api/wallpaper?ext=${ext}&t=${Date.now()}`;
+    const savedPrefs = await saveWebPreferences({
+      backgroundMode: 'image',
+      customWallpaperUrl: wallpaperUrl,
+    });
+    return sendJson(res, 200, { ok: true, wallpaperUrl, preferences: savedPrefs });
+  }
+
+  if (pathname === '/api/wallpaper' && req.method === 'GET') {
+    const extRaw = String(urlObj.searchParams.get('ext') || 'png').toLowerCase();
+    const safeExt = ['png', 'jpg', 'webp', 'gif'].includes(extRaw) ? extRaw : 'png';
+    const fp = path.join(WALLPAPER_DIR, `custom-wallpaper.${safeExt}`);
+    try {
+      const stat = await fsp.stat(fp);
+      if (!stat.isFile()) throw new Error('missing');
+      res.writeHead(200, {
+        'Content-Type': MIME_TYPES[`.${safeExt}`] || 'image/png',
+        'Content-Length': stat.size,
+        'Cache-Control': 'public, max-age=86400',
+      });
+      fs.createReadStream(fp).pipe(res);
+      return;
+    } catch {
+      return sendJson(res, 404, { ok: false, error: '未找到自定义壁纸' });
+    }
+  }
+
+  // GET /api/sessions/:id (or GET /api/session-messages?conversationId=...)
+  const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
+  const isSessionMessagesAlias = pathname === '/api/session-messages' && req.method === 'GET';
+  if ((sessionMatch && req.method === 'GET') || isSessionMessagesAlias) {
+    let sessionId;
+    try {
+      sessionId = isSessionMessagesAlias
+        ? String(urlObj.searchParams.get('conversationId') || urlObj.searchParams.get('id') || '').trim()
+        : decodeURIComponent(sessionMatch[1]);
+    } catch {
+      return sendJson(res, 400, { ok: false, error: '无效的会话 ID 编码' });
+    }
+    if (!CONVERSATION_ID_RE.test(sessionId) || sessionId.includes('..')) {
+      return sendJson(res, 400, { ok: false, error: '无效的会话 ID 格式 (需为 36 位 UUID)' });
+    }
+    const targetDevice = urlObj.searchParams.get('device') || 'local';
+    const wantFresh = urlObj.searchParams.get('fresh') === '1';
+
+    if (targetDevice !== 'local') {
+      const peers = await getCombinedPeerNodes();
+      const peer = peers.find((p) => p.id === targetDevice);
+      if (!peer) {
+        return sendJson(res, 404, { ok: false, error: '未找到目标设备节点' });
+      }
+      if (peer.directReachable !== false) {
+        const headers = buildPeerAuthHeaders(peer);
+        try {
+          const peerRes = await fetchJsonWithTimeout(
+            `${peer.url}/api/sessions/${encodeURIComponent(sessionId)}?device=local`,
+            { headers },
+            2500,
+          );
+          if (peerRes.ok && peerRes.data?.session) {
+            const enrichedSession = {
+              ...peerRes.data.session,
+              deviceId: peer.id,
+              deviceName: peer.name || peerRes.data.session?.deviceName,
+            };
+            const rec = peer.nodeUid ? discoveredNodes.get(peer.nodeUid) : null;
+            if (rec && Array.isArray(rec.pushedSessions)) {
+              const idx = rec.pushedSessions.findIndex((s) => s.id === sessionId);
+              if (idx >= 0) rec.pushedSessions[idx] = enrichedSession;
+            }
+            return sendJson(res, 200, { ok: true, session: enrichedSession });
+          }
+        } catch {}
+      }
+
+      // One-way NAT tunnel_push node: optionally pull full 50-message thread on initial open (fresh=1)
+      if (wantFresh && peer.nodeUid && peer.lastSeenAt && Date.now() - peer.lastSeenAt < 35_000) {
+        const pullRes = await enqueueNodeCommand(
+          peer.nodeUid,
+          'get-session',
+          { conversationId: sessionId },
+          3800,
+        );
+        if (!pullRes.timedOut && pullRes.ack?.result?.session) {
+          const pulledSession = {
+            ...pullRes.ack.result.session,
+            deviceId: peer.id,
+            deviceName: peer.name,
+          };
+          const rec = discoveredNodes.get(peer.nodeUid);
+          if (rec && Array.isArray(rec.pushedSessions)) {
+            const idx = rec.pushedSessions.findIndex((s) => s.id === sessionId);
+            if (idx >= 0) rec.pushedSessions[idx] = pulledSession;
+            else rec.pushedSessions.unshift(pulledSession);
+          }
+          return sendJson(res, 200, { ok: true, session: pulledSession, via: 'heartbeat_pull' });
+        }
+      }
+
+      // Fast <2ms snapshot path from 2.5s Push-in-Heartbeat cache!
+      const cached = Array.isArray(peer.pushedSessions)
+        ? peer.pushedSessions.find((s) => s.id === sessionId)
+        : null;
+      if (cached) {
+        return sendJson(res, 200, {
+          ok: true,
+          session: { ...cached, deviceId: peer.id, deviceName: peer.name },
+        });
+      }
+      return sendJson(res, 502, { ok: false, error: '无法从远端节点获取会话详情' });
+    }
+
+    const detail = await getLocalSessionDetail(sessionId);
+    if (!detail) {
+      return sendJson(res, 404, { ok: false, error: '未找到该会话' });
+    }
+    return sendJson(res, 200, { ok: true, session: detail });
+  }
+
+  // GET /api/nodes
+  if (pathname === '/api/nodes' && req.method === 'GET') {
+    const presence = await getLocalAgyPresence(false);
+    const includeLocalWorkstation = ROLE !== 'hub' || presence.hasLocalAgy;
+    const localNode = {
+      id: 'local',
+      nodeUid: NODE_UID,
+      name: DEVICE_NAME,
+      url: `http://127.0.0.1:${PORT}`,
+      isLocal: true,
+      autoDiscovered: false,
+      discoveryMethod: 'local',
+      online: true,
+      hasLocalAgy: presence.hasLocalAgy,
+      lsConnected: presence.lsConnected,
+      holoOnline: presence.holoOnline,
+      holoState: presence.holoState,
+      lanAddresses: getLanAddresses(),
+    };
+    const peerNodes = await getCombinedPeerNodes();
+    const probedPeers = await Promise.all(peerNodes.map((n) => probePeerNode(n)));
+    return sendJson(res, 200, {
+      ok: true,
+      role: ROLE,
+      hubName: DEVICE_NAME,
+      nodes: [...(includeLocalWorkstation ? [localNode] : []), ...probedPeers],
+    });
+  }
+
+  // POST /api/nodes
+  if (pathname === '/api/nodes' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+    }
+    let normalizedUrl;
+    try {
+      normalizedUrl = normalizeNodeUrl(body.url);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+    const name = String(body.name || '').trim() || new URL(normalizedUrl).hostname;
+    const pin = String(body.pin || '').trim();
+
+    const peers = await loadManualPeerNodes();
+    if (peers.some((p) => p.url === normalizedUrl)) {
+      return sendJson(res, 409, { ok: false, error: '该节点地址已存在' });
+    }
+
+    const ping = await probeCandidatePing(normalizedUrl, 1500);
+    const newNode = {
+      id: ping?.nodeUid || `node_${crypto.randomBytes(4).toString('hex')}`,
+      nodeUid: ping?.nodeUid || '',
+      name: String(body.name || '').trim() || ping?.deviceName || name,
+      url: normalizedUrl,
+      pin,
+      addedAt: new Date().toISOString(),
+    };
+    peers.push(newNode);
+    await saveManualPeerNodes(peers);
+
+    const status = await probePeerNode(newNode);
+    return sendJson(res, 201, { ok: true, node: status });
+  }
+
+  // DELETE /api/nodes/:id
+  const nodeMatch = pathname.match(/^\/api\/nodes\/([^/]+)$/);
+  if (nodeMatch && req.method === 'DELETE') {
+    const id = decodeURIComponent(nodeMatch[1]);
+    if (id === 'local') {
+      return sendJson(res, 400, { ok: false, error: '不能删除本机节点' });
+    }
+    const peers = await loadManualPeerNodes();
+    const next = peers.filter((p) => p.id !== id);
+    const removedAuto = discoveredNodes.delete(id);
+    if (next.length === peers.length && !removedAuto) {
+      return sendJson(res, 404, { ok: false, error: '节点不存在' });
+    }
+    if (next.length !== peers.length) {
+      await saveManualPeerNodes(next);
+    }
+    return sendJson(res, 200, { ok: true, deletedId: id });
+  }
+
+  // POST /api/holo-action (3-Way Linkage: Web -> KemiHolo.exe 3D Figurine Interaction)
+  if (pathname === '/api/holo-action' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+    }
+    const action = String(body.action || body.state || 'celebrate').trim().toLowerCase();
+    if (!VALID_HOLO_STATES.has(action)) {
+      return sendJson(res, 400, { ok: false, error: '无效的 3D 桌宠动作状态' });
+    }
+    const message = String(body.message || '').trim().slice(0, 80);
+    let targetDevice = String(body.targetDevice || '').trim();
+
+    const localPresence = await getLocalAgyPresence(false);
+    if ((!targetDevice || targetDevice === 'local') && ROLE === 'hub' && !localPresence.holoOnline) {
+      const peers = await getCombinedPeerNodes();
+      const preferred = peers.find((p) => p.holoOnline) || peers[0];
+      if (!preferred) {
+        return sendJson(res, 503, { ok: false, error: '当前没有在线的终端节点可联动 3D 桌宠' });
+      }
+      targetDevice = preferred.id;
+    }
+    if (!targetDevice) targetDevice = 'local';
+
+    if (targetDevice !== 'local') {
+      const peers = await getCombinedPeerNodes();
+      const peer = peers.find((p) => p.id === targetDevice);
+      if (!peer) {
+        return sendJson(res, 404, { ok: false, error: '目标设备节点不存在或已离线' });
+      }
+      if (peer.directReachable !== false) {
+        const headers = buildPeerAuthHeaders(peer, { 'Content-Type': 'application/json' });
+        try {
+          const peerRes = await fetchJsonWithTimeout(`${peer.url}/api/holo-action`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ action, message, targetDevice: 'local' }),
+          }, 3000);
+          return sendJson(res, peerRes.status || 200, { ...peerRes.data, forwardedTo: peer.name });
+        } catch {}
+      }
+      if (peer.nodeUid && peer.lastSeenAt && Date.now() - peer.lastSeenAt < 60_000) {
+        const waitRes = await enqueueNodeCommand(peer.nodeUid, 'holo-action', { action, state: action, message }, 6000);
+        if (!waitRes.timedOut && waitRes.ack) {
+          return sendJson(res, waitRes.ack.statusCode || 200, {
+            ...(waitRes.ack.result || { ok: waitRes.ack.ok }),
+            forwardedTo: peer.name,
+            via: 'heartbeat_pull',
+          });
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          queued: true,
+          forwardedTo: peer.name,
+          message: `已排入 ${peer.name} 隧道指令队列`,
+        });
+      }
+      return sendJson(res, 502, { ok: false, error: `无法连接 ${peer.name} 上的节点代理` });
+    }
+
+    const out = await executeLocalHoloCommand({ action, message });
+    return sendJson(res, out.statusCode, out.payload);
+  }
+
+  // GET /api/inbox
+  if (pathname === '/api/inbox' && req.method === 'GET') {
+    let items = [];
+    try {
+      const raw = await fsp.readFile(INBOX_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) items = parsed;
+    } catch {
+      items = [];
+    }
+    return sendJson(res, 200, { ok: true, items: items.slice(0, 20) });
+  }
+
+  // POST /api/send
+  if (pathname === '/api/send' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+    }
+
+    const text = String(body.text || '').trim();
+    if (!text) {
+      return sendJson(res, 400, { ok: false, error: '发送内容不能为空' });
+    }
+    const conversationId = String(body.conversationId || '').trim();
+    let mode = 'new_conversation';
+    if (body.mode === 'clipboard_paste') {
+      mode = 'clipboard_paste';
+    } else if (body.mode === 'reply_conversation' || (conversationId && body.mode !== 'new_conversation')) {
+      mode = 'reply_conversation';
+    }
+    if (mode === 'reply_conversation' && !CONVERSATION_ID_RE.test(conversationId)) {
+      return sendJson(res, 400, { ok: false, error: '缺少有效的会话 ID (conversationId)' });
+    }
+
+    const title = String(body.title || '').trim();
+    const model = String(body.model || 'gemini-helium-medium').trim();
+    const useRoleCard = Boolean(body.useRoleCard);
+    const characterName = body.characterName ? String(body.characterName).trim() : '';
+    const tags = Array.isArray(body.tags) ? body.tags : undefined;
+    let targetDevice = String(body.targetDevice || '').trim();
+
+    const localPresence = await getLocalAgyPresence(false);
+    if ((!targetDevice || targetDevice === 'local') && ROLE === 'hub' && !localPresence.hasLocalAgy) {
+      const peers = await getCombinedPeerNodes();
+      const sessionOwner = conversationId
+        ? peers.find((p) => Array.isArray(p.pushedSessions) && p.pushedSessions.some((s) => s.id === conversationId))
+        : null;
+      const preferred = sessionOwner || peers.find((p) => p.lsConnected) || peers[0];
+      if (!preferred) {
+        return sendJson(res, 503, {
+          ok: false,
+          error: '中枢 Hub 当前尚未发现任何在线的 AGY 终端节点，请确认电脑已运行节点或执行 /agy-online',
+        });
+      }
+      targetDevice = preferred.id;
+    }
+    if (!targetDevice) targetDevice = 'local';
+
+    const markPeerSessionOptimisticReply = (peer) => {
+      if (mode !== 'reply_conversation' || !conversationId || !peer?.nodeUid) return;
+      const rec = discoveredNodes.get(peer.nodeUid);
+      if (!rec || !Array.isArray(rec.pushedSessions)) return;
+      const target = rec.pushedSessions.find((s) => s.id === conversationId);
+      if (!target) return;
+      target.runState = 'RUN_STATE_RUNNING';
+      target.updateTime = new Date().toISOString();
+      target.liveActivity = { state: 'thinking', icon: '🧠', label: '思考中' };
+      const msgs = Array.isArray(target.recentMessages) ? [...target.recentMessages] : [];
+      const last = msgs[msgs.length - 1];
+      if (!last || last.role !== 'user' || last.text !== text) {
+        msgs.push({ role: 'user', text, timestamp: target.updateTime });
+      }
+      target.recentMessages = msgs;
+    };
+
+    // Forward to peer device (direct HTTP/HTTPS first, or Pending-Command Pull across one-way NAT tunnels!)
+    if (targetDevice !== 'local') {
+      const peers = await getCombinedPeerNodes();
+      const peer = peers.find((p) => p.id === targetDevice);
+      if (!peer) {
+        return sendJson(res, 404, { ok: false, error: '目标设备节点不存在或已离线' });
+      }
+      if (peer.directReachable !== false) {
+        const headers = buildPeerAuthHeaders(peer, { 'Content-Type': 'application/json' });
+        try {
+          const peerRes = await fetchJsonWithTimeout(`${peer.url}/api/send`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              text,
+              mode,
+              conversationId: conversationId || undefined,
+              title,
+              model,
+              useRoleCard,
+              characterName: characterName || undefined,
+              tags,
+              targetDevice: 'local',
+            }),
+          }, 5500);
+          if (peerRes.ok) markPeerSessionOptimisticReply(peer);
+          return sendJson(res, peerRes.status || 200, {
+            ...peerRes.data,
+            forwardedTo: peer.name,
+          });
+        } catch {}
+      }
+
+      // Queue for one-way NAT tunnel heartbeat pull (2.5s heartbeat interval -> resolves live!)
+      if (peer.nodeUid && peer.lastSeenAt && Date.now() - peer.lastSeenAt < 60_000) {
+        const waitRes = await enqueueNodeCommand(
+          peer.nodeUid,
+          'send',
+          {
+            text,
+            mode,
+            conversationId: conversationId || undefined,
+            title,
+            model,
+            useRoleCard,
+            characterName: characterName || undefined,
+            tags,
+          },
+          7500,
+        );
+        if (!waitRes.timedOut && waitRes.ack) {
+          if (waitRes.ack.ok) markPeerSessionOptimisticReply(peer);
+          return sendJson(res, waitRes.ack.statusCode || 200, {
+            ...(waitRes.ack.result || { ok: waitRes.ack.ok }),
+            forwardedTo: peer.name,
+            via: 'heartbeat_pull',
+          });
+        }
+        markPeerSessionOptimisticReply(peer);
+        return sendJson(res, 200, {
+          ok: true,
+          queued: true,
+          delivered: 'tunnel_queue',
+          mode,
+          conversationId: conversationId || undefined,
+          forwardedTo: peer.name,
+          message: mode === 'reply_conversation'
+            ? `已发送至 ${peer.name} 当前会话隧道队列，AGY 即将回复`
+            : `已排入 ${peer.name} 远程隧道心跳队列，将在数秒内自动拉取并创建 AGY 会话`,
+        });
+      }
+
+      return sendJson(res, 502, {
+        ok: false,
+        error: `转发到 ${peer.name} 失败：目标设备已离线`,
+      });
+    }
+
+    const localOut = await executeLocalSendCommand({ text, mode, conversationId, title, model });
+    if (localOut.payload?.ok) scheduleImmediateHeartbeat();
+    return sendJson(res, localOut.statusCode, localOut.payload);
+  }
+
+  return sendJson(res, 404, { ok: false, error: 'API endpoint not found' });
+}
+
+// ============================================================================
+// Static File Server (PWA & Responsive Desktop Web App)
+// ============================================================================
+
+async function handleStatic(req, res, urlObj) {
+  let reqPath = urlObj.pathname === '/' ? '/index.html' : urlObj.pathname;
+  try {
+    reqPath = decodeURIComponent(reqPath);
+  } catch {
+    res.writeHead(400);
+    res.end('Bad Request');
+    return;
+  }
+  if (reqPath.includes('\0')) {
+    res.writeHead(400);
+    res.end('Bad Request');
+    return;
+  }
+  // Normalize Windows backslashes referenced inside MMD .pmx texture paths (e.g. tex\裤子.png)
+  reqPath = reqPath.replace(/\\/g, '/');
+
+  let resolved;
+  if (reqPath.startsWith('/user-models/')) {
+    const relUserModel = reqPath.slice('/user-models/'.length);
+    resolved = path.resolve(USER_MODELS_DIR, relUserModel);
+    if (resolved !== USER_MODELS_DIR && !resolved.startsWith(USER_MODELS_DIR + path.sep)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Forbidden');
+      return;
+    }
+  } else {
+    resolved = path.resolve(PUBLIC_DIR, `.${reqPath.startsWith('/') ? reqPath : `/${reqPath}`}`);
+    if (resolved !== PUBLIC_DIR && !resolved.startsWith(PUBLIC_DIR + path.sep)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Forbidden');
+      return;
+    }
+  }
+
+  const ext = path.extname(resolved).toLowerCase();
+  const isModelOrMotionAsset =
+    reqPath.startsWith('/models/') ||
+    reqPath.startsWith('/user-models/') ||
+    reqPath.startsWith('/holo-bundle/models/') ||
+    reqPath.startsWith('/animations/');
+
+  let stat = null;
+  try {
+    const st = await fsp.stat(resolved);
+    if (st.isFile()) stat = st;
+  } catch {
+    stat = null;
+  }
+
+  // Out-of-the-box fallback for default Firefly 3.0 PMX in fresh Git clones where only public/holo-bundle/models/default-firefly-pmx exists
+  if (
+    !stat &&
+    (reqPath.startsWith('/models/firefly-3-0/') || reqPath.startsWith('/models/default-firefly-pmx/'))
+  ) {
+    const subAsset = reqPath.replace(/^\/models\/(firefly-3-0|default-firefly-pmx)\//, '');
+    const bundleRoot = path.join(PUBLIC_DIR, 'holo-bundle', 'models', 'default-firefly-pmx');
+    const candidate = path.resolve(bundleRoot, subAsset);
+    if (candidate.startsWith(bundleRoot + path.sep)) {
+      try {
+        const bst = await fsp.stat(candidate);
+        if (bst.isFile()) {
+          resolved = candidate;
+          stat = bst;
+        }
+      } catch {}
+    }
+  }
+
+  if (!stat) {
+    // Automatic 1x1 white PNG fallback for missing MMD built-in toon01..10.bmp / toon_defo.bmp
+    if (
+      (reqPath.startsWith('/models/') ||
+        reqPath.startsWith('/user-models/') ||
+        reqPath.startsWith('/holo-bundle/models/')) &&
+      MODEL_IMAGE_FALLBACK_EXTS.has(ext)
+    ) {
+      res.writeHead(200, {
+        'Content-Type': 'image/png',
+        'Content-Length': ONE_BY_ONE_WHITE_PNG.length,
+        'Cache-Control': 'public, max-age=86400',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      if (req.method === 'HEAD') res.end();
+      else res.end(ONE_BY_ONE_WHITE_PNG);
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not Found');
+    return;
+  }
+
+  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+  const cacheControl = isModelOrMotionAsset
+    ? 'public, max-age=86400'
+    : (ext === '.html' || ext === '.css' || (ext === '.js' && !reqPath.startsWith('/holo-bundle/'))
+        ? 'no-cache'
+        : 'public, max-age=3600');
+
+  const fileSize = stat.size;
+  const rangeHeader = req.headers.range;
+  if (rangeHeader && fileSize > 0) {
+    const m = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim());
+    if (m) {
+      const start = m[1] ? Number.parseInt(m[1], 10) : 0;
+      const end = m[2] ? Math.min(fileSize - 1, Number.parseInt(m[2], 10)) : fileSize - 1;
+      if (start >= 0 && start <= end && start < fileSize) {
+        res.writeHead(206, {
+          'Content-Type': contentType,
+          'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': end - start + 1,
+          'Cache-Control': cacheControl,
+          'X-Content-Type-Options': 'nosniff',
+        });
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+        const stream = fs.createReadStream(resolved, { start, end });
+        stream.on('error', () => { if (!res.writableEnded) res.end(); });
+        stream.pipe(res);
+        return;
+      }
+    }
+  }
+
+  res.writeHead(200, {
+    'Content-Type': contentType,
+    'Content-Length': fileSize,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': cacheControl,
+    'X-Content-Type-Options': 'nosniff',
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  const stream = fs.createReadStream(resolved);
+  stream.on('error', () => { if (!res.writableEnded) res.end(); });
+  stream.pipe(res);
+}
+
+// ============================================================================
+// Single-Port TLS + HTTP Multiplexer on PORT (19541 ONLY — Zero Backup Port!)
+// ============================================================================
+
+async function appRequestHandler(req, res) {
+  try {
+    const isEncrypted = Boolean(req.socket?.encrypted);
+    const proto = isEncrypted ? 'https' : 'http';
+    const hostHeader = req.headers.host || `localhost:${PORT}`;
+    const urlObj = new URL(req.url || '/', `${proto}://${hostHeader}`);
+
+    // If TLS mux is active on this port and a browser visits via plain HTTP, redirect 301 straight to HTTPS same-port!
+    if (tlsMuxActive && !isEncrypted && !urlObj.pathname.startsWith('/api/')) {
+      res.writeHead(301, {
+        Location: `https://${hostHeader}${req.url || '/'}`,
+        'Cache-Control': 'no-store',
+      });
+      res.end();
+      return;
+    }
+
+    if (urlObj.pathname.startsWith('/api/')) {
+      await handleApi(req, res, urlObj);
+    } else if (req.method === 'GET' || req.method === 'HEAD') {
+      await handleStatic(req, res, urlObj);
+    } else {
+      res.writeHead(405);
+      res.end('Method Not Allowed');
+    }
+  } catch (err) {
+    console.error('[mobile-remote] Unhandled request error:', err);
+    if (!res.headersSent) {
+      sendJson(res, 500, { ok: false, error: 'Internal Server Error' });
+    }
+  }
+}
+
+const internalHttpServer = http.createServer(appRequestHandler);
+let internalHttpsServer = null;
+let mainServer = null;
+
+const tlsCreds = ensureSelfSignedTlsCert();
+if (tlsCreds) {
+  tlsMuxActive = true;
+  internalHttpsServer = https.createServer(tlsCreds, appRequestHandler);
+  internalHttpsServer.on('tlsClientError', () => {});
+
+  // Single-port first-byte peek multiplexer: 0x16 -> TLS (HTTPS), else -> HTTP (301 browser redirect / internal JSON API)
+  mainServer = net.createServer((socket) => {
+    socket.once('error', () => {});
+    const peekTimer = setTimeout(() => socket.destroy(), 5000);
+    socket.once('readable', () => {
+      clearTimeout(peekTimer);
+      const firstByte = socket.read(1);
+      if (!firstByte) {
+        socket.destroy();
+        return;
+      }
+      const isTlsHandshake = firstByte[0] === 0x16;
+      socket.unshift(firstByte);
+      if (isTlsHandshake) {
+        internalHttpsServer.emit('connection', socket);
+      } else {
+        internalHttpServer.emit('connection', socket);
+      }
+    });
+  });
+} else {
+  mainServer = internalHttpServer;
+}
+
+mainServer.listen(PORT, HOST, async () => {
+  const ls = await discoverLocalLsConfig(true);
+  const addrs = getLanAddresses();
+  const scheme = tlsMuxActive ? 'https' : 'http';
+  console.log(`\n=======================================================`);
+  console.log(`  AGY Voice Remote & 3-Way Holo Hub v3.0 (Single-URL)`);
+  console.log(`=======================================================`);
+  console.log(`  Device Name : ${DEVICE_NAME} (${ROLE.toUpperCase()})`);
+  console.log(`  Node UID    : ${NODE_UID}`);
+  console.log(`  Listen Port : ${HOST}:${PORT} (${tlsMuxActive ? 'Single-Port HTTPS+HTTP Mux' : 'HTTP'})`);
+  for (const a of addrs) {
+    console.log(`  Unified URL : ${scheme}://${a.address}:${PORT}  (${a.interface})`);
+  }
+  console.log(`  AGY LS API  : ${ls.available ? `Connected via ${ls.source} (${ls.address})` : 'Standby / Brain-FS Fallback'}`);
+  if (HUB_URLS.length > 0) {
+    console.log(`  Report Hub  : ${HUB_URLS.join(', ')}`);
+  }
+  if (currentRemotePin) {
+    console.log(
+      `  PIN Auth    : ENABLED (${
+        PERSISTED_PIN
+          ? 'Persisted custom PIN (hub-auth.json)'
+          : PIN_DEFAULT_SEEDED
+            ? 'Default PIN 123456'
+            : 'Custom REMOTE_PIN'
+      })`
+    );
+    console.log(`  >>> ACCESS PIN : ${currentRemotePin} <<<`);
+  } else {
+    console.log(`  PIN Auth    : Disabled (${IS_LOOPBACK_HOST ? 'Loopback-only host' : 'ALLOW_NO_PIN=1 opt-out'})`);
+  }
+  console.log(`=======================================================\n`);
+
+  startDiscoveryEngine();
+});
+
+function shutdown() {
+  if (udpSocket) {
+    try { udpSocket.close(); } catch {}
+  }
+  mainServer.close(() => process.exit(0));
+}
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

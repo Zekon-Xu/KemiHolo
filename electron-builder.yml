@@ -1,0 +1,24 @@
+appId: com.kemiholo.desktop
+productName: KemiHolo
+copyright: Copyright © 2026 KemiHolo
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+extraResources:
+  - from: agy-plugin
+    to: agy-plugin
+    filter:
+      - "**/*"
+asar: true
+win:
+  target:
+    - target: portable
+      arch:
+        - x64
+  signAndEditExecutable: false
+portable:
+  artifactName: KemiHolo-${version}-portable.exe
+compression: normal

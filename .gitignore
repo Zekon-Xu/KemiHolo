@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+
+# Build & Package Outputs
+dist/
+dist-electron/
+release/
+
+# Runtime & Local Logs / Secrets
+*.log
+npm-debug.log*
+.env
+.env.*
+mobile-remote/.cluster-env.json
+mobile-remote/data/
+mobile-remote/certs/
+mobile-remote/user-models/
+mobile-remote/wallpapers/
+mobile-remote/nodes.json
+mobile-remote/inbox.json
+mobile-remote/web-preferences.json
+mobile-remote/hub-auth.json
+
+# OS / Editor Files
+.DS_Store
+Thumbs.db
+thumbs.db
+desktop.ini
+.vscode/
+.idea/

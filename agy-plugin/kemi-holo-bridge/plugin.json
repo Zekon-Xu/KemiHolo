@@ -1,0 +1,12 @@
+{
+  "name": "kemi-holo-bridge",
+  "displayName": "全息桌宠与语音中枢桥接",
+  "description": "连接 Antigravity 生命周期钩子、MCP 工具与一键上线命令，实时联动本地 3D/2D 全息桌宠与手机/网页语音多端会话中枢。",
+  "version": "2.3.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/上线 将当前 Antigravity 终端上线至远端手机语音中枢并联动全息桌宠",
+    "查看本地全息桌宠与远端语音中枢的在线状态及设备列表",
+    "让全息桌宠播放庆祝动作并把完成状态同步到手机端"
+  ]
+}

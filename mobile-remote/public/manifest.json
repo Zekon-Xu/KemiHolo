@@ -1,0 +1,19 @@
+{
+  "name": "AGY Voice Remote",
+  "short_name": "AGY Remote",
+  "description": "免登录手机语音派单 & 多设备 Antigravity 会话监控面板",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#090d16",
+  "theme_color": "#090d16",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

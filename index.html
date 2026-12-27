@@ -1,0 +1,1496 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KemiHolo — Companion 1 Hologram</title>
+    <style>
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #000000;
+        user-select: none;
+        -webkit-user-select: none;
+        font-family: 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif;
+      }
+      #app {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: transparent;
+        z-index: 1;
+      }
+      canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+
+      /* Custom Stage Wallpaper / Gradient / Video Layer (sits cleanly behind transparent WebGL canvas) */
+      #holo-custom-bg {
+        display: none;
+        position: fixed;
+        inset: 0;
+        z-index: 0;
+        pointer-events: none;
+        overflow: hidden;
+        background: #000000;
+      }
+      #holo-custom-bg.active {
+        display: block;
+      }
+      #holo-bg-image,
+      #holo-bg-video {
+        display: none;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        object-position: center;
+      }
+      #holo-bg-image.visible,
+      #holo-bg-video.visible {
+        display: block;
+      }
+      #holo-bg-dim {
+        position: absolute;
+        inset: 0;
+        background: #000000;
+        opacity: 0.18;
+        pointer-events: none;
+      }
+
+      /* Windowed 2D Floating Figurine Glass Frame (completely hidden in Fullscreen 3D mode) */
+      #holo-widget-border {
+        display: none;
+        position: fixed;
+        inset: 0;
+        border-radius: 8px;
+        border: 1px solid rgba(115, 190, 240, 0.18);
+        box-shadow:
+          inset 0 0 0 1px rgba(5, 9, 20, 0.78),
+          inset 0 1px 0 rgba(255, 255, 255, 0.08);
+        pointer-events: none;
+        z-index: 20;
+      }
+
+      body.is-windowed #holo-widget-border {
+        display: block;
+      }
+
+      body.is-fullscreen #holo-widget-border,
+      body.is-fullscreen #holo-widget-toolbar,
+      body.is-fullscreen #holo-context-menu,
+      body.is-fullscreen #holo-quick-ask-drawer,
+      body.is-fullscreen #holo-agy-hud {
+        display: none !important;
+        opacity: 0 !important;
+        pointer-events: none !important;
+      }
+
+      /* Hover Mini-Toolbar: inset 8px from edges so native Windows 11 8-way edge/corner resize always works */
+      #holo-widget-toolbar {
+        display: none;
+        position: fixed;
+        top: 8px;
+        left: 8px;
+        right: 8px;
+        height: 36px;
+        padding: 0 6px 0 11px;
+        border-radius: 999px;
+        background: rgba(6, 10, 20, 0.88);
+        border: 1px solid rgba(115, 175, 235, 0.2);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.48);
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        z-index: 30;
+        opacity: 0;
+        transform: translateY(-4px);
+        pointer-events: none;
+        transition:
+          opacity 0.18s ease,
+          transform 0.18s ease,
+          border-color 0.18s ease;
+      }
+
+      body.is-windowed #holo-widget-toolbar {
+        display: flex;
+      }
+
+      body.is-windowed:hover #holo-widget-toolbar,
+      body.is-windowed.widget-hovered #holo-widget-toolbar,
+      body.is-windowed.widget-dragging #holo-widget-toolbar {
+        opacity: 1;
+        transform: translateY(0);
+        pointer-events: auto;
+      }
+
+      .widget-drag-pill {
+        flex: 1;
+        min-width: 0;
+        height: 100%;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        cursor: grab;
+        color: #e6f4ff;
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.2px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      body.widget-dragging .widget-drag-pill {
+        cursor: grabbing;
+      }
+
+      .widget-drag-pill .star {
+        color: #5ce6ff;
+        text-shadow: 0 0 8px rgba(92, 230, 255, 0.75);
+        font-size: 13px;
+      }
+
+      .widget-actions {
+        display: flex;
+        align-items: center;
+        gap: 3px;
+        flex-shrink: 0;
+      }
+
+      .widget-btn {
+        appearance: none;
+        width: 26px;
+        height: 26px;
+        border-radius: 50%;
+        border: 1px solid transparent;
+        background: rgba(255, 255, 255, 0.05);
+        color: #cbd5e1;
+        font-size: 12.5px;
+        line-height: 1;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        transition: all 0.14s ease;
+      }
+
+      .widget-btn:hover {
+        background: rgba(92, 230, 255, 0.18);
+        border-color: rgba(125, 211, 252, 0.45);
+        color: #ffffff;
+      }
+
+      .widget-btn.active {
+        background: linear-gradient(135deg, rgba(56, 189, 248, 0.34), rgba(167, 123, 255, 0.36));
+        border-color: rgba(125, 211, 252, 0.6);
+        color: #ffffff;
+        box-shadow: 0 0 10px rgba(92, 230, 255, 0.28);
+      }
+
+      .widget-btn.btn-hide:hover {
+        background: rgba(251, 113, 133, 0.24);
+        border-color: rgba(251, 113, 133, 0.5);
+        color: #ffe4e6;
+      }
+
+      /* 🚀 Launch / focus Antigravity toolbar button (+ subtle AGY-online indicator dot) */
+      .widget-btn.btn-launch-agy {
+        position: relative;
+        color: #c4b5fd;
+      }
+
+      .widget-btn.btn-launch-agy:hover {
+        background: linear-gradient(135deg, rgba(139, 92, 246, 0.3), rgba(56, 189, 248, 0.26));
+        border-color: rgba(196, 181, 253, 0.6);
+        color: #ffffff;
+        box-shadow: 0 0 10px rgba(167, 139, 250, 0.35);
+      }
+
+      .widget-btn.btn-launch-agy.busy svg {
+        animation: agyLaunchPulse 0.9s ease-in-out infinite;
+      }
+
+      .widget-btn.btn-launch-agy.agy-online::after {
+        content: '';
+        position: absolute;
+        top: 2px;
+        right: 2px;
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: #34d399;
+        box-shadow: 0 0 6px rgba(52, 211, 153, 0.9);
+        border: 1px solid rgba(6, 10, 20, 0.9);
+      }
+
+      @keyframes agyLaunchPulse {
+        0%,
+        100% {
+          transform: translateY(0);
+        }
+        50% {
+          transform: translateY(-2px);
+        }
+      }
+
+      /* 2D Right-Click Sleek Dark-Glass Context Menu */
+      #holo-context-menu {
+        display: none;
+        position: fixed;
+        min-width: 214px;
+        padding: 6px;
+        border-radius: 12px;
+        background: rgba(8, 12, 26, 0.94);
+        border: 1px solid rgba(110, 200, 255, 0.34);
+        backdrop-filter: blur(18px);
+        -webkit-backdrop-filter: blur(18px);
+        box-shadow:
+          0 14px 36px rgba(0, 0, 0, 0.65),
+          0 0 18px rgba(56, 189, 248, 0.16);
+        z-index: 60;
+        flex-direction: column;
+        gap: 3px;
+      }
+
+      #holo-context-menu.open {
+        display: flex;
+      }
+
+      .ctx-menu-header {
+        padding: 4px 10px 5px;
+        font-size: 10.5px;
+        font-weight: 600;
+        color: #7dd3fc;
+        letter-spacing: 0.3px;
+        border-bottom: 1px solid rgba(125, 185, 255, 0.14);
+        margin-bottom: 2px;
+      }
+
+      .ctx-menu-item {
+        appearance: none;
+        width: 100%;
+        border: 1px solid transparent;
+        background: transparent;
+        color: #e6f1ff;
+        padding: 8px 10px;
+        border-radius: 8px;
+        font-size: 12.5px;
+        font-weight: 500;
+        text-align: left;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        transition: all 0.12s ease;
+      }
+
+      .ctx-menu-item:hover {
+        background: linear-gradient(135deg, rgba(56, 189, 248, 0.24), rgba(168, 85, 247, 0.26));
+        border-color: rgba(125, 211, 252, 0.42);
+        color: #ffffff;
+      }
+
+      .ctx-menu-item .ctx-sub {
+        margin-left: auto;
+        font-size: 10.5px;
+        color: #94a3b8;
+      }
+
+      .ctx-menu-divider {
+        height: 1px;
+        background: rgba(125, 185, 255, 0.14);
+        margin: 2px 6px;
+      }
+
+      /* Floating Motion Showcase Toast Caption */
+      #holo-showcase-toast {
+        position: fixed;
+        top: 52px;
+        left: 50%;
+        transform: translateX(-50%) translateY(-6px);
+        padding: 5px 13px;
+        border-radius: 999px;
+        background: rgba(10, 16, 34, 0.88);
+        border: 1px solid rgba(125, 211, 252, 0.42);
+        color: #e0f2fe;
+        font-size: 11.5px;
+        font-weight: 600;
+        white-space: nowrap;
+        pointer-events: none;
+        opacity: 0;
+        transition: all 0.2s ease;
+        z-index: 35;
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+      }
+
+      #holo-showcase-toast.show {
+        opacity: 1;
+        transform: translateX(-50%) translateY(0);
+      }
+
+      /* Quick-Ask Floating Drawer (Gemini Model + Effort + Role Card) */
+      #holo-quick-ask-drawer {
+        display: none;
+        position: fixed;
+        left: 10px;
+        right: 10px;
+        bottom: 46px;
+        max-height: 62%;
+        min-height: 224px;
+        border-radius: 14px;
+        background: rgba(7, 11, 24, 0.93);
+        border: 1px solid rgba(103, 232, 249, 0.34);
+        backdrop-filter: blur(18px);
+        -webkit-backdrop-filter: blur(18px);
+        box-shadow:
+          0 14px 36px rgba(0, 0, 0, 0.68),
+          0 0 22px rgba(56, 189, 248, 0.16);
+        z-index: 50;
+        flex-direction: column;
+        overflow: hidden;
+      }
+
+      #holo-quick-ask-drawer.open {
+        display: flex;
+      }
+
+      .qa-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 7px 11px;
+        background: linear-gradient(90deg, rgba(56, 189, 248, 0.16), rgba(168, 85, 247, 0.16));
+        border-bottom: 1px solid rgba(125, 185, 255, 0.15);
+      }
+
+      .qa-options-bar {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 5px;
+        padding: 6px 9px;
+        background: rgba(8, 14, 30, 0.86);
+        border-bottom: 1px solid rgba(125, 185, 255, 0.14);
+      }
+
+      .qa-select {
+        appearance: none;
+        -webkit-appearance: none;
+        background: rgba(15, 23, 42, 0.92);
+        border: 1px solid rgba(125, 185, 255, 0.3);
+        color: #e2f1ff;
+        font-size: 11px;
+        font-weight: 600;
+        border-radius: 7px;
+        padding: 4px 8px;
+        outline: none;
+        cursor: pointer;
+        transition: border-color 0.14s ease;
+      }
+
+      .qa-select:hover,
+      .qa-select:focus {
+        border-color: #38bdf8;
+      }
+
+      #qa-select-family {
+        flex: 0 0 auto;
+        width: auto;
+        max-width: 162px;
+        padding: 4px 7px;
+      }
+
+      #qa-select-effort {
+        flex: 0 0 auto;
+        width: 66px;
+        min-width: 60px;
+        padding: 4px 6px;
+      }
+
+      .qa-role-toggle {
+        appearance: none;
+        flex: 1 1 auto;
+        min-width: 190px;
+        min-height: 28px;
+        border: 1px solid rgba(148, 163, 184, 0.20);
+        background: rgba(15, 23, 42, 0.55);
+        box-shadow: none;
+        color: #94a3b8;
+        padding: 5px 10px;
+        border-radius: 8px;
+        font-size: 11px;
+        font-weight: 650;
+        line-height: 1.3;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-wrap: wrap;
+        white-space: normal;
+        word-break: break-word;
+        overflow: visible;
+        text-overflow: clip;
+        text-align: center;
+        transition: all 0.15s ease;
+      }
+
+      .qa-role-toggle:hover {
+        border-color: rgba(148, 163, 184, 0.38);
+        color: #cbd5e1;
+      }
+
+      .qa-role-toggle .qa-role-state {
+        color: #64748b;
+        font-weight: 600;
+      }
+
+      .qa-role-toggle.active,
+      .qa-role-toggle[aria-pressed="true"] {
+        background: linear-gradient(135deg, rgba(16, 185, 129, 0.28), rgba(45, 212, 191, 0.22));
+        border: 1px solid rgba(52, 211, 153, 0.85);
+        color: #ecfdf5;
+        box-shadow: 0 0 12px rgba(16, 185, 129, 0.32);
+      }
+
+      .qa-role-toggle.active:hover,
+      .qa-role-toggle[aria-pressed="true"]:hover {
+        border-color: rgba(110, 231, 183, 0.95);
+        box-shadow: 0 0 14px rgba(16, 185, 129, 0.42);
+      }
+
+      .qa-role-toggle.active .qa-role-state,
+      .qa-role-toggle[aria-pressed="true"] .qa-role-state {
+        color: #6ee7b7;
+        font-weight: 700;
+      }
+
+      /* Left-Click Firefly Live AGY Quota & Active Sessions HUD */
+      #holo-agy-hud {
+        display: none;
+        position: fixed;
+        top: 50px;
+        left: 10px;
+        right: 10px;
+        max-height: calc(100% - 92px);
+        border-radius: 14px;
+        background: rgba(6, 10, 22, 0.90);
+        border: 1px solid rgba(94, 234, 212, 0.34);
+        backdrop-filter: blur(18px);
+        -webkit-backdrop-filter: blur(18px);
+        box-shadow:
+          0 16px 38px rgba(0, 0, 0, 0.72),
+          0 0 22px rgba(45, 212, 191, 0.14);
+        z-index: 45;
+        flex-direction: column;
+        overflow: hidden;
+      }
+
+      #holo-agy-hud.open {
+        display: flex;
+      }
+
+      .hud-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 8px 11px;
+        background: linear-gradient(90deg, rgba(16, 185, 129, 0.16), rgba(56, 189, 248, 0.16));
+        border-bottom: 1px solid rgba(125, 211, 252, 0.18);
+      }
+
+      .hud-title-wrap {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+
+      .hud-title {
+        font-size: 11.8px;
+        font-weight: 700;
+        color: #ecfeff;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .hud-plan-pill {
+        font-size: 10px;
+        font-weight: 700;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: rgba(56, 189, 248, 0.2);
+        border: 1px solid rgba(125, 211, 252, 0.45);
+        color: #7dd3fc;
+        flex-shrink: 0;
+      }
+
+      .hud-body {
+        flex: 1;
+        overflow-y: auto;
+        padding: 9px 10px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .hud-body::-webkit-scrollbar,
+      .qa-messages::-webkit-scrollbar {
+        width: 5px;
+      }
+      .hud-body::-webkit-scrollbar-track,
+      .qa-messages::-webkit-scrollbar-track {
+        background: transparent;
+      }
+      .hud-body::-webkit-scrollbar-thumb,
+      .qa-messages::-webkit-scrollbar-thumb {
+        background: rgba(148, 163, 184, 0.28);
+        border-radius: 999px;
+      }
+      .hud-body::-webkit-scrollbar-thumb:hover,
+      .qa-messages::-webkit-scrollbar-thumb:hover {
+        background: rgba(125, 211, 252, 0.48);
+      }
+
+      .hud-section-title {
+        font-size: 10.5px;
+        font-weight: 700;
+        color: #94a3b8;
+        letter-spacing: 0.3px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 5px;
+      }
+
+      .hud-quota-list {
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+      }
+
+      .hud-usage-group-card {
+        padding: 8px 10px;
+        border-radius: 10px;
+        background: rgba(13, 20, 38, 0.78);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+      }
+
+      .hud-usage-group-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding-bottom: 4px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+      }
+
+      .hud-usage-group-title {
+        font-size: 12px;
+        font-weight: 700;
+        color: #f8fafc;
+        letter-spacing: 0.15px;
+      }
+
+      .hud-usage-group-sub {
+        font-size: 10px;
+        font-weight: 600;
+        color: #7dd3fc;
+        opacity: 0.9;
+      }
+
+      .hud-buckets-grid {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .hud-bucket-row {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+
+      .hud-bucket-main {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .hud-bucket-left {
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+        min-width: 0;
+      }
+
+      .hud-bucket-label {
+        font-size: 11.2px;
+        font-weight: 600;
+        color: #cbd5e1;
+        display: flex;
+        align-items: center;
+        gap: 5px;
+      }
+
+      .hud-bucket-zh {
+        font-size: 9.8px;
+        font-weight: 700;
+        padding: 0 5px;
+        border-radius: 4px;
+        background: rgba(56, 189, 248, 0.14);
+        color: #93c5fd;
+      }
+
+      .hud-bucket-reset {
+        font-size: 10px;
+        color: #64748b;
+      }
+
+      .hud-bucket-right {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+
+      .hud-ring-svg {
+        width: 17px;
+        height: 17px;
+        transform: rotate(-90deg);
+        flex-shrink: 0;
+      }
+
+      .hud-ring-track {
+        fill: none;
+        stroke: rgba(100, 116, 139, 0.35);
+        stroke-width: 2.6;
+      }
+
+      .hud-ring-fill {
+        fill: none;
+        stroke-width: 2.6;
+        stroke-linecap: round;
+        transition: stroke-dashoffset 0.28s ease;
+      }
+      .hud-ring-fill.tier-high {
+        stroke: #4ade80;
+      }
+      .hud-ring-fill.tier-medium {
+        stroke: #f59e0b;
+      }
+      .hud-ring-fill.tier-low {
+        stroke: #fb7185;
+      }
+
+      .hud-device-tabs {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 5px;
+        margin-bottom: 6px;
+      }
+
+      .hud-device-chip {
+        appearance: none;
+        border: 1px solid rgba(148, 163, 184, 0.24);
+        background: rgba(15, 23, 42, 0.72);
+        color: #cbd5e1;
+        font-size: 10.2px;
+        font-weight: 600;
+        padding: 3px 8px;
+        border-radius: 999px;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        transition: all 0.14s ease;
+      }
+
+      .hud-device-chip:hover {
+        border-color: rgba(125, 211, 252, 0.5);
+        color: #ffffff;
+      }
+
+      .hud-device-chip.active {
+        background: linear-gradient(135deg, rgba(16, 185, 129, 0.28), rgba(56, 189, 248, 0.32));
+        border-color: rgba(94, 234, 212, 0.65);
+        color: #ecfeff;
+        box-shadow: 0 0 10px rgba(45, 212, 191, 0.18);
+      }
+
+      .hud-device-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        font-size: 9.8px;
+        font-weight: 700;
+        padding: 1px 6px;
+        border-radius: 999px;
+        flex-shrink: 0;
+        white-space: nowrap;
+      }
+
+      .hud-device-badge.is-local {
+        background: rgba(16, 185, 129, 0.18);
+        border: 1px solid rgba(52, 211, 153, 0.38);
+        color: #6ee7b7;
+      }
+
+      .hud-device-badge.is-remote {
+        background: rgba(139, 92, 246, 0.22);
+        border: 1px solid rgba(192, 132, 252, 0.42);
+        color: #d8b4fe;
+      }
+
+      .hud-quota-card {
+        padding: 6px 8px;
+        border-radius: 9px;
+        background: rgba(15, 23, 42, 0.72);
+        border: 1px solid rgba(148, 163, 184, 0.16);
+      }
+
+      .hud-quota-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        margin-bottom: 4px;
+      }
+
+      .hud-model-name {
+        font-size: 11.5px;
+        font-weight: 700;
+        color: #f1f5f9;
+      }
+
+      .hud-quota-meta {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 10.5px;
+      }
+
+      .hud-reset-text {
+        color: #94a3b8;
+        font-size: 10px;
+      }
+
+      .hud-pct-badge {
+        font-weight: 700;
+        font-size: 11px;
+      }
+      .hud-pct-badge.tier-high {
+        color: #34d399;
+      }
+      .hud-pct-badge.tier-medium {
+        color: #fbbf24;
+      }
+      .hud-pct-badge.tier-low {
+        color: #fb7185;
+      }
+
+      .hud-bar-track {
+        width: 100%;
+        height: 5px;
+        border-radius: 999px;
+        background: rgba(30, 41, 59, 0.9);
+        overflow: hidden;
+      }
+
+      .hud-bar-fill {
+        height: 100%;
+        border-radius: 999px;
+        transition: width 0.28s ease;
+      }
+      .hud-bar-fill.tier-high {
+        background: linear-gradient(90deg, #10b981, #38bdf8);
+      }
+      .hud-bar-fill.tier-medium {
+        background: linear-gradient(90deg, #f59e0b, #fde047);
+      }
+      .hud-bar-fill.tier-low {
+        background: linear-gradient(90deg, #ef4444, #fb7185);
+      }
+
+      .hud-conv-list {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+
+      .hud-conv-item {
+        padding: 7px 9px;
+        border-radius: 9px;
+        background: rgba(15, 23, 42, 0.68);
+        border: 1px solid rgba(148, 163, 184, 0.15);
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        cursor: pointer;
+        transition: border-color 0.15s ease, background 0.15s ease, transform 0.1s ease;
+      }
+
+      .hud-conv-item:hover {
+        background: rgba(20, 34, 58, 0.92);
+        border-color: rgba(56, 189, 248, 0.48);
+      }
+
+      .hud-conv-item:active {
+        transform: scale(0.99);
+      }
+
+      .hud-conv-item.is-active {
+        background: rgba(13, 33, 42, 0.85);
+        border-color: rgba(52, 211, 153, 0.45);
+        box-shadow: 0 0 12px rgba(16, 185, 129, 0.14);
+      }
+
+      .hud-conv-item.is-active:hover {
+        border-color: rgba(52, 211, 153, 0.8);
+      }
+
+      .hud-conv-enter-hint {
+        font-size: 9.8px;
+        font-weight: 650;
+        color: #5eead4;
+        opacity: 0.82;
+        flex-shrink: 0;
+        white-space: nowrap;
+      }
+
+      /* In-Session Multi-Bubble Conversation View inside `#holo-agy-hud` */
+      .hud-session-view {
+        display: none;
+        flex-direction: column;
+        flex: 1;
+        min-height: 240px;
+        overflow: hidden;
+      }
+
+      .hud-session-subheader {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        padding: 7px 10px;
+        background: rgba(11, 19, 36, 0.92);
+        border-bottom: 1px solid rgba(125, 211, 252, 0.16);
+        flex-shrink: 0;
+      }
+
+      .hud-session-nav-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+
+      .hud-back-btn {
+        appearance: none;
+        border: 1px solid rgba(94, 234, 212, 0.36);
+        background: rgba(15, 23, 42, 0.86);
+        color: #99f6e4;
+        font-size: 10.8px;
+        font-weight: 700;
+        padding: 3px 9px;
+        border-radius: 7px;
+        cursor: pointer;
+        transition: all 0.14s ease;
+        flex-shrink: 0;
+      }
+
+      .hud-back-btn:hover {
+        background: rgba(20, 184, 166, 0.24);
+        border-color: rgba(94, 234, 212, 0.72);
+        color: #ffffff;
+      }
+
+      .hud-session-meta-pills {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        min-width: 0;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+      }
+
+      .hud-session-title-bar {
+        font-size: 12px;
+        font-weight: 700;
+        color: #f8fafc;
+        line-height: 1.3;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .hud-session-livebar {
+        display: none;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 10px;
+        font-size: 11px;
+        color: #a5f3fc;
+        background: rgba(34, 211, 238, 0.10);
+        border-top: 1px solid rgba(34, 211, 238, 0.22);
+        flex-shrink: 0;
+      }
+
+      .hud-session-livebar.active {
+        display: flex;
+      }
+
+      .hud-conv-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+
+      .hud-conv-title {
+        font-size: 11.5px;
+        font-weight: 600;
+        color: #e2e8f0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .hud-conv-status {
+        font-size: 10px;
+        font-weight: 600;
+        color: #94a3b8;
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+
+      .hud-conv-status.active {
+        color: #6ee7b7;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: rgba(16, 185, 129, 0.18);
+        border: 1px solid rgba(52, 211, 153, 0.4);
+        animation: hudPulse 1.8s ease-in-out infinite;
+      }
+
+      @keyframes hudPulse {
+        0%,
+        100% {
+          opacity: 1;
+        }
+        50% {
+          opacity: 0.68;
+        }
+      }
+
+      .hud-conv-summary {
+        font-size: 10.5px;
+        color: #94a3b8;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .hud-empty {
+        color: #94a3b8;
+        font-size: 11px;
+        text-align: center;
+        padding: 12px 6px;
+      }
+
+      .qa-title {
+        font-size: 11.5px;
+        font-weight: 700;
+        color: #e0f2fe;
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .qa-actions {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+      }
+
+      .qa-btn-mini {
+        appearance: none;
+        border: 1px solid rgba(125, 211, 252, 0.3);
+        background: rgba(15, 23, 42, 0.8);
+        color: #cbd5e1;
+        padding: 3px 8px;
+        border-radius: 6px;
+        font-size: 11px;
+        cursor: pointer;
+        transition: all 0.14s ease;
+      }
+
+      .qa-btn-mini:hover {
+        color: #ffffff;
+        border-color: #38bdf8;
+        background: rgba(56, 189, 248, 0.22);
+      }
+
+      .qa-messages {
+        flex: 1;
+        overflow-y: auto;
+        padding: 9px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+        user-select: text;
+        -webkit-user-select: text;
+      }
+
+      .qa-empty {
+        color: #94a3b8;
+        font-size: 11.5px;
+        text-align: center;
+        padding: 18px 8px;
+        line-height: 1.5;
+      }
+
+      .qa-bubble {
+        max-width: 92%;
+        padding: 7px 10px;
+        border-radius: 10px;
+        font-size: 12px;
+        line-height: 1.48;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+
+      .qa-bubble.user {
+        align-self: flex-end;
+        background: linear-gradient(135deg, rgba(56, 189, 248, 0.32), rgba(139, 92, 246, 0.36));
+        border: 1px solid rgba(125, 211, 252, 0.42);
+        color: #f8fafc;
+      }
+
+      .qa-bubble.assistant {
+        align-self: flex-start;
+        background: rgba(15, 23, 44, 0.9);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        color: #e2e8f0;
+      }
+
+      .qa-bubble.pending {
+        color: #7dd3fc;
+        font-style: italic;
+      }
+
+      .qa-input-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 7px 9px;
+        border-top: 1px solid rgba(125, 185, 255, 0.16);
+        background: rgba(4, 8, 18, 0.9);
+      }
+
+      #quick-ask-input,
+      #hud-session-input {
+        flex: 1;
+        min-width: 0;
+        background: rgba(15, 23, 42, 0.9);
+        border: 1px solid rgba(125, 185, 255, 0.28);
+        border-radius: 8px;
+        padding: 6px 9px;
+        color: #f1f5f9;
+        font-size: 12px;
+        outline: none;
+      }
+
+      #quick-ask-input:focus,
+      #hud-session-input:focus {
+        border-color: #38bdf8;
+      }
+
+      .qa-mic-btn {
+        appearance: none;
+        width: 31px;
+        height: 31px;
+        border-radius: 8px;
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        background: rgba(15, 23, 42, 0.88);
+        color: #cbd5e1;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        flex-shrink: 0;
+        padding: 0;
+        transition: all 0.15s ease;
+      }
+
+      .qa-mic-btn:hover {
+        border-color: rgba(52, 211, 153, 0.65);
+        color: #ecfdf5;
+        background: rgba(16, 185, 129, 0.18);
+      }
+
+      .qa-mic-btn.listening {
+        background: rgba(239, 68, 68, 0.26);
+        border-color: #f87171;
+        color: #fecaca;
+        box-shadow: 0 0 12px rgba(239, 68, 68, 0.42);
+        animation: qaMicPulse 1.05s ease-in-out infinite;
+      }
+
+      .qa-mic-btn.transcribing {
+        background: rgba(16, 185, 129, 0.24);
+        border-color: rgba(52, 211, 153, 0.8);
+        color: #a7f3d0;
+        box-shadow: 0 0 10px rgba(16, 185, 129, 0.3);
+      }
+
+      @keyframes qaMicPulse {
+        0%,
+        100% {
+          transform: scale(1);
+          opacity: 1;
+        }
+        50% {
+          transform: scale(1.06);
+          opacity: 0.76;
+        }
+      }
+
+      #quick-ask-send,
+      #hud-session-send {
+        appearance: none;
+        border: 1px solid rgba(125, 211, 252, 0.5);
+        background: linear-gradient(135deg, rgba(56, 189, 248, 0.4), rgba(139, 92, 246, 0.45));
+        color: #ffffff;
+        padding: 6px 11px;
+        border-radius: 8px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+
+      #quick-ask-send:disabled,
+      #hud-session-send:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+
+      /* Bottom Now-Playing Music Pill (NetEase Cloud Music / QQMusic / Spotify) */
+      #holo-music-bar {
+        display: none;
+        position: fixed;
+        bottom: 9px;
+        left: 50%;
+        transform: translateX(-50%);
+        max-width: calc(100% - 22px);
+        height: 28px;
+        padding: 0 12px;
+        border-radius: 999px;
+        background: rgba(7, 12, 26, 0.84);
+        border: 1px solid rgba(94, 234, 212, 0.34);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        box-shadow:
+          0 4px 16px rgba(0, 0, 0, 0.55),
+          0 0 12px rgba(45, 212, 191, 0.14);
+        align-items: center;
+        gap: 7px;
+        z-index: 26;
+        pointer-events: none;
+        color: #e2f8ff;
+        font-size: 11.5px;
+        font-weight: 500;
+      }
+
+      #holo-music-bar.visible {
+        display: inline-flex;
+      }
+
+      #holo-music-bar.is-paused {
+        opacity: 0.64;
+        border-color: rgba(148, 163, 184, 0.26);
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+      }
+
+      #holo-music-bar.is-paused .music-eq span {
+        animation-play-state: paused !important;
+        transform: scaleY(0.28) !important;
+        opacity: 0.42;
+        background: #94a3b8;
+      }
+
+      #holo-music-bar.is-paused .music-player-tag {
+        color: #94a3b8;
+      }
+
+      /* Hide HTML overlay pill & 2D cursor trail when rendering 40-view lenticular swizzle fullscreen so lens stripes aren't crossed by 2D overlays */
+      body.is-swizzle-3d #holo-music-bar,
+      body.is-swizzle-3d .cursor-trail-canvas {
+        display: none !important;
+      }
+
+      /* 60-FPS Pointer Particle Trail Canvas Overlay */
+      .cursor-trail-canvas {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        z-index: 80;
+      }
+
+      .music-eq {
+        display: inline-flex;
+        align-items: flex-end;
+        gap: 2px;
+        height: 12px;
+        flex-shrink: 0;
+      }
+
+      .music-eq span {
+        width: 2.5px;
+        border-radius: 2px;
+        background: linear-gradient(180deg, #38bdf8, #34d399);
+        animation: eqBounce 0.78s ease-in-out infinite alternate;
+      }
+
+      .music-eq span:nth-child(1) {
+        height: 5px;
+        animation-delay: 0s;
+      }
+      .music-eq span:nth-child(2) {
+        height: 11px;
+        animation-delay: 0.18s;
+      }
+      .music-eq span:nth-child(3) {
+        height: 7px;
+        animation-delay: 0.34s;
+      }
+      .music-eq span:nth-child(4) {
+        height: 10px;
+        animation-delay: 0.5s;
+      }
+
+      @keyframes eqBounce {
+        0% {
+          transform: scaleY(0.35);
+        }
+        100% {
+          transform: scaleY(1);
+        }
+      }
+
+      .music-track-text {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .music-player-tag {
+        color: #5eead4;
+        font-weight: 700;
+      }
+    </style>
+  </head>
+  <body class="is-fullscreen">
+    <div id="holo-custom-bg" aria-hidden="true">
+      <img id="holo-bg-image" alt="" />
+      <video id="holo-bg-video" autoplay loop muted playsinline></video>
+      <div id="holo-bg-dim"></div>
+    </div>
+    <div id="app"></div>
+    <div id="holo-widget-border" aria-hidden="true"></div>
+
+    <!-- 2D Hover Mini-Toolbar -->
+    <div id="holo-widget-toolbar" role="toolbar" aria-label="KemiHolo 小窗工具栏">
+      <div class="widget-drag-pill" id="widget-drag-handle" title="按住拖动悬浮窗 · 右键流萤打开快捷菜单">
+        <span class="star">✦</span>
+        <span id="widget-title-text">KemiHolo 2D</span>
+      </div>
+      <div class="widget-actions">
+        <button class="widget-btn btn-launch-agy" id="btn-toolbar-launch-agy" type="button" title="启动 / 唤起 Antigravity" aria-label="启动 / 唤起 Antigravity">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"></path>
+            <path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"></path>
+            <path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"></path>
+            <path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"></path>
+          </svg>
+        </button>
+        <button class="widget-btn active" id="widget-btn-pin" type="button" title="始终置顶 (Always on Top)">📌</button>
+        <button class="widget-btn" id="widget-btn-settings" type="button" title="打开控制台 (Control Panel)">⚙️</button>
+        <button class="widget-btn" id="widget-btn-fullscreen" type="button" title="切换小窗 / 全屏展柜">⛶</button>
+        <button class="widget-btn btn-hide" id="widget-btn-hide" type="button" title="隐藏到系统托盘">—</button>
+      </div>
+    </div>
+
+    <!-- Showcase Motion Caption Toast -->
+    <div id="holo-showcase-toast" aria-live="polite"></div>
+
+    <!-- 2D Right-Click Context Menu -->
+    <div id="holo-context-menu" role="menu" aria-label="流萤快捷菜单">
+      <div class="ctx-menu-header">✦ 流萤 3.0 · 快捷互动</div>
+      <button class="ctx-menu-item" id="ctx-item-quick-ask" type="button" role="menuitem">
+        <span>💬 发起新会话小聊天窗</span>
+      </button>
+      <button class="ctx-menu-item" id="ctx-item-random-motion" type="button" role="menuitem">
+        <span>🎲 随机动作演出</span>
+        <span class="ctx-sub">60帧</span>
+      </button>
+      <div class="ctx-menu-divider"></div>
+      <button class="ctx-menu-item" id="ctx-item-toggle-character" type="button" role="menuitem">
+        <span id="ctx-character-label">👤 隐藏 3D 角色模型</span>
+      </button>
+      <button class="ctx-menu-item" id="ctx-item-toggle-spectrum" type="button" role="menuitem">
+        <span id="ctx-spectrum-label">📊 关闭背景频谱特效</span>
+      </button>
+    </div>
+
+    <!-- Left-Click Firefly Live AGY Quota & Active Conversations HUD -->
+    <div id="holo-agy-hud" role="dialog" aria-label="AGY 实时用量与多设备会话">
+      <div class="hud-header">
+        <div class="hud-title-wrap">
+          <span class="hud-title">⚡ AGY 实时用量 &amp; 多设备会话</span>
+          <span class="hud-plan-pill" id="agy-hud-plan" style="display: none;">Pro</span>
+        </div>
+        <div class="qa-actions">
+          <button class="qa-btn-mini" id="agy-hud-refresh" type="button" title="立即刷新">↻</button>
+          <button class="qa-btn-mini" id="agy-hud-close" type="button" title="关闭面板 (Esc)">✕</button>
+        </div>
+      </div>
+      <div class="hud-body" id="agy-hud-body">
+        <div class="hud-empty">正在读取本地 Antigravity 实时状态…</div>
+      </div>
+      <div class="hud-session-view" id="agy-hud-session-view">
+        <div class="hud-session-subheader">
+          <div class="hud-session-nav-row">
+            <button class="hud-back-btn" id="hud-session-back" type="button" title="返回多设备会话列表">← 返回会话列表</button>
+            <div class="hud-session-meta-pills">
+              <span class="hud-device-badge is-local" id="hud-session-device-badge">💻 本机设备</span>
+              <span class="hud-conv-status" id="hud-session-status-badge">空闲</span>
+            </div>
+          </div>
+          <div class="hud-session-title-bar" id="hud-session-title">会话详情</div>
+        </div>
+        <div class="qa-messages" id="hud-session-messages">
+          <div class="hud-empty">正在读取会话消息…</div>
+        </div>
+        <div class="hud-session-livebar" id="hud-session-livebar">
+          <span>🧠 Antigravity 正在思考处理中…</span>
+        </div>
+        <div class="qa-input-row">
+          <button
+            id="hud-session-voice-btn"
+            class="qa-mic-btn"
+            type="button"
+            title="语音输入追问（点击开始说话，再次点击完成识别）"
+            aria-label="语音输入追问"
+            aria-pressed="false"
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+              <line x1="12" x2="12" y1="19" y2="22"></line>
+            </svg>
+          </button>
+          <input
+            type="text"
+            id="hud-session-input"
+            placeholder="在此会话内语音或打字追问，按 Enter 发送..."
+            autocomplete="off"
+          />
+          <button id="hud-session-send" type="button">发送</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Quick-Ask Floating Drawer (Gemini Model + Effort + Role Card) -->
+    <div id="holo-quick-ask-drawer" role="dialog" aria-label="临时快问抽屉">
+      <div class="qa-header">
+        <div class="qa-title" id="qa-header-title">⚡ 快问 · Helium 氦 (均衡)</div>
+        <div class="qa-actions">
+          <button class="qa-btn-mini" id="qa-btn-new" type="button" title="清空当前临时会话，开启新一问">新开一问</button>
+          <button class="qa-btn-mini" id="qa-btn-close" type="button" title="关闭快问抽屉">✕</button>
+        </div>
+      </div>
+      <div class="qa-options-bar">
+        <select id="qa-select-family" class="qa-select" title="选择 Gemini 模型系列 (Hydrogen → Helium → Neon → Carbon)">
+          <option value="hydrogen">Hydrogen 氢 (极速)</option>
+          <option value="helium" selected>Helium 氦 (均衡)</option>
+          <option value="neon">Neon 氖 (编码)</option>
+          <option value="carbon">Carbon 碳 (旗舰)</option>
+        </select>
+        <select id="qa-select-effort" class="qa-select" title="选择思考强度 (Thinking Effort)">
+          <option value="low">Low</option>
+          <option value="medium" selected>Medium</option>
+          <option value="high">High</option>
+          <option value="xhigh" id="qa-opt-xhigh">XHigh</option>
+        </select>
+        <button id="qa-btn-role-card" class="qa-role-toggle active" type="button" aria-pressed="true" title="开启后将以当前桌面角色的人设口吻回答">
+          🎭 角色卡：流萤 3.0<span class="qa-role-state">（已启用）</span>
+        </button>
+      </div>
+      <div class="qa-messages" id="quick-ask-messages">
+        <div class="qa-empty">向流萤随手提个临时问题吧～<br />支持语音/文字输入、切换 Gemini 模型、思考强度与沉浸角色卡</div>
+      </div>
+      <div class="qa-input-row">
+        <button
+          id="qa-voice-btn"
+          class="qa-mic-btn"
+          type="button"
+          title="语音输入提问（点击开始说话，再次点击完成识别）"
+          aria-label="语音输入提问"
+          aria-pressed="false"
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+            <line x1="12" x2="12" y1="19" y2="22"></line>
+          </svg>
+        </button>
+        <input
+          type="text"
+          id="quick-ask-input"
+          placeholder="语音或打字提问，按 Enter 发送..."
+          autocomplete="off"
+        />
+        <button id="quick-ask-send" type="button">发送</button>
+      </div>
+    </div>
+
+    <!-- Bottom Now-Playing Music Pill -->
+    <div id="holo-music-bar" aria-live="polite">
+      <div class="music-eq" aria-hidden="true">
+        <span></span><span></span><span></span><span></span>
+      </div>
+      <div class="music-track-text" id="holo-music-text"></div>
+    </div>
+
+    <!-- 60-FPS Pointer Particle Trail Overlay Canvas -->
+    <canvas id="holo-cursor-trail" class="cursor-trail-canvas" aria-hidden="true"></canvas>
+
+    <script type="module" src="/src/holo/main.ts"></script>
+  </body>
+</html>

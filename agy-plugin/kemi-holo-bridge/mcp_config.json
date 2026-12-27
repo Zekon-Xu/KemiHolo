@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "kemi-holo-bridge": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/mcp/server.mjs"]
+    }
+  }
+}

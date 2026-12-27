@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#03060c" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="AGY 3D Hub" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <title>AGY 3D Holo Stage · 全息伴侣与多端智能中枢</title>
+  <link rel="stylesheet" href="/styles.css?v=4.8" />
+</head>
+<body>
+  <!-- Custom Stage Background Layer (visible when backgroundMode is 'color' or 'image') -->
+  <div id="customBgLayer" class="custom-bg-layer hidden" aria-hidden="true">
+    <img id="customBgImg" class="custom-bg-img hidden" alt="" />
+    <div id="customBgDim" class="custom-bg-dim"></div>
+  </div>
+
+  <!-- Full-Viewport Client-Rendered WebGL2 3D PMX × VRMA Stage -->
+  <div id="holoStageContainer" class="holo-stage-container" aria-label="3D 全息角色与激光频谱互动舞台"></div>
+
+  <!-- Loading Indicator Pill while switching large .pmx models -->
+  <div id="modelLoadingPill" class="model-loading-pill hidden" role="status">
+    <span class="live-spinner"></span>
+    <span id="modelLoadingText">正在加载 3D 角色模型…</span>
+  </div>
+
+  <!-- Finger Long-Press Ripple Feedback -->
+  <div id="touchHoldRipple" class="touch-hold-ripple hidden" aria-hidden="true"></div>
+
+  <!-- Subtle Floating Top HUD Bar -->
+  <header class="stage-top-hud">
+    <button id="deviceStatusPill" class="status-glass-pill" type="button" title="查看实时额度与多设备会话">
+      <span id="connDot" class="dot dot-online"></span>
+      <span id="connText">正在连接中枢…</span>
+      <span class="pill-sep">·</span>
+      <span id="activeModelBadge" class="active-model-badge">✨ 流萤 3.0</span>
+      <span id="liveHookPill" class="live-hook-mini hidden"></span>
+    </button>
+
+    <div class="stage-quick-actions">
+      <button id="topQuickAskBtn" class="quick-glass-btn accent" type="button">
+        <span>💬 快问</span>
+      </button>
+      <button id="topSessionsQuotaBtn" class="quick-glass-btn" type="button">
+        <span>📋 会话&amp;额度</span>
+      </button>
+      <button id="topModelsSettingsBtn" class="quick-glass-btn" type="button">
+        <span>👗 换角色/设置</span>
+      </button>
+      <button id="topAudioMenuBtn" class="quick-glass-btn" type="button" title="音频频谱律动源">
+        <span id="topAudioBtnLabel">🎵 律动</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Quick Audio Spectrum Reactive Popover -->
+  <div id="audioPopover" class="audio-popover hidden" role="dialog" aria-label="128段激光频谱音频源">
+    <div class="popover-title">📊 128段 20Hz–20kHz 激光频谱源</div>
+    <button id="playLocalAudioBtn" class="ctx-item" type="button">🎵 选择本地音乐文件播放律动</button>
+    <button id="toggleLocalPauseBtn" class="ctx-item hidden" type="button">⏯️ 暂停 / 继续当前音乐</button>
+    <button id="toggleMicAudioBtn" class="ctx-item" type="button">🎙️ 开启麦克风环境音律动</button>
+    <button id="toggleDemoChordBtn" class="ctx-item" type="button">🎹 试听内置和弦频谱律动</button>
+    <input id="localAudioFileInput" type="file" accept="audio/*" class="hidden" />
+  </div>
+
+  <!-- Bottom Now-Playing & Subtle Gesture Hint -->
+  <div class="stage-bottom-bar">
+    <div id="nowPlayingCapsule" class="now-playing-capsule hidden">
+      <span class="eq-mini-bars" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span id="nowPlayingText">🎵 正在播放</span>
+    </div>
+    <div id="gestureHintBar" class="gesture-hint-bar">
+      单击舞台：实时额度 &amp; 多设备会话 · 长按/右键：快问小窗 &amp; 随机动作 &amp; 换角色
+    </div>
+  </div>
+
+  <!-- Right-Click / Finger Long-Press (~450ms) Dark-Glass Context Menu -->
+  <nav id="stageContextMenu" class="stage-context-menu hidden" role="menu" aria-label="3D舞台快捷菜单">
+    <button id="ctxQuickAskBtn" class="ctx-item primary" role="menuitem" type="button">
+      <span>💬 发起新会话小聊天窗</span>
+    </button>
+    <button id="ctxRandomMotionBtn" class="ctx-item" role="menuitem" type="button">
+      <span>🎲 随机动作演出</span>
+    </button>
+    <button id="ctxSwitchModelBtn" class="ctx-item" role="menuitem" type="button">
+      <span>👗 切换角色与舞台设置</span>
+    </button>
+    <button id="ctxQuotaSessionsBtn" class="ctx-item" role="menuitem" type="button">
+      <span>📋 查看实时额度与多设备会话</span>
+    </button>
+    <div class="ctx-divider"></div>
+    <button id="ctxToggleCharBtn" class="ctx-item" role="menuitem" type="button">
+      <span id="ctxToggleCharLabel">👤 隐藏 3D 角色模型</span>
+    </button>
+    <button id="ctxToggleSpecBtn" class="ctx-item" role="menuitem" type="button">
+      <span id="ctxToggleSpecLabel">📊 关闭背景频谱特效</span>
+    </button>
+  </nav>
+
+  <!-- Compact Floating Quick-Ask Mini Chat Window (快问小聊天窗) -->
+  <section id="quickAskWindow" class="quick-ask-window hidden" role="dialog" aria-label="发起新会话小聊天窗">
+    <div class="qa-head">
+      <div class="qa-head-left">
+        <span class="qa-badge-dot"></span>
+        <span id="qaWindowTitle" class="qa-title">⚡ 快问小窗</span>
+        <select id="qaDeviceSelect" class="qa-mini-select" aria-label="派发目标在线设备" title="目标 AGY 在线电脑"></select>
+      </div>
+      <div class="qa-head-actions">
+        <button id="qaNewConvBtn" class="qa-head-btn" type="button" title="重置并开启新临时对话">+ 新对话</button>
+        <button id="qaCloseBtn" class="qa-head-btn close" type="button" aria-label="关闭小聊天窗">✕</button>
+      </div>
+    </div>
+
+    <div class="qa-options-bar">
+      <select id="qaFamilySelect" class="qa-opt-select" aria-label="Gemini 模型系列" title="选择 Gemini 模型系列 (Hydrogen → Helium → Neon → Carbon)">
+        <option value="hydrogen">Hydrogen 氢 (极速)</option>
+        <option value="helium" selected>Helium 氦 (均衡)</option>
+        <option value="neon">Neon 氖 (编码)</option>
+        <option value="carbon">Carbon 碳 (旗舰)</option>
+      </select>
+      <select id="qaEffortSelect" class="qa-opt-select effort" aria-label="思考强度" title="选择思考推理强度">
+        <option value="low">Low</option>
+        <option value="medium" selected>Med</option>
+        <option value="high">High</option>
+        <option id="qaOptXHigh" value="xhigh">XHigh</option>
+      </select>
+      <button id="qaRoleCardBtn" class="qa-role-btn active" type="button" aria-pressed="true" title="角色卡已开启：以「流萤 3.0」口吻回答（点击关闭）">
+        🎭 角色卡：流萤 3.0<span class="qa-role-state">（已启用）</span>
+      </button>
+    </div>
+
+    <div id="qaMessages" class="qa-messages"></div>
+
+    <div class="qa-composer">
+      <button id="qaVoiceBtn" class="qa-mic-btn" type="button" title="语音输入提问" aria-label="语音输入">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+          <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+          <line x1="12" x2="12" y1="19" y2="22"/>
+        </svg>
+      </button>
+      <input
+        id="qaInput"
+        class="qa-input"
+        type="text"
+        placeholder="直接向她提问或按麦克风说话 (回车发送)…"
+        enterkeyhint="send"
+        autocomplete="off"
+      />
+      <button id="qaSendBtn" class="qa-send-btn" type="button">发送</button>
+    </div>
+  </section>
+
+  <!-- Single-Tap / Left-Click Glass Sheet: AGY Live Quotas + Multi-Device Sessions & In-Session Chat -->
+  <section id="quotaSessionsSheet" class="glass-sheet hidden" role="dialog" aria-label="AGY 实时额度与多设备会话看板">
+    <div class="sheet-header">
+      <div class="sheet-title-group">
+        <h2>⚡ AGY 实时额度 &amp; 多设备会话</h2>
+        <span id="planNameBadge" class="plan-badge hidden"></span>
+        <span id="lastUpdatedText" class="sheet-sub-time"></span>
+      </div>
+      <div class="sheet-header-actions">
+        <button id="refreshBtn" class="icon-btn" type="button" title="立即刷新额度与会话" aria-label="刷新">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/>
+            <path d="M21 3v5h-5"/>
+          </svg>
+        </button>
+        <button id="openNodesBtn" class="pill-btn-sm" type="button">+ 节点</button>
+        <button id="closeQuotaSheetBtn" class="icon-btn" type="button" aria-label="关闭看板">✕</button>
+      </div>
+    </div>
+
+    <div class="sheet-scroll-body" id="dashboardMain">
+      <div id="bannerSlot" class="banner hidden"></div>
+
+      <!-- AGY Live Quota Groups (Gemini + Claude/GPT Weekly & 5h Limits) -->
+      <section class="quota-section" aria-label="AGY 模型实时额度">
+        <div class="section-eyebrow">
+          <span>📊 AGY 实时用量 (周线 Weekly + 5小时线 5h)</span>
+          <span id="quotaSourceText" class="muted-mini"></span>
+        </div>
+        <div id="quotaGroupsGrid" class="quota-groups-grid"></div>
+      </section>
+
+      <!-- Active In-Session Multi-Turn Chat & Voice Reply Panel -->
+      <section id="activeSessionPanel" class="chat-thread-panel hidden" aria-label="当前选中会话实时对话">
+        <div class="chat-thread-header">
+          <div class="chat-thread-title-wrap">
+            <div class="chat-thread-eyebrow">
+              <span class="chat-live-tag">💬 会话内实时多轮对话</span>
+              <span id="activeThreadDevice" class="badge">设备</span>
+              <span id="activeThreadState"></span>
+            </div>
+            <h3 id="activeThreadTitle" class="chat-thread-title">会话标题</h3>
+          </div>
+          <div class="chat-thread-actions">
+            <button id="refreshThreadBtn" class="icon-btn icon-btn-sm" type="button" title="同步最新消息">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/>
+                <path d="M21 3v5h-5"/>
+              </svg>
+            </button>
+            <button id="closeThreadBtn" class="exit-session-btn" type="button">← 返回列表</button>
+          </div>
+        </div>
+
+        <div id="chatThreadBody" class="chat-thread-body"></div>
+
+        <div id="chatThreadLiveBar" class="chat-thread-livebar hidden">
+          <span class="live-spinner" aria-hidden="true"></span>
+          <span id="chatThreadLiveText">🧠 Antigravity 正在思考处理中…</span>
+        </div>
+
+        <!-- Direct In-Session Voice & Text Reply Bar -->
+        <div class="in-session-reply-bar">
+          <button id="sessionVoiceBtn" class="qa-mic-btn" type="button" title="语音输入追问">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+              <line x1="12" x2="12" y1="19" y2="22"/>
+            </svg>
+          </button>
+          <textarea
+            id="sessionReplyInput"
+            rows="1"
+            placeholder="在此会话内继续语音或打字追问 (Enter / Ctrl+Enter 发送)…"
+            enterkeyhint="send"
+          ></textarea>
+          <button id="sessionReplySendBtn" class="qa-send-btn" type="button">发回会话</button>
+        </div>
+      </section>
+
+      <!-- Multi-Device Filter Chips & Session List -->
+      <section class="sessions-section">
+        <div class="section-eyebrow">
+          <span id="sessionCountText">💬 多设备最近与活动会话</span>
+          <button id="openNewTaskComposerBtn" class="link-mini-btn" type="button">⚡ 打开快问小窗 →</button>
+        </div>
+        <div id="deviceChips" class="device-chips" role="tablist" aria-label="设备筛选"></div>
+        <div id="sessionList" class="session-list"></div>
+      </section>
+    </div>
+  </section>
+
+  <!-- Character Switcher & Stage Settings Drawer (换角色与舞台设置) -->
+  <section id="modelsSettingsDrawer" class="glass-drawer hidden" role="dialog" aria-label="切换 3D 角色与舞台设置">
+    <div class="sheet-header">
+      <div class="sheet-title-group">
+        <h2>👗 3D 角色库 &amp; 全息舞台设置</h2>
+        <span class="sheet-sub-time">自动双端记忆上次退出前的模型</span>
+      </div>
+      <div class="sheet-header-actions">
+        <button id="restoreHiddenModelsBtn" class="pill-btn-sm hidden" type="button">恢复隐藏角色</button>
+        <button id="closeModelsDrawerBtn" class="icon-btn" type="button" aria-label="关闭角色与设置">✕</button>
+      </div>
+    </div>
+
+    <div class="sheet-scroll-body">
+      <div class="section-eyebrow" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <span>✨ 统一 3D 角色模型切换库 · PMX / VRM（点击即切换并自动持久记忆）</span>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button id="uploadModelBtn" class="pill-btn-sm accent-upload-btn" type="button">📂 上传模型 (.pmx / .vrm)</button>
+          <input id="uploadModelFileInput" type="file" accept=".vrm,.pmx" class="hidden" />
+        </div>
+      </div>
+      <div id="modelCardsGrid" class="model-cards-grid"></div>
+
+      <div class="settings-divider"></div>
+
+      <div class="section-eyebrow">
+        <span>🎛️ 舞台显示与互动偏好</span>
+      </div>
+      <div class="settings-toggles-grid">
+        <label class="toggle-card">
+          <span>👤 显示 3D 角色模型</span>
+          <input id="prefCharVisible" type="checkbox" checked />
+        </label>
+        <label class="toggle-card">
+          <span>📊 128段背景激光频谱</span>
+          <input id="prefSpectrumEnabled" type="checkbox" checked />
+        </label>
+        <label class="toggle-card">
+          <span>💠 3D 全息展柜透视框</span>
+          <input id="prefDioramaEnabled" type="checkbox" checked />
+        </label>
+        <label class="toggle-card">
+          <span>✨ 化作荧光粒子消散 / 凝聚回场</span>
+          <input id="prefWalkAway" type="checkbox" checked />
+        </label>
+      </div>
+
+      <div class="settings-row-group">
+        <div class="setting-field">
+          <label for="prefLightingSelect">💡 5通道摄影棚灯光预设</label>
+          <select id="prefLightingSelect" class="full-select">
+            <option value="hsr-figurine">星铁手办柔光 (HSR Figurine · 默认)</option>
+            <option value="warm-skin">蜜桃暖肤写真 (Warm Rosy Skin)</option>
+            <option value="cool-warm-studio">冷暖双色摄影棚 (Cool-Warm Studio)</option>
+            <option value="deep-space-rim">深空霓虹轮廓光 (Deep Space Rim)</option>
+          </select>
+        </div>
+
+        <div class="setting-field">
+          <label for="prefShadingSelect">🎨 卡通渲染阶调</label>
+          <select id="prefShadingSelect" class="full-select">
+            <option value="soft">2D 柔和插画 (Soft Anime Matte)</option>
+            <option value="cel">三阶赛璐珞动画 (Crisp Cel)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="settings-row-group">
+        <div class="setting-field">
+          <label for="prefScaleRange">🔍 镜头景别缩放: <strong id="prefScaleVal">1.12x</strong></label>
+          <input id="prefScaleRange" type="range" min="0.85" max="2.20" step="0.03" value="1.12" />
+        </div>
+        <div class="setting-field">
+          <label for="prefBrightnessRange">☀️ 舞台曝光亮度: <strong id="prefBrightnessVal">0.76</strong></label>
+          <input id="prefBrightnessRange" type="range" min="0.45" max="1.25" step="0.02" value="0.76" />
+        </div>
+      </div>
+
+      <div class="setting-field" style="margin-top:10px;">
+        <label>🌌 舞台背景模式</label>
+        <div class="bg-mode-pills">
+          <button class="bg-pill active" data-bg-mode="default" type="button">深空全息默认</button>
+          <button class="bg-pill" data-bg-mode="color" type="button">自定义渐变色</button>
+          <button id="uploadWallpaperBtn" class="bg-pill" type="button">🖼️ 上传背景壁纸</button>
+          <input id="wallpaperFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden" />
+        </div>
+        <div id="colorPickersRow" class="color-pickers-row hidden">
+          <label>主色 <input id="prefBgColor1" type="color" value="#070b19" /></label>
+          <label>渐变色 <input id="prefBgColor2" type="color" value="#161b33" /></label>
+        </div>
+      </div>
+
+      <div class="setting-field" style="margin-top:11px;">
+        <label>🪄 鼠标 / 手指长按粒子拖尾特效 (眼神与头部实时跟随)</label>
+        <div class="bg-mode-pills" id="trailModePills">
+          <button class="bg-pill active" data-trail-mode="fluorescence" type="button">✨ 荧光星尘</button>
+          <button class="bg-pill" data-trail-mode="flame" type="button">🔥 流光火焰</button>
+          <button class="bg-pill" data-trail-mode="bubble" type="button">🫧 幻彩泡泡</button>
+          <button class="bg-pill" data-trail-mode="off" type="button">🔕 关闭拖尾</button>
+        </div>
+        <div class="color-pickers-row" style="margin-top:8px;">
+          <label>🎨 拖尾配色 <input id="prefTrailColor" type="color" value="#4fd1c5" /></label>
+          <div id="trailSwatchesRow" class="trail-swatches-row">
+            <button type="button" class="trail-swatch-btn active" data-trail-color="#4fd1c5" title="流萤青绿" style="background:#4fd1c5;"></button>
+            <button type="button" class="trail-swatch-btn" data-trail-color="#38bdf8" title="冰晶天蓝" style="background:#38bdf8;"></button>
+            <button type="button" class="trail-swatch-btn" data-trail-color="#fde047" title="星芒暖金" style="background:#fde047;"></button>
+            <button type="button" class="trail-swatch-btn" data-trail-color="#ff6b4a" title="烈焰炽橙" style="background:#ff6b4a;"></button>
+            <button type="button" class="trail-swatch-btn" data-trail-color="#c084fc" title="星穹幻紫" style="background:#c084fc;"></button>
+            <button type="button" class="trail-swatch-btn" data-trail-color="#f472b6" title="樱粉流光" style="background:#f472b6;"></button>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-divider"></div>
+
+      <div class="setting-field">
+        <label for="webNewPinInput">🔐 修改中枢 PIN 密钥（支持 4~64 位英文大小写 + 数字 + 符号）</label>
+        <div class="web-pin-change-row">
+          <input
+            id="webNewPinInput"
+            type="password"
+            inputmode="text"
+            maxlength="64"
+            autocomplete="new-password"
+            placeholder="输入新 PIN 密钥（例如 Kemi@2026!）"
+          />
+          <button id="webToggleNewPinBtn" class="pill-btn-sm" type="button" title="显示 / 隐藏密钥">👁️</button>
+          <button id="webChangePinBtn" class="primary-btn web-pin-submit-btn" type="button">🔐 修改 PIN</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Add / Manage Nodes Modal -->
+  <div id="nodesModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="nodesModalTitle">
+    <div class="modal-backdrop" data-close-modal="nodesModal"></div>
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h2 id="nodesModalTitle">多设备终端节点管理</h2>
+        <button class="icon-btn" type="button" data-close-modal="nodesModal" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted-text" style="margin-bottom:10px;">提示：在任意电脑的 AGY 对话中输入 <code>/上线</code> 即可一键自动注册上线到此中枢。</p>
+        <form id="addNodeForm" class="node-form">
+          <div class="field">
+            <label for="nodeNameInput">设备名称</label>
+            <input id="nodeNameInput" type="text" placeholder="例如：工作室台式机 / 迷你机" required />
+          </div>
+          <div class="field">
+            <label for="nodeUrlInput">节点地址</label>
+            <input id="nodeUrlInput" type="url" placeholder="http://<node-ip>:19541" required />
+          </div>
+          <div class="field">
+            <label for="nodePinInput">节点 PIN 码 (可选)</label>
+            <input id="nodePinInput" type="password" placeholder="同集群默认免填" />
+          </div>
+          <button id="addNodeSubmit" class="primary-btn" type="submit">+ 手动添加终端节点</button>
+        </form>
+
+        <div class="node-list-wrap">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+            <h3 style="margin:0;font-size:14px;">在线与已发现节点</h3>
+            <button id="scanLanBtn" class="pill-btn-sm" type="button">广播唤醒节点</button>
+          </div>
+          <div id="modalNodeList" class="modal-node-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PIN Auth Modal -->
+  <div id="pinModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="pinModalTitle">
+    <div class="modal-backdrop"></div>
+    <div class="modal-sheet modal-sheet-sm">
+      <div class="modal-header">
+        <h2 id="pinModalTitle">输入访问 PIN 密钥</h2>
+      </div>
+      <div class="modal-body">
+        <p class="muted-text">此中枢启用了安全访问保护，请输入 PIN 密钥（支持英文+数字+符号，初始默认 123456，验证后自动记住）。</p>
+        <form id="pinForm" class="node-form">
+          <div class="field">
+            <div class="web-pin-change-row">
+              <input
+                id="pinInput"
+                type="password"
+                inputmode="text"
+                maxlength="64"
+                placeholder="输入 PIN 密钥（支持英文+数字+符号）"
+                required
+                autocomplete="current-password"
+              />
+              <button id="togglePinModalEyeBtn" class="pill-btn-sm" type="button" title="显示 / 隐藏密钥">👁️</button>
+            </div>
+          </div>
+          <button class="primary-btn" type="submit">解锁全息舞台</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <!-- 60-FPS Pointer & Mobile Fingertip Particle Trail Overlay Canvas -->
+  <canvas id="webCursorTrailCanvas" class="cursor-trail-canvas" aria-hidden="true"></canvas>
+
+  <script type="module" src="/app.js?v=4.6"></script>
+</body>
+</html>

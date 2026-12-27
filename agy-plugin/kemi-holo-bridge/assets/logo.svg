@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="kemiGrad" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="52%" stop-color="#818CF8" />
+      <stop offset="100%" stop-color="#C084FC" />
+    </linearGradient>
+    <linearGradient id="starGrad" x1="40" y1="36" x2="88" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE" />
+      <stop offset="50%" stop-color="#7DD3FC" />
+      <stop offset="100%" stop-color="#E879F9" />
+    </linearGradient>
+  </defs>
+  <!-- Outer holographic rounded badge with ~12% margin -->
+  <rect x="16" y="22" width="96" height="90" rx="26" fill="#0F172A" stroke="url(#kemiGrad)" stroke-width="5" />
+  <!-- Cute Kemi cat ears -->
+  <path d="M26 36 L22 14 L46 25 Z" fill="#0F172A" stroke="#38BDF8" stroke-width="4.5" stroke-linejoin="round" />
+  <path d="M102 36 L106 14 L82 25 Z" fill="#0F172A" stroke="#C084FC" stroke-width="4.5" stroke-linejoin="round" />
+  <!-- Subtle holographic orbit ring -->
+  <ellipse cx="64" cy="69" rx="34" ry="13" fill="none" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="2.5" stroke-dasharray="6 5" />
+  <!-- Glowing 4-point Gemini/Kemi star -->
+  <path d="M64 34 C66.5 53 75 61.5 94 64 C75 66.5 66.5 75 64 94 C61.5 75 53 66.5 34 64 C53 61.5 61.5 53 64 34 Z" fill="url(#starGrad)" />
+  <!-- Sparkle accents -->
+  <circle cx="90" cy="43" r="3.2" fill="#38BDF8" />
+  <circle cx="38" cy="87" r="2.6" fill="#E879F9" />
+</svg>
