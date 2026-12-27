@@ -2649,7 +2649,8 @@ function readFallbackBrainConversations(nowMs: number): AgyRecentConversationIte
   }
 }
 
-function mapPlayerLabel(appIdOrProc: string): string {
+function mapPlayerLabel(appIdOrProc: string, siteHint = ''): string {
+  if (siteHint && siteHint.trim().length > 0) return siteHint.trim();
   const s = appIdOrProc.toLowerCase();
   if (s.includes('cloudmusic') || s.includes('netease')) return '网易云';
   if (s.includes('qqmusic')) return 'QQ音乐';
@@ -2657,9 +2658,11 @@ function mapPlayerLabel(appIdOrProc: string): string {
   if (s.includes('kugou')) return '酷狗';
   if (s.includes('kwmusic') || s.includes('kuwo')) return '酷我';
   if (s.includes('applemusic') || s.includes('itunes')) return 'Apple Music';
+  if (s.includes('bilibili') || s.includes('哔哩') || s.includes('bili')) return 'B站';
   if (s.includes('potplayer')) return 'PotPlayer';
-  if (s.includes('msedge') || s.includes('chrome') || s.includes('firefox')) return '网页音乐';
-  return '音乐';
+  if (s.includes('vlc')) return 'VLC';
+  if (s.includes('mpv')) return 'mpv';
+  return '';
 }
 
 function broadcastNowPlayingIfChanged(next: NowPlayingInfo): void {
@@ -2686,7 +2689,7 @@ function setNowPlayingManualOverride(override: Partial<NowPlayingInfo> | null): 
       playing: isPlaying,
       paused: override.paused ?? !isPlaying,
       source: override.source ?? 'override',
-      player: override.player ?? '网易云',
+      player: override.player ?? '',
       title: override.title ?? 'Headlock',
       artist: override.artist ?? 'Imogen Heap',
       updatedAt: Date.now(),
@@ -2732,8 +2735,15 @@ while ($true) {
   $foundPaused = $null
   if ($useGsmtc -and $mgr) {
     try {
-      $sessions = $mgr.GetSessions()
-      foreach ($s in $sessions) {
+      $ordered = New-Object System.Collections.ArrayList
+      $cur = $mgr.GetCurrentSession()
+      if ($cur) { [void]$ordered.Add($cur) }
+      foreach ($s in $mgr.GetSessions()) {
+        if (-not $cur -or ([string]$s.SourceAppUserModelId -ne [string]$cur.SourceAppUserModelId)) {
+          [void]$ordered.Add($s)
+        }
+      }
+      foreach ($s in $ordered) {
         $pb = $s.GetPlaybackInfo()
         $st = [string]$pb.PlaybackStatus
         $props = AwaitTask ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
@@ -2761,7 +2771,35 @@ while ($true) {
     }
   }
 
-  $pick = if ($foundPlaying) { $foundPlaying } elseif ($foundPaused) { $foundPaused } else { @{ playing = $false; paused = $false; appId = ''; title = ''; artist = '' } }
+  $pick = if ($foundPlaying) { $foundPlaying } elseif ($foundPaused) { $foundPaused } else { @{ playing = $false; paused = $false; appId = ''; site = ''; title = ''; artist = '' } }
+  if ($pick.title -and ([string]$pick.title).Length -gt 0) {
+    $site = ''
+    $tTrim = [string]$pick.title
+    $appLower = ([string]$pick.appId).ToLower()
+    $isBrowser = $appLower -match 'msedge|chrome|firefox|adspower|brave|vivaldi|opera|arc'
+    $isDedicated = $appLower -match 'cloudmusic|netease|qqmusic|spotify|kugou|kwmusic|kuwo|applemusic|itunes|bilibili|哔哩|bili|potplayer|vlc|mpv'
+    if ($isBrowser -or -not $isDedicated) {
+      $prefixLen = [Math]::Min(8, $tTrim.Length)
+      $tPrefix = $tTrim.Substring(0, $prefixLen)
+      $winTitles = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle } | ForEach-Object { $_.MainWindowTitle })
+      foreach ($wt in $winTitles) {
+        if ($wt.IndexOf($tPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+          if ($wt -match '哔哩|_bilibili') { $site = 'B站'; break }
+          elseif ($wt -match 'YouTube') { $site = 'YouTube'; break }
+          elseif ($wt -match '抖音') { $site = '抖音'; break }
+        }
+      }
+      if (-not $site -and $isBrowser) {
+        $browserTitles = @(Get-Process msedge,chrome,firefox,adspower_global,brave,vivaldi,opera,arc -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle } | ForEach-Object { $_.MainWindowTitle })
+        foreach ($bt in $browserTitles) {
+          if ($bt -match '哔哩哔哩|_bilibili') { $site = 'B站'; break }
+          elseif ($bt -match 'YouTube') { $site = 'YouTube'; break }
+          elseif ($bt -match '抖音') { $site = '抖音'; break }
+        }
+      }
+    }
+    $pick['site'] = $site
+  }
   Write-Output ($pick | ConvertTo-Json -Compress)
   Start-Sleep -Milliseconds 2200
 }
@@ -2791,16 +2829,18 @@ while ($true) {
             paused?: boolean;
             source?: 'gsmtc' | 'window-title';
             appId?: string;
+            site?: string;
             title?: string;
             artist?: string;
           };
           const appId = String(parsed.appId || '');
+          const site = String(parsed.site || '');
           broadcastNowPlayingIfChanged({
             playing: Boolean(parsed.playing),
             paused: Boolean(parsed.paused),
             source: parsed.source,
             appId,
-            player: appId ? mapPlayerLabel(appId) : '',
+            player: (appId || site) ? mapPlayerLabel(appId, site) : '',
             title: String(parsed.title || ''),
             artist: String(parsed.artist || ''),
             updatedAt: Date.now(),

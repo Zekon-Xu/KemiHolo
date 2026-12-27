@@ -419,7 +419,7 @@ function renderShell(): void {
             </label>
           </div>
           <div class="toggle-row">
-            <span>🎵 底部音乐歌名显示 (<span id="now-playing-inline-hint">网易云/QQ音乐</span>)</span>
+            <span>🎬 底部正在播放标题显示 (<span id="now-playing-inline-hint">B站/网易云/QQ音乐</span>)</span>
             <label class="switch">
               <input type="checkbox" id="chk-music-bar" />
               <span class="switch-slider"></span>
@@ -1882,7 +1882,7 @@ function syncUI(): void {
         ? `正在播放: ${nowPlaying.title}`
         : nowPlaying.title
           ? `已暂停: ${nowPlaying.title}`
-          : '网易云/QQ音乐';
+          : 'B站/网易云/QQ音乐';
   }
   const chkDiorama = document.getElementById('chk-diorama') as HTMLInputElement | null;
   if (chkDiorama) chkDiorama.checked = (settings.showStageBox ?? settings.dioramaEnabled) !== false;

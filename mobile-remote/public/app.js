@@ -1093,7 +1093,7 @@ function syncAudioAndNowPlayingUI() {
     : '🎹 试听内置和弦频谱律动';
 
   if (audDiag.mode === 'local_file' && audDiag.localFileName) {
-    els.nowPlayingText.textContent = `🎵 本地播放 · ${audDiag.localFileName}`;
+    els.nowPlayingText.textContent = `▶ 本地播放 · ${audDiag.localFileName}`;
     els.nowPlayingCapsule.classList.remove('hidden');
     return;
   }
@@ -1117,7 +1117,11 @@ function syncAudioAndNowPlayingUI() {
     const np = state.desktopAudio.nowPlaying;
     if (np && np.playing && np.title) {
       const artistPart = np.artist ? ` — ${np.artist}` : '';
-      els.nowPlayingText.textContent = `🎵 ${np.player || state.desktopAudio.deviceName || '桌面音乐'} · ${np.title}${artistPart}`;
+      const cleanPlayer =
+        np.player && np.player !== '音乐' && np.player !== '网页音乐' ? np.player.trim() : '';
+      els.nowPlayingText.textContent = cleanPlayer
+        ? `▶ ${cleanPlayer} · ${np.title}${artistPart}`
+        : `▶ ${np.title}${artistPart}`;
       els.nowPlayingCapsule.classList.remove('hidden');
       return;
     }

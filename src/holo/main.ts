@@ -838,10 +838,14 @@ function bootstrapHoloRenderer(): void {
     musicBarEl.classList.toggle('visible', shouldShow);
     musicBarEl.classList.toggle('is-paused', shouldShow && paused);
     if (shouldShow) {
-      const playerTag = np.player || '音乐';
-      const icon = paused ? '⏸' : '🎵';
       const trackPart = np.artist ? `${np.title} — ${np.artist}` : np.title;
-      musicTextEl.innerHTML = `<span class="music-player-tag">${icon} ${escapeHtml(playerTag)}</span> · ${escapeHtml(trackPart)}`;
+      const cleanPlayer =
+        np.player && np.player !== '音乐' && np.player !== '网页音乐' ? np.player.trim() : '';
+      if (cleanPlayer) {
+        musicTextEl.innerHTML = `<span class="music-player-tag">${paused ? '⏸ ' : ''}${escapeHtml(cleanPlayer)}</span> · ${escapeHtml(trackPart)}`;
+      } else {
+        musicTextEl.innerHTML = `${paused ? '<span class="music-player-tag">⏸</span> ' : ''}${escapeHtml(trackPart)}`;
+      }
     } else {
       musicTextEl.textContent = '';
     }
@@ -2861,6 +2865,7 @@ function bootstrapHoloRenderer(): void {
         paused: Boolean(musicBarEl?.classList.contains('is-paused')),
         audioActive: audioEngine.isAudioActive(1200),
         text: musicTextEl?.textContent?.trim() ?? '',
+        html: musicTextEl?.innerHTML ?? '',
         nowPlaying: { ...np },
       };
     },
