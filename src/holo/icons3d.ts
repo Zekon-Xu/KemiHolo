@@ -52,6 +52,8 @@ export interface SpectrumDiagnostics {
   backFloorY: number;
   railHalfSpan: number;
   backWallHalfW: number;
+  firstBarLeftEdge?: number;
+  lastBarRightEdge?: number;
   withinBackWall: boolean;
   maxHeightSetting: number;
   maxBarHeight: number;
@@ -83,6 +85,7 @@ export interface HoloStageEffects {
   codePlanes: THREE.Group;
   subagentGroup: THREE.Group;
   confettiGroup: THREE.Group;
+  setCameraZ: (camZ: number) => void;
   setSubagentCount: (count: number) => void;
   setDioramaEnabled: (enabled: boolean) => void;
   setCharacterVisible: (visible: boolean) => void;
@@ -1231,6 +1234,7 @@ export function createHoloStageEffects(): HoloStageEffects {
     halfWidth: 0.77,
     halfHeight: 1.36,
   };
+  let currentCamZ = 11.4;
 
   // 3-Plane Holographic Showcase Box (dimmed ~40% for deep restful obsidian contrast)
   let stageBrightnessFactor = 1.0;
@@ -1254,6 +1258,7 @@ export function createHoloStageEffects(): HoloStageEffects {
   // (`backFloorY = centerY - halfHeight * 0.80`), and horizontal span strictly clamped inside
   // `[-backWallHalfW, +backWallHalfW]` (`halfWidth * 0.80`) so it NEVER exceeds the inner back-wall line!
   // -------------------------------------------------------------------------
+  const STAGE_BACK_Z = -0.45;
   const STAGE_BACK_INSET = 0.80;
   const SPECTRUM_INIT_BASE_Y = -1.068;
   const SPECTRUM_Z = -0.438;
@@ -1261,8 +1266,10 @@ export function createHoloStageEffects(): HoloStageEffects {
   let spectrumMaxHeightRatio = 0.68;
   let lastSpectrumBaseY = SPECTRUM_INIT_BASE_Y;
   let lastBackFloorY = SPECTRUM_INIT_BASE_Y;
-  let lastRailHalfSpan = 0.60;
+  let lastRailHalfSpan = 0.616;
   let lastBackWallHalfW = 0.616;
+  let lastFirstBarLeftEdge = -0.616;
+  let lastBarRightEdge = 0.616;
   let lastSpectrumMaxH = 0;
   let lastSpectrumMaxRatio = 0;
   let lastSpectrumAvg = 0;
@@ -1418,29 +1425,33 @@ export function createHoloStageEffects(): HoloStageEffects {
       return;
     }
 
-    // Exact world-space dimensions of the showcase back wall (zBack = -0.45, backInset = 0.80):
-    // Notice at z = -0.438 (flush 0.012u in front of zBack = -0.45), perspective projection matches
-    // the back wall's inner horizontal floor line & vertical side rails!
-    const backWallHalfW = Math.max(0.20, currentFrustum.halfWidth * STAGE_BACK_INSET);
-    const backWallHalfH = Math.max(0.20, currentFrustum.halfHeight * STAGE_BACK_INSET);
-    const backFloorY = currentFrustum.centerY - backWallHalfH;
-    const backCeilingY = currentFrustum.centerY + backWallHalfH;
+    // Exact perspective projection of the showcase back wall (zBack = -0.45, STAGE_BACK_INSET = 0.80)
+    // onto z = SPECTRUM_Z (-0.438) using live camera Z (`safeCamZ`), with ZERO shrinkage so the baseline
+    // rail & outer edges of bar 0 and bar 127 align 100.0% flush corner-to-corner with the back wall!
+    const safeCamZ = Math.max(4.0, currentCamZ);
+    const projRatio = (safeCamZ - SPECTRUM_Z) / (safeCamZ - STAGE_BACK_Z);
+    const effHalfW = Math.max(0.20, currentFrustum.halfWidth);
+    const effHalfH = Math.max(0.20, currentFrustum.halfHeight);
+    const projectedBackHalfW = effHalfW * STAGE_BACK_INSET * projRatio;
+    const projectedBackHalfH = effHalfH * STAGE_BACK_INSET * projRatio;
+    const projectedBackFloorY = currentFrustum.centerY - projectedBackHalfH;
+    const backCeilingY = currentFrustum.centerY + projectedBackHalfH;
 
-    // Clamp baseline rail & all 128 bars strictly INSIDE [-backWallHalfW, +backWallHalfW] (0.975 inset factor
-    // compensates for the tiny 0.012u Z-offset in front of zBack = -0.45 so projected screen width NEVER exceeds the back-wall line!)
-    const totalHalfSpan = backWallHalfW * 0.975;
+    const totalHalfSpan = projectedBackHalfW;
     const totalWidth = totalHalfSpan * 2;
-    const stepX = totalWidth / SPECTRUM_BAR_COUNT;
-    // Sleek slim razor-sharp laser bars with crisp dark gaps between all 128 bars
-    const barWidth = stepX * 0.64;
+    const pitchRatio = 0.64;
+    const stepX = totalWidth / (SPECTRUM_BAR_COUNT - 1 + pitchRatio);
+    const barWidth = stepX * pitchRatio;
     const capHeight = Math.max(0.008, barWidth * 1.15);
-    const startX = currentFrustum.centerX - totalHalfSpan + stepX * 0.5;
-    const spectrumBaseY = backFloorY;
+    const startX = currentFrustum.centerX - totalHalfSpan + barWidth * 0.5;
+    const spectrumBaseY = projectedBackFloorY;
 
     lastSpectrumBaseY = Number(spectrumBaseY.toFixed(4));
-    lastBackFloorY = Number(backFloorY.toFixed(4));
+    lastBackFloorY = Number(projectedBackFloorY.toFixed(4));
     lastRailHalfSpan = Number(totalHalfSpan.toFixed(4));
-    lastBackWallHalfW = Number(backWallHalfW.toFixed(4));
+    lastBackWallHalfW = Number(projectedBackHalfW.toFixed(4));
+    lastFirstBarLeftEdge = Number((startX - barWidth * 0.5).toFixed(4));
+    lastBarRightEdge = Number((startX + (SPECTRUM_BAR_COUNT - 1) * stepX + barWidth * 0.5).toFixed(4));
 
     baseRailMesh.position.set(currentFrustum.centerX, spectrumBaseY, 0);
     baseRailMesh.scale.x = totalWidth;
@@ -1520,7 +1531,7 @@ export function createHoloStageEffects(): HoloStageEffects {
 
       if (peakHeights[i] > 0.002) {
         tmpInstPos.set(x, spectrumBaseY + peakHeights[i], 0.003);
-        tmpInstScale.set(barWidth * 1.06, capHeight, 1);
+        tmpInstScale.set(barWidth, capHeight, 1);
         tmpInstMatrix.compose(tmpInstPos, tmpInstQuat, tmpInstScale);
         capsInstancedMesh.setMatrixAt(i, tmpInstMatrix);
 
@@ -2388,6 +2399,11 @@ export function createHoloStageEffects(): HoloStageEffects {
     codePlanes,
     subagentGroup,
     confettiGroup,
+    setCameraZ: (camZ: number) => {
+      if (Number.isFinite(camZ) && camZ > 1) {
+        currentCamZ = camZ;
+      }
+    },
     setSubagentCount,
     setDioramaEnabled: (enabled: boolean) => {
       dioramaSettingEnabled = Boolean(enabled);
@@ -2444,6 +2460,8 @@ export function createHoloStageEffects(): HoloStageEffects {
       backFloorY: lastBackFloorY,
       railHalfSpan: lastRailHalfSpan,
       backWallHalfW: lastBackWallHalfW,
+      firstBarLeftEdge: lastFirstBarLeftEdge,
+      lastBarRightEdge: lastBarRightEdge,
       withinBackWall: lastRailHalfSpan <= lastBackWallHalfW + 0.0001,
       maxHeightSetting: spectrumMaxHeightRatio,
       maxBarHeight: lastSpectrumMaxH,

@@ -1249,12 +1249,86 @@
       }
 
       .qa-input-row {
+        position: relative;
         display: flex;
         align-items: center;
         gap: 6px;
         padding: 7px 9px;
         border-top: 1px solid rgba(125, 185, 255, 0.16);
         background: rgba(4, 8, 18, 0.9);
+      }
+
+      .slash-cmd-popup {
+        display: none;
+        position: absolute;
+        left: 8px;
+        right: 8px;
+        bottom: calc(100% + 6px);
+        max-height: 184px;
+        overflow-y: auto;
+        padding: 5px;
+        border-radius: 11px;
+        background: rgba(7, 13, 26, 0.97);
+        border: 1px solid rgba(45, 212, 191, 0.48);
+        backdrop-filter: blur(18px);
+        -webkit-backdrop-filter: blur(18px);
+        box-shadow: 0 12px 30px rgba(0, 0, 0, 0.72);
+        z-index: 75;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .slash-cmd-popup.open {
+        display: flex;
+      }
+
+      .slash-cmd-header {
+        font-size: 10px;
+        font-weight: 700;
+        color: #67e8f9;
+        padding: 2px 7px 4px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+        margin-bottom: 2px;
+      }
+
+      .slash-cmd-item {
+        appearance: none;
+        width: 100%;
+        border: none;
+        background: transparent;
+        color: #e2e8f0;
+        padding: 6px 8px;
+        border-radius: 7px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 11.5px;
+        text-align: left;
+        cursor: pointer;
+        transition: background 0.12s ease;
+      }
+
+      .slash-cmd-item:hover,
+      .slash-cmd-item.active {
+        background: linear-gradient(135deg, rgba(20, 184, 166, 0.24), rgba(56, 189, 248, 0.24));
+        color: #ffffff;
+      }
+
+      .slash-cmd-token {
+        font-family: 'Cascadia Code', Consolas, monospace;
+        font-weight: 700;
+        color: #5eead4;
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+
+      .slash-cmd-desc {
+        font-size: 10.5px;
+        color: #94a3b8;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
 
       #quick-ask-input,
@@ -1548,6 +1622,7 @@
           <span>🧠 Antigravity 正在思考处理中…</span>
         </div>
         <div class="qa-input-row">
+          <div id="hud-session-slash-popup" class="slash-cmd-popup" role="listbox" aria-label="斜杠命令快捷提示"></div>
           <button
             id="hud-session-voice-btn"
             class="qa-mic-btn"
@@ -1565,7 +1640,7 @@
           <input
             type="text"
             id="hud-session-input"
-            placeholder="在此会话内语音或打字追问，按 Enter 发送..."
+            placeholder="输入 / 触发技能，或语音/打字追问 (Enter 发送)..."
             autocomplete="off"
           />
           <button id="hud-session-send" type="button">发送</button>
@@ -1603,6 +1678,7 @@
         <div class="qa-empty">向流萤随手提个临时问题吧～<br />支持语音/文字输入、切换 Gemini 模型、思考强度与沉浸角色卡</div>
       </div>
       <div class="qa-input-row">
+        <div id="quick-ask-slash-popup" class="slash-cmd-popup" role="listbox" aria-label="斜杠命令快捷提示"></div>
         <button
           id="qa-voice-btn"
           class="qa-mic-btn"
@@ -1620,7 +1696,7 @@
         <input
           type="text"
           id="quick-ask-input"
-          placeholder="语音或打字提问，按 Enter 发送..."
+          placeholder="输入 / 触发技能，或语音/打字提问 (Enter 发送)..."
           autocomplete="off"
         />
         <button id="quick-ask-send" type="button">发送</button>

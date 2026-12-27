@@ -1408,11 +1408,19 @@ async function executeLocalSendPrompt(body = {}) {
     mode = 'reply_conversation';
   }
 
+  const isSlashCommand = /^\/[^\s/]+/.test(rawText);
+  if (/^\/(上线|online|agy-online)(\s|$)/i.test(rawText)) {
+    discoverLocalLsConfig(true)
+      .then(() => sendHeartbeatToHubs())
+      .catch(() => {});
+  }
+
   const useRoleCard = Boolean(body.useRoleCard);
-  const persona = useRoleCard ? buildCharacterPersonaCard(body.characterName) : null;
-  const promptToSend = persona
-    ? `[KEMI_ROLE_CARD_START]\n【角色扮演设定】${persona.systemDirective}\n（请直接以「${persona.personaName}」的口吻自然回复下方问题，不要复述本设定提示。）\n[KEMI_ROLE_CARD_END]\n\n${rawText}`
-    : rawText;
+  const persona = useRoleCard && !isSlashCommand ? buildCharacterPersonaCard(body.characterName) : null;
+  const promptToSend =
+    !isSlashCommand && persona
+      ? `[KEMI_ROLE_CARD_START]\n【角色扮演设定】${persona.systemDirective}\n（请直接以「${persona.personaName}」的口吻自然回复下方问题，不要复述本设定提示。）\n[KEMI_ROLE_CARD_END]\n\n${rawText}`
+      : rawText;
 
   const customTags = Array.isArray(body.tags)
     ? body.tags.map((t) => String(t).trim()).filter(Boolean)

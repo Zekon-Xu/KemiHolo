@@ -2,7 +2,7 @@ import {
   mountWebHoloStage,
   createCursorTrailOverlay,
   installGlobalTactileButtons,
-} from '/holo-bundle/web-holo-stage.js?v=5.0';
+} from '/holo-bundle/web-holo-stage.js?v=5.1';
 
 const PIN_STORAGE_KEY = 'agy_mobile_remote_pin';
 const PREFS_STORAGE_KEY = 'agy_holo_web_prefs_v1';
@@ -13,6 +13,12 @@ function normalizeWalkDelaySec(val, fallback = 0.75) {
   const num = Number(val);
   if (!Number.isFinite(num)) return fallback;
   return Math.min(5.0, Math.max(0.25, Number((Math.round(num * 20) / 20).toFixed(2))));
+}
+
+function normalizeCharacterOffsetY(val, fallback = 0.0) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(0.75, Math.max(-0.65, Number((Math.round(num * 50) / 50).toFixed(2))));
 }
 
 function resolveInitialPin() {
@@ -54,6 +60,9 @@ function migrateWebPrefsIfNeeded(parsed) {
   } else {
     next.hudWalkDelaySec = normalizeWalkDelaySec(next.hudWalkDelaySec, 0.75);
   }
+  if (next.characterOffsetY !== undefined) {
+    next.characterOffsetY = normalizeCharacterOffsetY(next.characterOffsetY, 0.0);
+  }
   return next;
 }
 
@@ -86,6 +95,7 @@ const DEFAULT_PREFS = {
   shadingMode: 'soft',
   sceneBrightness: 0.76,
   characterScale: 1.12,
+  characterOffsetY: 0.0,
   backgroundMode: 'default',
   backgroundColor: '#070b19',
   backgroundGradientEnd: '#161b33',
@@ -156,6 +166,8 @@ const els = {
   customBgImg: document.getElementById('customBgImg'),
   customBgDim: document.getElementById('customBgDim'),
   holoStageContainer: document.getElementById('holoStageContainer'),
+  stageTopHud: document.querySelector('.stage-top-hud'),
+  stageBottomBar: document.querySelector('.stage-bottom-bar'),
   modelLoadingPill: document.getElementById('modelLoadingPill'),
   modelLoadingText: document.getElementById('modelLoadingText'),
   touchHoldRipple: document.getElementById('touchHoldRipple'),
@@ -197,6 +209,7 @@ const els = {
   qaOptXHigh: document.getElementById('qaOptXHigh'),
   qaRoleCardBtn: document.getElementById('qaRoleCardBtn'),
   qaMessages: document.getElementById('qaMessages'),
+  qaSlashPopup: document.getElementById('qaSlashPopup'),
   qaVoiceBtn: document.getElementById('qaVoiceBtn'),
   qaInput: document.getElementById('qaInput'),
   qaSendBtn: document.getElementById('qaSendBtn'),
@@ -219,6 +232,7 @@ const els = {
   chatThreadBody: document.getElementById('chatThreadBody'),
   chatThreadLiveBar: document.getElementById('chatThreadLiveBar'),
   chatThreadLiveText: document.getElementById('chatThreadLiveText'),
+  sessionSlashPopup: document.getElementById('sessionSlashPopup'),
   sessionVoiceBtn: document.getElementById('sessionVoiceBtn'),
   sessionReplyInput: document.getElementById('sessionReplyInput'),
   sessionReplySendBtn: document.getElementById('sessionReplySendBtn'),
@@ -247,6 +261,9 @@ const els = {
   prefScaleVal: document.getElementById('prefScaleVal'),
   prefBrightnessRange: document.getElementById('prefBrightnessRange'),
   prefBrightnessVal: document.getElementById('prefBrightnessVal'),
+  prefOffsetYRange: document.getElementById('prefOffsetYRange'),
+  prefOffsetYVal: document.getElementById('prefOffsetYVal'),
+  prefOffsetYResetBtn: document.getElementById('prefOffsetYResetBtn'),
   prefWalkDelayRange: document.getElementById('prefWalkDelayRange'),
   prefWalkDelayVal: document.getElementById('prefWalkDelayVal'),
   uploadWallpaperBtn: document.getElementById('uploadWallpaperBtn'),
@@ -346,10 +363,40 @@ const holoStage = mountWebHoloStage(els.holoStageContainer, {
   shadingMode: state.prefs.shadingMode || 'soft',
   sceneBrightness: Number(state.prefs.sceneBrightness) || 0.76,
   characterScale: Number(state.prefs.characterScale) || 1.12,
+  characterOffsetY: normalizeCharacterOffsetY(state.prefs.characterOffsetY, 0.0),
   customBackgroundActive: state.prefs.backgroundMode !== 'default',
   walkAwayEnabled: state.prefs.hudClickAction !== 'none',
   walkDelaySec: normalizeWalkDelaySec(state.prefs.hudWalkDelaySec, 0.75),
 });
+
+function syncViewportSafeInsetsToStage() {
+  const vh = Math.max(1, els.holoStageContainer?.clientHeight || window.innerHeight || 800);
+  let safeTopRatio = 0.115;
+  let safeBottomRatio = 0.07;
+  if (els.stageTopHud) {
+    const r = els.stageTopHud.getBoundingClientRect();
+    if (r.height > 0 && r.bottom > 0) {
+      safeTopRatio = Math.min(0.28, Math.max(0.04, r.bottom / vh));
+    }
+  }
+  if (els.stageBottomBar) {
+    const r = els.stageBottomBar.getBoundingClientRect();
+    if (r.height > 0 && r.top < vh) {
+      safeBottomRatio = Math.min(0.22, Math.max(0.03, (vh - r.top) / vh));
+    }
+  }
+  holoStage.applyConfig({ safeTopRatio, safeBottomRatio });
+}
+
+syncViewportSafeInsetsToStage();
+window.addEventListener('resize', syncViewportSafeInsetsToStage);
+window.visualViewport?.addEventListener('resize', syncViewportSafeInsetsToStage);
+if (typeof ResizeObserver === 'function') {
+  const hudRo = new ResizeObserver(() => syncViewportSafeInsetsToStage());
+  if (els.stageTopHud) hudRo.observe(els.stageTopHud);
+  if (els.stageBottomBar) hudRo.observe(els.stageBottomBar);
+  if (els.holoStageContainer) hudRo.observe(els.holoStageContainer);
+}
 
 installGlobalTactileButtons(document);
 
@@ -427,6 +474,11 @@ function syncAllPreferenceControlsUI() {
   els.prefScaleVal.textContent = `${Number(state.prefs.characterScale ?? 1.12).toFixed(2)}x`;
   els.prefBrightnessRange.value = String(state.prefs.sceneBrightness ?? 0.76);
   els.prefBrightnessVal.textContent = Number(state.prefs.sceneBrightness ?? 0.76).toFixed(2);
+  const offsetY = normalizeCharacterOffsetY(state.prefs.characterOffsetY, 0.0);
+  if (els.prefOffsetYRange) els.prefOffsetYRange.value = String(offsetY);
+  if (els.prefOffsetYVal) {
+    els.prefOffsetYVal.textContent = `${offsetY > 0 ? '+' : ''}${offsetY.toFixed(2)}`;
+  }
   const walkDelay = normalizeWalkDelaySec(state.prefs.hudWalkDelaySec, 0.75);
   if (els.prefWalkDelayRange) els.prefWalkDelayRange.value = String(walkDelay);
   if (els.prefWalkDelayVal) els.prefWalkDelayVal.textContent = `${walkDelay.toFixed(2)}s`;
@@ -461,6 +513,7 @@ function syncAllPreferenceControlsUI() {
     shadingMode: state.prefs.shadingMode || 'soft',
     sceneBrightness: Number(state.prefs.sceneBrightness) || 0.76,
     characterScale: Number(state.prefs.characterScale) || 1.12,
+    characterOffsetY: offsetY,
     customBackgroundActive:
       state.prefs.backgroundMode === 'color' ||
       (state.prefs.backgroundMode === 'image' && Boolean(state.prefs.customWallpaperUrl)),
@@ -1584,6 +1637,7 @@ async function sendInSessionReply() {
     return;
   }
   if (state.listeningTarget) stopVoiceRecognition();
+  sessionSlashHelper.close();
 
   const key = state.activeSessionKey;
   state.isSendingSessionReply = true;
@@ -1775,6 +1829,7 @@ async function sendQuickAskPrompt(overrideText) {
   if (!text || state.qaBusy) return;
   if (overrideText === undefined) els.qaInput.value = '';
   if (state.listeningTarget) stopVoiceRecognition();
+  qaSlashHelper.close();
 
   if (!state.qaDeviceId) renderQaDeviceSelector();
   const targetDevice = state.qaDeviceId;
@@ -2102,7 +2157,131 @@ els.ctxToggleSpecBtn.addEventListener('click', () => {
   showToast(next ? '📊 已开启 128 段背景激光频谱' : '📊 已关闭背景激光频谱');
 });
 
-// Quick-Ask Mini Window Events
+// Quick-Ask Mini Window Events & Slash Command (`/命令`) Autocomplete Popup
+const WEB_SLASH_COMMAND_HINTS = [
+  { cmd: '/上线', desc: '刷新 AGY 连接并注册多端全息中枢' },
+  { cmd: '/compact', desc: '压缩当前会话上下文，释放窗口空间' },
+  { cmd: '/plan', desc: '先制定清晰方案再动手执行' },
+  { cmd: '/goal', desc: '围绕目标自主推进与端到端验证' },
+  { cmd: '/boost', desc: '深度强化分析与高质量实现' },
+  { cmd: '/teamwork', desc: '多子智能体分工协作并行执行' },
+  { cmd: '/grill-me', desc: '深度追问澄清需求边界与细节' },
+  { cmd: '/learn', desc: '归纳提炼当前项目经验或新技能' },
+  { cmd: '/automation', desc: '创建或诊断定时后台自动化任务' },
+  { cmd: '/plugin', desc: '管理与配置 Antigravity 插件' },
+  { cmd: '/theme', desc: '切换或定制界面主题风格' },
+];
+
+function bindWebSlashAutocomplete(inputEl, popupEl) {
+  if (!inputEl || !popupEl) return { close: () => {} };
+  let filtered = [];
+  let activeIdx = 0;
+  let arrowSelected = false;
+
+  const close = () => {
+    filtered = [];
+    activeIdx = 0;
+    arrowSelected = false;
+    popupEl.classList.add('hidden');
+    popupEl.innerHTML = '';
+  };
+
+  const applyCmd = (cmd) => {
+    inputEl.value = `${cmd} `;
+    close();
+    inputEl.focus();
+    try {
+      const len = inputEl.value.length;
+      inputEl.setSelectionRange(len, len);
+    } catch {}
+  };
+
+  const render = () => {
+    const trimmedLeft = String(inputEl.value || '').replace(/^\s+/, '');
+    if (!trimmedLeft.startsWith('/') || /\s/.test(trimmedLeft)) {
+      close();
+      return;
+    }
+    const q = trimmedLeft.toLowerCase();
+    filtered = WEB_SLASH_COMMAND_HINTS.filter((item) => item.cmd.toLowerCase().startsWith(q));
+    if (filtered.length === 0) {
+      close();
+      return;
+    }
+    if (activeIdx >= filtered.length) activeIdx = 0;
+    popupEl.innerHTML =
+      `<div class="slash-cmd-header">⚡ 斜杠技能命令（点击填入，任意 /命令 均直通触发）</div>` +
+      filtered
+        .map(
+          (item, idx) =>
+            `<button type="button" class="slash-cmd-item ${idx === activeIdx ? 'active' : ''}" data-slash-cmd="${escapeHtml(item.cmd)}" role="option" aria-selected="${idx === activeIdx ? 'true' : 'false'}">` +
+            `<span class="slash-cmd-token">${escapeHtml(item.cmd)}</span>` +
+            `<span class="slash-cmd-desc">${escapeHtml(item.desc)}</span>` +
+            `</button>`,
+        )
+        .join('');
+    popupEl.classList.remove('hidden');
+  };
+
+  inputEl.addEventListener('input', () => {
+    arrowSelected = false;
+    render();
+  });
+  inputEl.addEventListener('focus', render);
+  inputEl.addEventListener(
+    'keydown',
+    (e) => {
+      if (popupEl.classList.contains('hidden') || filtered.length === 0) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        activeIdx = (activeIdx + 1) % filtered.length;
+        arrowSelected = true;
+        render();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        activeIdx = (activeIdx - 1 + filtered.length) % filtered.length;
+        arrowSelected = true;
+        render();
+      } else if (e.key === 'Tab') {
+        e.preventDefault();
+        applyCmd(filtered[activeIdx].cmd);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        close();
+      } else if (e.key === 'Enter' && !e.shiftKey) {
+        const val = String(inputEl.value || '').trim();
+        if (val === '/' || arrowSelected) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          applyCmd(filtered[activeIdx].cmd);
+        } else {
+          close();
+        }
+      }
+    },
+    true,
+  );
+
+  popupEl.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const btn = e.target.closest('[data-slash-cmd]');
+    if (btn?.dataset.slashCmd) applyCmd(btn.dataset.slashCmd);
+  });
+
+  window.addEventListener('pointerdown', (e) => {
+    if (!popupEl.classList.contains('hidden') && !popupEl.contains(e.target) && e.target !== inputEl) {
+      close();
+    }
+  });
+
+  return { close };
+}
+
+const qaSlashHelper = bindWebSlashAutocomplete(els.qaInput, els.qaSlashPopup);
+const sessionSlashHelper = bindWebSlashAutocomplete(els.sessionReplyInput, els.sessionSlashPopup);
+
 els.qaCloseBtn.addEventListener('click', closeQuickAskWindow);
 els.qaNewConvBtn.addEventListener('click', resetQuickAskConversation);
 els.qaDeviceSelect.addEventListener('change', () => {
@@ -2290,6 +2469,22 @@ els.prefScaleRange.addEventListener('input', () => {
 });
 els.prefBrightnessRange.addEventListener('input', () => {
   void updatePreferences({ sceneBrightness: Number(els.prefBrightnessRange.value) }, false);
+});
+els.prefOffsetYRange?.addEventListener('input', () => {
+  void updatePreferences(
+    { characterOffsetY: normalizeCharacterOffsetY(els.prefOffsetYRange.value, 0.0) },
+    false,
+  );
+});
+els.prefOffsetYRange?.addEventListener('change', () => {
+  void updatePreferences(
+    { characterOffsetY: normalizeCharacterOffsetY(els.prefOffsetYRange.value, 0.0) },
+    true,
+  );
+});
+els.prefOffsetYResetBtn?.addEventListener('click', () => {
+  void updatePreferences({ characterOffsetY: 0.0 }, true);
+  showToast('↕️ 已重置角色上下高度为默认 (0.00)');
 });
 els.prefWalkDelayRange?.addEventListener('input', () => {
   void updatePreferences(

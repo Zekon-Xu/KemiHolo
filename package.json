@@ -10,6 +10,7 @@
     "dev:electron": "tsc -p tsconfig.electron.json && electron .",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
     "build:renderer": "vite build",
+    "build:web3d": "vite build --config mobile-remote/vite.web.config.ts",
     "build:electron": "tsc -p tsconfig.electron.json",
     "build": "npm run build:electron && npm run build:renderer",
     "start": "npm run build && electron .",

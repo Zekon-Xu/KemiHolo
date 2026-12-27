@@ -24,11 +24,14 @@ export interface WebSpectrumAlignmentDiagnostics extends SpectrumDiagnostics {
   backWallMaxX: number;
   railMinX: number;
   railMaxX: number;
+  firstBarLeftX: number;
+  lastBarRightX: number;
   insideBackWallSpan: boolean;
 }
 
 export interface WebHoloStageEffects extends HoloStageEffects {
   setCameraZ: (camZ: number) => void;
+  setCameraY: (camY: number) => void;
   getSpectrumDiagnostics: () => WebSpectrumAlignmentDiagnostics;
 }
 
@@ -879,6 +882,7 @@ export function createWebHoloStageEffects(): WebHoloStageEffects {
     halfHeight: 1.36,
   };
   let currentCamZ = 11.4;
+  let currentCamY = 0.02;
 
   let stageBrightnessFactor = 1.0;
   let dioramaSettingEnabled = true;
@@ -908,10 +912,14 @@ export function createWebHoloStageEffects(): WebHoloStageEffects {
   let lastActiveBarsCount = 0;
   let lastBandHeights = { subBass: 0, bass: 0, vocalMid: 0, highTreble: 0 };
   let lastBackFloorY = -1.088;
+  let lastRailHalfSpan = 0.616;
+  let lastBackWallHalfW = 0.616;
   let lastBackWallMinX = -0.616;
   let lastBackWallMaxX = 0.616;
-  let lastRailMinX = -0.602;
-  let lastRailMaxX = 0.602;
+  let lastRailMinX = -0.616;
+  let lastRailMaxX = 0.616;
+  let lastFirstBarLeftX = -0.616;
+  let lastBarRightX = 0.616;
 
   const barGradCanvas = document.createElement('canvas');
   barGradCanvas.width = 16;
@@ -1044,22 +1052,36 @@ export function createWebHoloStageEffects(): WebHoloStageEffects {
     spectrumGroup.visible = spectrumEnabled;
 
     // Exact perspective projection of the showcase back wall (z = -0.45, inset = 0.80) onto z = SPECTRUM_Z (-0.438)
+    // with ZERO innerPad / shrinkage so baseline rail & outer edges of bar 0..127 align 100.0% flush corner-to-corner!
     const safeCamZ = Math.max(4.0, currentCamZ);
     const projRatio = (safeCamZ - SPECTRUM_Z) / (safeCamZ - DIORAMA_BACK_Z);
-    const backWallHalfW = Math.max(0.18, currentFrustum.halfWidth * DIORAMA_BACK_INSET * projRatio);
-    const backWallHalfH = Math.max(0.24, currentFrustum.halfHeight * DIORAMA_BACK_INSET * projRatio);
+    const effHalfW = Math.max(0.20, currentFrustum.halfWidth);
+    const effHalfH = Math.max(0.20, currentFrustum.halfHeight);
+    const projectedBackHalfW = effHalfW * DIORAMA_BACK_INSET * projRatio;
+    const projectedBackHalfH = effHalfH * DIORAMA_BACK_INSET * projRatio;
+    const rawBackFloorY = currentFrustum.centerY - effHalfH * DIORAMA_BACK_INSET;
+    const rawBackCeilY = currentFrustum.centerY + effHalfH * DIORAMA_BACK_INSET;
+    const camY = Number.isFinite(currentCamY) ? currentCamY : currentFrustum.centerY;
 
-    const backFloorY = currentFrustum.centerY - backWallHalfH;
-    const backCeilY = currentFrustum.centerY + backWallHalfH;
-    const innerPad = Math.max(0.010, backWallHalfW * 0.022);
-    const totalHalfSpan = Math.max(0.15, backWallHalfW - innerPad);
+    const backFloorY = camY + (rawBackFloorY - camY) * projRatio;
+    const backCeilY = camY + (rawBackCeilY - camY) * projRatio;
+    const totalHalfSpan = projectedBackHalfW;
     const totalWidth = totalHalfSpan * 2;
+    const pitchRatio = 0.64;
+    const stepX = totalWidth / (SPECTRUM_BAR_COUNT - 1 + pitchRatio);
+    const barWidth = stepX * pitchRatio;
+    const capHeight = Math.max(0.0075, barWidth * 1.15);
+    const startX = currentFrustum.centerX - totalHalfSpan + barWidth * 0.5;
 
     lastBackFloorY = Number(backFloorY.toFixed(4));
-    lastBackWallMinX = Number((currentFrustum.centerX - backWallHalfW).toFixed(4));
-    lastBackWallMaxX = Number((currentFrustum.centerX + backWallHalfW).toFixed(4));
+    lastRailHalfSpan = Number(totalHalfSpan.toFixed(4));
+    lastBackWallHalfW = Number(projectedBackHalfW.toFixed(4));
+    lastBackWallMinX = Number((currentFrustum.centerX - projectedBackHalfW).toFixed(4));
+    lastBackWallMaxX = Number((currentFrustum.centerX + projectedBackHalfW).toFixed(4));
     lastRailMinX = Number((currentFrustum.centerX - totalHalfSpan).toFixed(4));
     lastRailMaxX = Number((currentFrustum.centerX + totalHalfSpan).toFixed(4));
+    lastFirstBarLeftX = Number((startX - barWidth * 0.5).toFixed(4));
+    lastBarRightX = Number((startX + (SPECTRUM_BAR_COUNT - 1) * stepX + barWidth * 0.5).toFixed(4));
 
     if (!spectrumEnabled) {
       lastSpectrumMaxH = 0;
@@ -1070,15 +1092,10 @@ export function createWebHoloStageEffects(): WebHoloStageEffects {
       return;
     }
 
-    const stepX = totalWidth / SPECTRUM_BAR_COUNT;
-    const barWidth = stepX * 0.64;
-    const capHeight = Math.max(0.0075, barWidth * 1.15);
-    const startX = currentFrustum.centerX - totalHalfSpan + stepX * 0.5;
-
-    // Anchor baseline rail flush onto the back wall's bottom horizontal perspective line, strictly inside its vertical edges!
-    baseRailMesh.position.set(currentFrustum.centerX, backFloorY + 0.0015, 0);
+    // Anchor baseline rail 100.0% flush onto the back wall's bottom horizontal perspective line corner-to-corner!
+    baseRailMesh.position.set(currentFrustum.centerX, backFloorY, 0);
     baseRailMesh.scale.x = totalWidth;
-    spectrumBackGlow.position.set(currentFrustum.centerX, backFloorY + backWallHalfH * 0.45, -0.008);
+    spectrumBackGlow.position.set(currentFrustum.centerX, backFloorY + (backCeilY - backFloorY) * 0.225, -0.008);
 
     const maxAvailableH = Math.max(0.45, (backCeilY - 0.02) - backFloorY);
     const dynamicMaxH = Math.min(maxAvailableH, maxAvailableH * spectrumMaxHeightRatio * 1.18);
@@ -1146,7 +1163,7 @@ export function createWebHoloStageEffects(): WebHoloStageEffects {
 
       if (peakHeights[i] > 0.002) {
         tmpInstPos.set(x, backFloorY + peakHeights[i], 0.002);
-        tmpInstScale.set(barWidth * 1.06, capHeight, 1);
+        tmpInstScale.set(barWidth, capHeight, 1);
         tmpInstMatrix.compose(tmpInstPos, tmpInstQuat, tmpInstScale);
         capsInstancedMesh.setMatrixAt(i, tmpInstMatrix);
       } else {
@@ -1176,7 +1193,7 @@ export function createWebHoloStageEffects(): WebHoloStageEffects {
     reflsInstancedMesh.instanceMatrix.needsUpdate = true;
     if (barsInstancedMesh.instanceColor) barsInstancedMesh.instanceColor.needsUpdate = true;
 
-    const stageFullH = Math.max(0.5, backWallHalfH * 2);
+    const stageFullH = Math.max(0.5, projectedBackHalfH * 2);
     lastSpectrumMaxH = Number(maxH.toFixed(4));
     lastSpectrumMaxRatio = Number((maxH / stageFullH).toFixed(4));
     lastSpectrumAvg = Number((sumEnergy / SPECTRUM_BAR_COUNT).toFixed(4));
@@ -1701,6 +1718,9 @@ export function createWebHoloStageEffects(): WebHoloStageEffects {
     setCameraZ: (camZ: number) => {
       if (Number.isFinite(camZ) && camZ > 1) currentCamZ = camZ;
     },
+    setCameraY: (camY: number) => {
+      if (Number.isFinite(camY)) currentCamY = camY;
+    },
     setSubagentCount,
     setDioramaEnabled: (enabled: boolean) => {
       dioramaSettingEnabled = Boolean(enabled);
@@ -1756,11 +1776,19 @@ export function createWebHoloStageEffects(): WebHoloStageEffects {
       bandHeights: { ...lastBandHeights },
       spectrumZ: SPECTRUM_Z,
       backWallZ: DIORAMA_BACK_Z,
+      baselineY: lastBackFloorY,
       backFloorY: lastBackFloorY,
+      railHalfSpan: lastRailHalfSpan,
+      backWallHalfW: lastBackWallHalfW,
+      firstBarLeftEdge: lastFirstBarLeftX,
+      lastBarRightEdge: lastBarRightX,
+      withinBackWall: lastRailHalfSpan <= lastBackWallHalfW + 0.0001,
       backWallMinX: lastBackWallMinX,
       backWallMaxX: lastBackWallMaxX,
       railMinX: lastRailMinX,
       railMaxX: lastRailMaxX,
+      firstBarLeftX: lastFirstBarLeftX,
+      lastBarRightX: lastBarRightX,
       insideBackWallSpan:
         lastRailMinX >= lastBackWallMinX - 0.0001 && lastRailMaxX <= lastBackWallMaxX + 0.0001,
     }),

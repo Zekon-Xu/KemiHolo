@@ -35,6 +35,8 @@ export interface WebHoloStageConfig {
   characterScale?: number;
   characterOffsetX?: number;
   characterOffsetY?: number;
+  safeTopRatio?: number;
+  safeBottomRatio?: number;
   customBackgroundActive?: boolean;
   walkAwayEnabled?: boolean;
   walkDelaySec?: number;
@@ -101,7 +103,9 @@ export function mountWebHoloStage(
     sceneBrightness: initial.sceneBrightness ?? 0.76,
     characterScale: initial.characterScale ?? 1.12,
     characterOffsetX: initial.characterOffsetX ?? 0.0,
-    characterOffsetY: initial.characterOffsetY ?? 0.30,
+    characterOffsetY: THREE.MathUtils.clamp(Number(initial.characterOffsetY ?? 0.0) || 0.0, -0.65, 0.75),
+    safeTopRatio: THREE.MathUtils.clamp(Number(initial.safeTopRatio ?? 0.115) || 0.115, 0.0, 0.32),
+    safeBottomRatio: THREE.MathUtils.clamp(Number(initial.safeBottomRatio ?? 0.07) || 0.07, 0.0, 0.25),
     customBackgroundActive: Boolean(initial.customBackgroundActive),
     walkAwayEnabled: initial.walkAwayEnabled !== false,
     walkDelaySec: THREE.MathUtils.clamp(initial.walkDelaySec ?? 0.75, 0.25, 5.0),
@@ -152,12 +156,24 @@ export function mountWebHoloStage(
   const lights: SceneLights = { ambient, front, left, right, back };
 
   // 3. Telephoto Zero-Z-Fighting Camera Rig
+  // Internal baseline Y = -0.16 centers the figurine + plinth [-1.208 .. +0.76] when user characterOffsetY = 0.00,
+  // while panY = baseCenterY - cfg.characterOffsetY makes +characterOffsetY move character UP and -characterOffsetY move character DOWN!
   const baseFovDeg = 18;
-  const baseAnchorY = 0.14;
-  const baseCameraPos = new THREE.Vector3(0, 0.02, 11.4);
-  const cameraTarget = new THREE.Vector3(0, 0.02, 0);
+  const baseCenterY = -0.16;
+  const baseCameraPos = new THREE.Vector3(0, -0.16, 11.4);
+  const cameraTarget = new THREE.Vector3(0, -0.16, 0);
   let viewportW = Math.max(1, container.clientWidth || window.innerWidth || 1280);
   let viewportH = Math.max(1, container.clientHeight || window.innerHeight || 800);
+  let lastPortraitSafeFraming = {
+    isPortrait: false,
+    aspect: viewportW / viewportH,
+    topReserve: 0,
+    bottomReserve: 0,
+    dioramaCenterY: -0.16,
+    dioramaHalfW: 0.77,
+    dioramaHalfH: 1.36,
+    headTopScreenRatio: 0.22,
+  };
 
   const camera = new THREE.PerspectiveCamera(
     baseFovDeg / cfg.characterScale,
@@ -204,18 +220,72 @@ export function mountWebHoloStage(
 
   function getStageFrustumAtZero() {
     const aspect = viewportW / Math.max(1, viewportH);
+    const isPortrait = aspect < 0.78;
     const safeScale = THREE.MathUtils.clamp(cfg.characterScale || 1.12, 0.5, 3.2);
     const effectiveFov = THREE.MathUtils.clamp(baseFovDeg / safeScale, 4.5, 36.0);
     const halfHeight = baseCameraPos.z * Math.tan(THREE.MathUtils.degToRad(effectiveFov * 0.5));
-    // On wide 16:9 desktop viewports, keep diorama box comfortably framed around the figurine instead of stretching 3.5m wide!
     const rawHalfW = halfHeight * aspect;
+
+    if (isPortrait) {
+      // Mobile 8:16 (1:2) / 9:19.5 Portrait Safe-Zone Framing:
+      // Size & vertically center the 3D Diorama Box inside the usable safe zone between
+      // `.stage-top-hud` (topReserve ~11-15%) and `.stage-bottom-bar` (bottomReserve ~7-9%)!
+      const topReserve = THREE.MathUtils.clamp((cfg.safeTopRatio || 0.115) + 0.018, 0.105, 0.26);
+      const bottomReserve = THREE.MathUtils.clamp((cfg.safeBottomRatio || 0.07) + 0.014, 0.055, 0.20);
+      const usableHalfH = halfHeight * Math.max(0.52, 1.0 - topReserve - bottomReserve);
+      const safeZoneCenterY = cameraTarget.y - halfHeight * (topReserve - bottomReserve);
+      const dioramaHalfW = rawHalfW;
+      // Harmonize diorama box proportion naturally with 8:16 (1:2) mobile browser viewport without touching top/bottom HUD!
+      const dioramaHalfH = Math.min(usableHalfH / 0.935, dioramaHalfW * 1.94);
+
+      const estHeadWorldY = 0.78; // Top of normalized 1.88u character + headwear standing on -1.12 plinth
+      const headNdcY = (estHeadWorldY - cameraTarget.y) / Math.max(0.1, halfHeight);
+      const headTopScreenRatio = Number(((1.0 - headNdcY) * 0.5).toFixed(4));
+
+      lastPortraitSafeFraming = {
+        isPortrait: true,
+        aspect: Number(aspect.toFixed(4)),
+        topReserve: Number(topReserve.toFixed(4)),
+        bottomReserve: Number(bottomReserve.toFixed(4)),
+        dioramaCenterY: Number(safeZoneCenterY.toFixed(4)),
+        dioramaHalfW: Number(dioramaHalfW.toFixed(4)),
+        dioramaHalfH: Number(dioramaHalfH.toFixed(4)),
+        headTopScreenRatio,
+      };
+
+      return {
+        centerX: cameraTarget.x,
+        centerY: safeZoneCenterY,
+        halfWidth: dioramaHalfW,
+        viewportHalfWidth: rawHalfW,
+        halfHeight: dioramaHalfH,
+        viewportHalfHeight: halfHeight,
+        effectiveFov,
+        aspect,
+      };
+    }
+
+    // On wide 16:9 desktop viewports, keep diorama box comfortably framed around the figurine instead of stretching 3.5m wide!
     const dioramaHalfW = Math.min(rawHalfW, halfHeight * 0.92);
+    const estHeadWorldY = 0.78;
+    const headNdcY = (estHeadWorldY - cameraTarget.y) / Math.max(0.1, halfHeight);
+    lastPortraitSafeFraming = {
+      isPortrait: false,
+      aspect: Number(aspect.toFixed(4)),
+      topReserve: 0,
+      bottomReserve: 0,
+      dioramaCenterY: Number(cameraTarget.y.toFixed(4)),
+      dioramaHalfW: Number(dioramaHalfW.toFixed(4)),
+      dioramaHalfH: Number(halfHeight.toFixed(4)),
+      headTopScreenRatio: Number(((1.0 - headNdcY) * 0.5).toFixed(4)),
+    };
     return {
       centerX: cameraTarget.x,
       centerY: cameraTarget.y,
       halfWidth: dioramaHalfW,
       viewportHalfWidth: rawHalfW,
       halfHeight,
+      viewportHalfHeight: halfHeight,
       effectiveFov,
       aspect,
     };
@@ -227,10 +297,26 @@ export function mountWebHoloStage(
     renderer.setPixelRatio(resolveCappedDpr());
     renderer.setSize(viewportW, viewportH, false);
 
-    // Keep consistent vertical framing distance across both portrait & landscape viewports so tall headwear/ears and plinth always retain ~1-finger breathing margin
-    baseCameraPos.z = 11.4;
-    const panX = -cfg.characterOffsetX;
-    const panY = baseAnchorY - cfg.characterOffsetY;
+    const aspect = viewportW / Math.max(1, viewportH);
+    const isPortrait = aspect < 0.78;
+    // Gently pull back camera Z only on ultra-narrow (< 0.49, e.g. 9:20+) viewports so plinth & arms always fit cleanly
+    baseCameraPos.z = isPortrait && aspect < 0.49
+      ? Number((11.4 * Math.min(1.18, 0.49 / Math.max(0.38, aspect))).toFixed(3))
+      : 11.4;
+
+    const safeScale = THREE.MathUtils.clamp(cfg.characterScale || 1.12, 0.5, 3.2);
+    const effectiveFov = THREE.MathUtils.clamp(baseFovDeg / safeScale, 4.5, 36.0);
+    const rawHalfH = baseCameraPos.z * Math.tan(THREE.MathUtils.degToRad(effectiveFov * 0.5));
+
+    // In portrait mobile 8:16 (1:2), shift baseline anchor slightly downward into the usable safe zone
+    // below `.stage-top-hud` so tall character heads/ears/crowns NEVER collide with top floating tags at default height 0!
+    const topRes = isPortrait ? THREE.MathUtils.clamp((cfg.safeTopRatio || 0.115) + 0.018, 0.105, 0.26) : 0;
+    const botRes = isPortrait ? THREE.MathUtils.clamp((cfg.safeBottomRatio || 0.07) + 0.014, 0.055, 0.20) : 0;
+    const portraitAnchorShift = isPortrait ? (topRes - botRes) * rawHalfH + 0.06 : 0;
+
+    const userOffsetY = THREE.MathUtils.clamp(Number(cfg.characterOffsetY) || 0, -0.65, 0.75);
+    const panX = -(Number(cfg.characterOffsetX) || 0);
+    const panY = baseCenterY + portraitAnchorShift - userOffsetY;
     baseCameraPos.x = panX;
     baseCameraPos.y = panY;
     cameraTarget.x = panX;
@@ -246,6 +332,7 @@ export function mountWebHoloStage(
     camera.updateProjectionMatrix();
 
     stageEffects.setCameraZ(baseCameraPos.z);
+    stageEffects.setCameraY(baseCameraPos.y);
     stageEffects.syncStageFrame({
       centerX: frustum.centerX,
       centerY: frustum.centerY,
@@ -480,7 +567,8 @@ export function mountWebHoloStage(
     triggerRandomShowcase: () => animController.triggerRandomShowcase(),
     setPointerGaze: (clientX, clientY, vw, vh, source = 'mouse') => {
       const headXRatio = THREE.MathUtils.clamp(0.5 + (cfg.characterOffsetX || 0) * 0.24, 0.15, 0.85);
-      const headYRatio = THREE.MathUtils.clamp(0.36 - (cfg.characterOffsetY || 0) * 0.22, 0.15, 0.78);
+      const baseHeadY = lastPortraitSafeFraming.isPortrait ? 0.34 : 0.29;
+      const headYRatio = THREE.MathUtils.clamp(baseHeadY - (cfg.characterOffsetY || 0) * 0.24, 0.12, 0.82);
       animController.setPointerGaze(clientX, clientY, vw, vh, source, headXRatio, headYRatio);
     },
     clearPointerGaze: () => {
@@ -521,8 +609,19 @@ export function mountWebHoloStage(
       }
     },
     applyConfig: (patch: Partial<WebHoloStageConfig>) => {
+      const onlySafeInsets =
+        Object.keys(patch).length > 0 &&
+        Object.keys(patch).every((k) => k === 'safeTopRatio' || k === 'safeBottomRatio');
       Object.assign(cfg, patch);
+      cfg.characterOffsetY = THREE.MathUtils.clamp(Number(cfg.characterOffsetY) || 0, -0.65, 0.75);
+      cfg.safeTopRatio = THREE.MathUtils.clamp(Number(cfg.safeTopRatio) || 0.115, 0.0, 0.32);
+      cfg.safeBottomRatio = THREE.MathUtils.clamp(Number(cfg.safeBottomRatio) || 0.07, 0.0, 0.25);
       cfg.walkDelaySec = THREE.MathUtils.clamp(Number(cfg.walkDelaySec) || 0.75, 0.25, 5.0);
+
+      if (onlySafeInsets) {
+        syncCameraAndResize();
+        return;
+      }
       stageEffects.setCharacterVisible(cfg.characterVisible);
       stageEffects.setSpectrumEnabled(cfg.spectrumEnabled);
       stageEffects.setDioramaEnabled(cfg.dioramaEnabled);
@@ -585,6 +684,10 @@ export function mountWebHoloStage(
         lightingPreset: cfg.lightingPreset,
         shadingMode: cfg.shadingMode,
         characterScale: cfg.characterScale,
+        characterOffsetY: cfg.characterOffsetY,
+        cameraY: Number(baseCameraPos.y.toFixed(4)),
+        cameraZ: Number(baseCameraPos.z.toFixed(4)),
+        portraitSafeFraming: { ...lastPortraitSafeFraming },
         nearPlane: camera.near,
         farPlane: camera.far,
         motion,

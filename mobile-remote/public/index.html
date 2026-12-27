@@ -11,7 +11,7 @@
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <title>AGY 3D Holo Stage · 全息伴侣与多端智能中枢</title>
-  <link rel="stylesheet" href="/styles.css?v=5.0" />
+  <link rel="stylesheet" href="/styles.css?v=5.1" />
 </head>
 <body>
   <!-- Custom Stage Background Layer (visible when backgroundMode is 'color' or 'image') -->
@@ -138,6 +138,7 @@
     <div id="qaMessages" class="qa-messages"></div>
 
     <div class="qa-composer">
+      <div id="qaSlashPopup" class="slash-cmd-popup hidden" role="listbox" aria-label="斜杠命令快捷提示"></div>
       <button id="qaVoiceBtn" class="qa-mic-btn" type="button" title="语音输入提问" aria-label="语音输入">
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
@@ -149,7 +150,7 @@
         id="qaInput"
         class="qa-input"
         type="text"
-        placeholder="直接向她提问或按麦克风说话 (回车发送)…"
+        placeholder="输入 / 触发技能命令，或直接向她提问 (回车发送)…"
         enterkeyhint="send"
         autocomplete="off"
       />
@@ -220,6 +221,7 @@
 
         <!-- Direct In-Session Voice & Text Reply Bar -->
         <div class="in-session-reply-bar">
+          <div id="sessionSlashPopup" class="slash-cmd-popup hidden" role="listbox" aria-label="斜杠命令快捷提示"></div>
           <button id="sessionVoiceBtn" class="qa-mic-btn" type="button" title="语音输入追问">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
@@ -230,7 +232,7 @@
           <textarea
             id="sessionReplyInput"
             rows="1"
-            placeholder="在此会话内继续语音或打字追问 (Enter / Ctrl+Enter 发送)…"
+            placeholder="输入 / 触发技能命令，或继续语音/打字追问 (Enter 发送)…"
             enterkeyhint="send"
           ></textarea>
           <button id="sessionReplySendBtn" class="qa-send-btn" type="button">发回会话</button>
@@ -333,6 +335,14 @@
           <label for="prefBrightnessRange">☀️ 舞台曝光亮度: <strong id="prefBrightnessVal">0.76</strong></label>
           <input id="prefBrightnessRange" type="range" min="0.45" max="1.25" step="0.02" value="0.76" />
         </div>
+      </div>
+
+      <div class="setting-field" style="margin-top:10px;">
+        <div class="setting-label-row">
+          <label for="prefOffsetYRange">↕️ 角色上下高度: <strong id="prefOffsetYVal">0.00</strong> <span class="muted-mini">(下移 ← → 上移)</span></label>
+          <button id="prefOffsetYResetBtn" class="pill-btn-sm btn-xs-reset" type="button" title="重置角色高度为默认 0.00">重置高度</button>
+        </div>
+        <input id="prefOffsetYRange" type="range" min="-0.65" max="0.75" step="0.02" value="0.00" />
       </div>
 
       <div class="setting-field" style="margin-top:10px;">
@@ -468,6 +478,6 @@
   <!-- 60-FPS Pointer & Mobile Fingertip Particle Trail Overlay Canvas -->
   <canvas id="webCursorTrailCanvas" class="cursor-trail-canvas" aria-hidden="true"></canvas>
 
-  <script type="module" src="/app.js?v=5.0"></script>
+  <script type="module" src="/app.js?v=5.1"></script>
 </body>
 </html>

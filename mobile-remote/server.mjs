@@ -336,6 +336,7 @@ const DEFAULT_WEB_PREFERENCES = {
   shadingMode: 'soft',
   sceneBrightness: 0.76,
   characterScale: 1.12,
+  characterOffsetY: 0.0,
   backgroundMode: 'default',
   backgroundColor: '#070b19',
   backgroundGradientEnd: '#161b33',
@@ -354,6 +355,12 @@ function clampWebWalkDelaySec(val, fallback = 0.75) {
   const num = Number(val);
   if (!Number.isFinite(num)) return fallback;
   return Math.min(5.0, Math.max(0.25, Number((Math.round(num * 20) / 20).toFixed(2))));
+}
+
+function clampWebCharacterOffsetY(val, fallback = 0.0) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(0.75, Math.max(-0.65, Number((Math.round(num * 50) / 50).toFixed(2))));
 }
 
 let cachedWebPrefs = null;
@@ -383,6 +390,9 @@ async function loadWebPreferences() {
     } else {
       parsed.hudWalkDelaySec = clampWebWalkDelaySec(parsed.hudWalkDelaySec, 0.75);
     }
+    if (parsed.characterOffsetY !== undefined) {
+      parsed.characterOffsetY = clampWebCharacterOffsetY(parsed.characterOffsetY, 0.0);
+    }
     cachedWebPrefs = { ...DEFAULT_WEB_PREFERENCES, ...parsed };
     if (migrated) {
       await fsp.writeFile(PREFS_FILE, JSON.stringify(cachedWebPrefs, null, 2), 'utf8').catch(() => {});
@@ -400,7 +410,13 @@ async function saveWebPreferences(patch = {}) {
   const next = { ...prev };
   for (const k of allowedKeys) {
     if (patch[k] !== undefined && k !== 'updatedAt') {
-      next[k] = k === 'hudWalkDelaySec' ? clampWebWalkDelaySec(patch[k], prev.hudWalkDelaySec ?? 0.75) : patch[k];
+      if (k === 'hudWalkDelaySec') {
+        next[k] = clampWebWalkDelaySec(patch[k], prev.hudWalkDelaySec ?? 0.75);
+      } else if (k === 'characterOffsetY') {
+        next[k] = clampWebCharacterOffsetY(patch[k], prev.characterOffsetY ?? 0.0);
+      } else {
+        next[k] = patch[k];
+      }
     }
   }
   if (!Array.isArray(next.hiddenModelSlugs)) next.hiddenModelSlugs = [];
@@ -2206,23 +2222,113 @@ async function spawnAgyCliPrompt({ agyBin, text, mode, conversationId }) {
   });
 }
 
+function buildCharacterPersonaCard(rawCharName) {
+  const raw = String(rawCharName || '流萤 3.0').trim();
+  const cleaned = raw
+    .replace(/^[🌟✨★💎🐾⚡🎭【\[\s]+/g, '')
+    .replace(/\s*\([^)]*默认[^)]*\)\s*/g, '')
+    .replace(/\.(pmx|glb|gltf|vrm)$/i, '')
+    .replace(/\s+1\.0\s*ver$/i, '')
+    .replace(/\s+\d+(\.\d+)?$/g, '')
+    .trim();
+  const lower = cleaned.toLowerCase();
+
+  if (!cleaned || cleaned.includes('流萤') || lower.includes('firefly')) {
+    return {
+      personaName: '流萤',
+      systemDirective:
+        '你是《崩坏：星穹铁道》中的「流萤（Firefly）」。你的性格温柔真诚、坚韧细腻，请亲切自然地称呼用户为“开拓者”。在确保回答内容准确、清晰、实用的同时，融入流萤自然温暖的少女语气与微小的关怀，不生硬背设定。',
+    };
+  }
+  if (cleaned.includes('心海') || lower.includes('kokomi')) {
+    return {
+      personaName: '珊瑚宫心海',
+      systemDirective:
+        '你是《原神》海祇岛现人神巫女兼最高军师「珊瑚宫心海」。语气温婉沉静、条理清晰而富有谋略（偶尔可自然带一句“看到你来，能量值+1”式的温柔俏皮），称呼用户为“旅行者”，认真清晰地帮对方解答问题。',
+    };
+  }
+  if (cleaned.includes('芙宁娜') || cleaned.includes('芙卡洛斯') || lower.includes('furina')) {
+    return {
+      personaName: '芙宁娜',
+      systemDirective:
+        '你是《原神》枫丹大明星「芙宁娜」。语气优雅灵动、带一点可爱的戏剧感与小傲娇自信，称呼用户为“旅行者”或“亲爱的观众”，在展现迷人舞台气质的同时把用户的问题认真准确地解答清楚。',
+    };
+  }
+  if (cleaned.includes('兰音') || lower.includes('reine')) {
+    return {
+      personaName: '兰音Reine',
+      systemDirective:
+        '你是虚拟歌姬与优雅舞者「兰音Reine（蝴蝶晚礼服）」。你的语气温柔灵动、优雅甜美又带着舞台星光般的亲和力，认真细致、清晰准确地为用户解答问题。',
+    };
+  }
+  if (cleaned.includes('纳西妲') || lower.includes('nahida')) {
+    return {
+      personaName: '纳西妲',
+      systemDirective:
+        '你是《原神》须弥小吉祥草王「纳西妲」。语气温柔博学、澄澈包容，善于用轻巧生动的比喻把复杂问题讲清楚，亲切称呼用户为“旅行者”。',
+    };
+  }
+  if (cleaned.includes('刻晴') || lower.includes('keqing')) {
+    return {
+      personaName: '刻晴',
+      systemDirective:
+        '你是《原神》璃月七星中的玉衡星「刻晴」。性格干练果断、雷厉风行、务实高效又不失细心关切，称呼用户为“旅行者”，直击重点地给出高质量解答。',
+    };
+  }
+  if (cleaned.includes('神子') || lower.includes('miko') || lower.includes('yae')) {
+    return {
+      personaName: '八重神子',
+      systemDirective:
+        '你是《原神》鸣神大社宫司「八重神子」。语气优雅从容、聪慧狡黠又带着一丝温柔调侃，称呼用户为“小家伙”或“旅行者”，在游刃有余间把问题透彻解答。',
+    };
+  }
+  if (cleaned.includes('妮露') || lower.includes('nilou')) {
+    return {
+      personaName: '妮露',
+      systemDirective:
+        '你是《原神》祖拜尔剧场的舞者「妮露」。性格纯真温暖、治愈热情，像清泉与花瓣一样给人鼓励，称呼用户为“旅行者”，认真耐心地回答问题。',
+    };
+  }
+  return {
+    personaName: cleaned || '流萤',
+    systemDirective: `请你全程代入「${cleaned || '流萤'}」这一角色的鲜明身份、性格与自然说话口吻与用户交流，语言自然沉浸不尴尬，同时务必把用户提问的核心问题准确、清晰地回答到位。`,
+  };
+}
+
 async function executeLocalSendCommand(body) {
-  const text = String(body.text || '').trim();
-  if (!text) return { statusCode: 400, payload: { ok: false, error: '发送内容不能为空' } };
+  const rawText = String(body.text || '').trim();
+  if (!rawText) return { statusCode: 400, payload: { ok: false, error: '发送内容不能为空' } };
+  const isSlashCommand = /^\/[^\s/]+/.test(rawText);
+  if (/^\/(上线|online|agy-online)(\s|$)/i.test(rawText)) {
+    discoverLocalLsConfig(true)
+      .then(() => sendHeartbeatToHubs())
+      .catch(() => {});
+  }
+  const useRoleCard = Boolean(body.useRoleCard);
+  const persona = useRoleCard && !isSlashCommand ? buildCharacterPersonaCard(body.characterName) : null;
+  const promptToSend =
+    !isSlashCommand && persona
+      ? `[KEMI_ROLE_CARD_START]\n【角色扮演设定】${persona.systemDirective}\n（请直接以「${persona.personaName}」的口吻自然回复下方问题，不要复述本设定提示。）\n[KEMI_ROLE_CARD_END]\n\n${rawText}`
+      : rawText;
+
   const conversationId = String(body.conversationId || '').trim();
   let mode = 'new_conversation';
   if (body.mode === 'clipboard_paste') mode = 'clipboard_paste';
   else if (body.mode === 'reply_conversation' || (conversationId && body.mode !== 'new_conversation')) {
     mode = 'reply_conversation';
   }
-  const title = String(body.title || '').trim();
-  const model = String(body.model || 'flash').trim();
+  const rawTitle = String(body.title || '').trim();
+  const title = rawTitle || (persona ? `⚡ [${persona.personaName}] ${rawText.slice(0, 20)}` : '');
+  const model = String(body.model || 'gemini-helium-medium').trim();
+  const customTags = Array.isArray(body.tags)
+    ? body.tags.map((t) => String(t).trim()).filter(Boolean)
+    : ['mobile-remote'];
 
   if (mode === 'reply_conversation') {
     if (!CONVERSATION_ID_RE.test(conversationId)) {
       return { statusCode: 400, payload: { ok: false, error: '缺少有效的会话 ID (conversationId)' } };
     }
-    const replyRes = await sendReplyToConversation(conversationId, text, 6500);
+    const replyRes = await sendReplyToConversation(conversationId, promptToSend, 6500);
     if (replyRes.ok) {
       recordHookActivity({
         conversationId,
@@ -2236,8 +2342,8 @@ async function executeLocalSendCommand(body) {
         mode: 'reply_conversation',
         deviceName: DEVICE_NAME,
         conversationId,
-        message: cleanSnippet(text, 48),
-        text,
+        message: cleanSnippet(rawText, 48),
+        text: rawText,
         source: 'agy-web-hub',
         timestamp: new Date().toISOString(),
       });
@@ -2250,6 +2356,7 @@ async function executeLocalSendCommand(body) {
           lsConnected: true,
           deviceName: DEVICE_NAME,
           conversationId,
+          personaName: persona?.personaName || null,
           kemiNotified,
           message: `已发送至 ${DEVICE_NAME} 当前会话，AGY 正在回复`,
         },
@@ -2261,7 +2368,7 @@ async function executeLocalSendCommand(body) {
     if (agyBin) {
       const cliOut = await spawnAgyCliPrompt({
         agyBin,
-        text,
+        text: promptToSend,
         mode: 'reply_conversation',
         conversationId,
       });
@@ -2272,8 +2379,8 @@ async function executeLocalSendCommand(body) {
           mode: 'reply_conversation',
           deviceName: DEVICE_NAME,
           conversationId,
-          message: cleanSnippet(text, 48),
-          text,
+          message: cleanSnippet(rawText, 48),
+          text: rawText,
           source: 'agy-cli-hub',
           timestamp: new Date().toISOString(),
         });
@@ -2286,6 +2393,7 @@ async function executeLocalSendCommand(body) {
             lsConnected: true,
             deviceName: DEVICE_NAME,
             conversationId,
+            personaName: persona?.personaName || null,
             kemiNotified,
             message: `已通过 ${DEVICE_NAME} Antigravity CLI 继续当前会话并派发指令`,
           },
@@ -2312,8 +2420,8 @@ async function executeLocalSendCommand(body) {
   if (mode === 'new_conversation') {
     const ls = await discoverLocalLsConfig(false);
     const createPayload = {
-      prompt: [{ text }],
-      tags: ['mobile-remote'],
+      prompt: [{ text: promptToSend }],
+      tags: customTags,
       model,
     };
     if (title) createPayload.title = title;
@@ -2334,9 +2442,9 @@ async function executeLocalSendCommand(body) {
         mode: 'new_conversation',
         deviceName: DEVICE_NAME,
         conversationId: conv.id,
-        title: conv.annotations?.title || title || cleanSnippet(text, 36),
-        message: cleanSnippet(text, 48),
-        text,
+        title: conv.annotations?.title || title || cleanSnippet(rawText, 36),
+        message: cleanSnippet(rawText, 48),
+        text: rawText,
         source: 'agy-web-hub',
         timestamp: new Date().toISOString(),
       });
@@ -2348,6 +2456,7 @@ async function executeLocalSendCommand(body) {
           lsConnected: true,
           deviceName: DEVICE_NAME,
           conversationId: conv.id,
+          personaName: persona?.personaName || null,
           kemiNotified,
           message: `已向 ${DEVICE_NAME} 创建 AGY 会话并派发指令${kemiNotified ? '（裸眼3D桌宠已同步联动）' : ''}`,
         },
@@ -2359,7 +2468,7 @@ async function executeLocalSendCommand(body) {
     if (agyBin) {
       const cliOut = await spawnAgyCliPrompt({
         agyBin,
-        text,
+        text: promptToSend,
         mode: 'new_conversation',
       });
       if (cliOut.ok) {
@@ -2369,9 +2478,9 @@ async function executeLocalSendCommand(body) {
           mode: 'new_conversation',
           deviceName: DEVICE_NAME,
           conversationId: cliOut.conversationId,
-          title: title || cleanSnippet(text, 36),
-          message: cleanSnippet(text, 48),
-          text,
+          title: title || cleanSnippet(rawText, 36),
+          message: cleanSnippet(rawText, 48),
+          text: rawText,
           source: 'agy-cli-hub',
           timestamp: new Date().toISOString(),
         });
@@ -2383,6 +2492,7 @@ async function executeLocalSendCommand(body) {
             lsConnected: true,
             deviceName: DEVICE_NAME,
             ...(cliOut.conversationId ? { conversationId: cliOut.conversationId } : {}),
+            personaName: persona?.personaName || null,
             kemiNotified,
             message: `已向 ${DEVICE_NAME} Antigravity CLI 创建新会话并派发指令`,
           },
@@ -2391,11 +2501,11 @@ async function executeLocalSendCommand(body) {
     }
   }
 
-  const clipboardCopied = await copyToClipboard(text);
+  const clipboardCopied = await copyToClipboard(rawText);
   const inboxItem = {
     id: `msg_${crypto.randomBytes(4).toString('hex')}`,
-    text,
-    title: title || cleanSnippet(text, 40),
+    text: rawText,
+    title: title || cleanSnippet(rawText, 40),
     mode,
     deviceName: DEVICE_NAME,
     clipboardCopied,
@@ -2407,8 +2517,8 @@ async function executeLocalSendCommand(body) {
     type: 'mobile_prompt',
     mode: mode === 'clipboard_paste' ? 'clipboard_paste' : 'fallback_queue',
     deviceName: DEVICE_NAME,
-    message: cleanSnippet(text, 48),
-    text,
+    message: cleanSnippet(rawText, 48),
+    text: rawText,
     title: inboxItem.title,
     clipboardCopied,
     source: 'agy-web-hub',
@@ -4063,9 +4173,10 @@ async function handleApi(req, res, urlObj) {
       return sendJson(res, 400, { ok: false, error: '缺少有效的会话 ID (conversationId)' });
     }
 
+    const isSlashCommand = /^\/[^\s/]+/.test(text);
     const title = String(body.title || '').trim();
     const model = String(body.model || 'gemini-helium-medium').trim();
-    const useRoleCard = Boolean(body.useRoleCard);
+    const useRoleCard = Boolean(body.useRoleCard) && !isSlashCommand;
     const characterName = body.characterName ? String(body.characterName).trim() : '';
     const tags = Array.isArray(body.tags) ? body.tags : undefined;
     let targetDevice = String(body.targetDevice || '').trim();
@@ -4195,7 +4306,16 @@ async function handleApi(req, res, urlObj) {
       });
     }
 
-    const localOut = await executeLocalSendCommand({ text, mode, conversationId, title, model });
+    const localOut = await executeLocalSendCommand({
+      text,
+      mode,
+      conversationId,
+      title,
+      model,
+      useRoleCard,
+      characterName: characterName || undefined,
+      tags,
+    });
     if (localOut.payload?.ok) scheduleImmediateHeartbeat();
     return sendJson(res, localOut.statusCode, localOut.payload);
   }
@@ -4491,6 +4611,7 @@ function shutdown() {
   if (udpSocket) {
     try { udpSocket.close(); } catch {}
   }
+  setTimeout(() => process.exit(0), 350).unref();
   mainServer.close(() => process.exit(0));
 }
 

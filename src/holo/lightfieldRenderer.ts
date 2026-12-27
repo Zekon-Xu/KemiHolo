@@ -340,6 +340,10 @@ export class LightfieldRenderer {
     }
   }
 
+  public getCameraZ(): number {
+    return this.baseCameraPos.z;
+  }
+
   /**
    * Returns exact world-space frustum center & half-extents at z = 0 so the 3-plane 3D showcase box
    * aligns cleanly with the physical screen edges at any zoom (characterScale) and pan (offsetX/Y).

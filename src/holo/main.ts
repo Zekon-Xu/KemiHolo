@@ -499,6 +499,7 @@ function bootstrapHoloRenderer(): void {
   const qaMessagesEl = document.getElementById('quick-ask-messages');
   const qaVoiceBtnEl = document.getElementById('qa-voice-btn') as HTMLButtonElement | null;
   const qaInputEl = document.getElementById('quick-ask-input') as HTMLInputElement | null;
+  const qaSlashPopupEl = document.getElementById('quick-ask-slash-popup') as HTMLElement | null;
   const qaSendBtnEl = document.getElementById('quick-ask-send') as HTMLButtonElement | null;
   const qaNewBtnEl = document.getElementById('qa-btn-new');
   const qaCloseBtnEl = document.getElementById('qa-btn-close');
@@ -515,6 +516,7 @@ function bootstrapHoloRenderer(): void {
   const hudSessionLivebarEl = document.getElementById('hud-session-livebar');
   const hudSessionVoiceBtnEl = document.getElementById('hud-session-voice-btn') as HTMLButtonElement | null;
   const hudSessionInputEl = document.getElementById('hud-session-input') as HTMLInputElement | null;
+  const hudSessionSlashPopupEl = document.getElementById('hud-session-slash-popup') as HTMLElement | null;
   const hudSessionSendBtnEl = document.getElementById('hud-session-send') as HTMLButtonElement | null;
   const agyHudRefreshBtnEl = document.getElementById('agy-hud-refresh');
   const agyHudCloseBtnEl = document.getElementById('agy-hud-close');
@@ -1154,6 +1156,139 @@ function bootstrapHoloRenderer(): void {
   // Initialize updated Win11 voice button tooltips immediately
   syncVoiceButtonsUI();
 
+  // --- Lightweight Slash Command (`/命令`) Quick-Hint & Autocomplete Popup ---
+  const SLASH_COMMAND_HINTS: ReadonlyArray<{ cmd: string; desc: string }> = [
+    { cmd: '/上线', desc: '刷新 AGY 连接并注册多端全息中枢' },
+    { cmd: '/compact', desc: '压缩当前会话上下文，释放窗口空间' },
+    { cmd: '/plan', desc: '先制定清晰方案再动手执行' },
+    { cmd: '/goal', desc: '围绕目标自主推进与端到端验证' },
+    { cmd: '/boost', desc: '深度强化分析与高质量实现' },
+    { cmd: '/teamwork', desc: '多子智能体分工协作并行执行' },
+    { cmd: '/grill-me', desc: '深度追问澄清需求边界与细节' },
+    { cmd: '/learn', desc: '归纳提炼当前项目经验或新技能' },
+    { cmd: '/automation', desc: '创建或诊断定时后台自动化任务' },
+    { cmd: '/plugin', desc: '管理与配置 Antigravity 插件' },
+    { cmd: '/theme', desc: '切换或定制界面主题风格' },
+  ];
+
+  function bindSlashCommandAutocomplete(
+    inputEl: HTMLInputElement | null,
+    popupEl: HTMLElement | null
+  ): { close: () => void } {
+    if (!inputEl || !popupEl) return { close: () => {} };
+    let filtered: Array<{ cmd: string; desc: string }> = [];
+    let activeIdx = 0;
+    let arrowSelected = false;
+
+    const close = () => {
+      filtered = [];
+      activeIdx = 0;
+      arrowSelected = false;
+      popupEl.classList.remove('open');
+      popupEl.innerHTML = '';
+    };
+
+    const applyCmd = (cmd: string) => {
+      inputEl.value = `${cmd} `;
+      close();
+      focusInputCaretAtEnd(inputEl);
+      inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+
+    const render = () => {
+      const raw = inputEl.value;
+      const trimmedLeft = raw.replace(/^\s+/, '');
+      if (!trimmedLeft.startsWith('/') || /\s/.test(trimmedLeft)) {
+        close();
+        return;
+      }
+      const q = trimmedLeft.toLowerCase();
+      filtered = SLASH_COMMAND_HINTS.filter((item) => item.cmd.toLowerCase().startsWith(q));
+      if (filtered.length === 0) {
+        close();
+        return;
+      }
+      if (activeIdx >= filtered.length) activeIdx = 0;
+      popupEl.innerHTML =
+        `<div class="slash-cmd-header">⚡ Antigravity 斜杠技能命令（点击填入，任意 /命令 均直通触发）</div>` +
+        filtered
+          .map(
+            (item, idx) =>
+              `<button type="button" class="slash-cmd-item ${idx === activeIdx ? 'active' : ''}" data-slash-cmd="${escapeHtml(item.cmd)}" role="option" aria-selected="${idx === activeIdx ? 'true' : 'false'}">` +
+              `<span class="slash-cmd-token">${escapeHtml(item.cmd)}</span>` +
+              `<span class="slash-cmd-desc">${escapeHtml(item.desc)}</span>` +
+              `</button>`
+          )
+          .join('');
+      popupEl.classList.add('open');
+    };
+
+    inputEl.addEventListener('input', () => {
+      arrowSelected = false;
+      render();
+    });
+
+    inputEl.addEventListener('focus', () => {
+      render();
+    });
+
+    // Capture keydown BEFORE the Send Enter listener so Arrow/Tab/Escape work cleanly
+    inputEl.addEventListener(
+      'keydown',
+      (e) => {
+        if (!popupEl.classList.contains('open') || filtered.length === 0) return;
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          activeIdx = (activeIdx + 1) % filtered.length;
+          arrowSelected = true;
+          render();
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          activeIdx = (activeIdx - 1 + filtered.length) % filtered.length;
+          arrowSelected = true;
+          render();
+        } else if (e.key === 'Tab') {
+          e.preventDefault();
+          applyCmd(filtered[activeIdx].cmd);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          close();
+        } else if (e.key === 'Enter' && !e.shiftKey) {
+          const val = inputEl.value.trim();
+          if (val === '/' || arrowSelected) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            applyCmd(filtered[activeIdx].cmd);
+          } else {
+            close();
+          }
+        }
+      },
+      true
+    );
+
+    popupEl.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const btn = (e.target as HTMLElement | null)?.closest('[data-slash-cmd]') as HTMLElement | null;
+      const cmd = btn?.getAttribute('data-slash-cmd');
+      if (cmd) applyCmd(cmd);
+    });
+
+    window.addEventListener('pointerdown', (e) => {
+      const t = e.target as Node | null;
+      if (popupEl.classList.contains('open') && t && !popupEl.contains(t) && t !== inputEl) {
+        close();
+      }
+    });
+
+    return { close };
+  }
+
+  const qaSlashHelper = bindSlashCommandAutocomplete(qaInputEl, qaSlashPopupEl);
+  const hudSlashHelper = bindSlashCommandAutocomplete(hudSessionInputEl, hudSessionSlashPopupEl);
+
   // --- Left-Click Firefly Live AGY Status HUD (Gemini Quotas & Active Conversations + In-Session Chat) ---
   interface ActiveHudSessionState {
     id: string;
@@ -1485,6 +1620,7 @@ function bootstrapHoloRenderer(): void {
     const text = (overrideText !== undefined ? overrideText : hudSessionInputEl?.value ?? '').trim();
     if (!text) return false;
     clearVoiceListeningHighlight('session');
+    hudSlashHelper.close();
     if (hudSessionInputEl && overrideText === undefined) {
       hudSessionInputEl.value = '';
     }
@@ -2166,6 +2302,7 @@ function bootstrapHoloRenderer(): void {
     const text = (rawText !== undefined ? rawText : qaInputEl?.value ?? '').trim();
     if (!text || quickAskBusy) return;
     clearVoiceListeningHighlight('quick-ask');
+    qaSlashHelper.close();
     if (qaInputEl && rawText === undefined) {
       qaInputEl.value = '';
     }
@@ -3281,6 +3418,7 @@ function bootstrapHoloRenderer(): void {
       activeAvatar.mixer.update(dt);
     }
 
+    stageEffects.setCameraZ(lfRenderer.getCameraZ());
     stageEffects.syncStageFrame(lfRenderer.getStageFrustumAtZero());
 
     // Advance 128-bar Hi-Fi 8192-FFT Log-Frequency Laser Spectrum (strictly 100% real audio, 0 fake waves!)

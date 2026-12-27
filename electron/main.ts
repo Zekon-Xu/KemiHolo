@@ -1321,9 +1321,10 @@ function readConversationMessagesFromBrain(conversationId: string): QuickAskMess
 
 async function handleQuickAskSend(payload: QuickAskSendPayload): Promise<QuickAskStateResponse> {
   const rawText = String(payload?.text || '').trim();
+  const isSlashCommand = /^\/[^\s/]+/.test(rawText);
   const model = normalizeQuickAskModelId(payload?.model);
   const useRoleCard = Boolean(payload?.useRoleCard);
-  const persona = useRoleCard ? buildCharacterPersonaCard(payload?.characterName) : null;
+  const persona = useRoleCard && !isSlashCommand ? buildCharacterPersonaCard(payload?.characterName) : null;
 
   if (!rawText) {
     return {
@@ -1338,9 +1339,14 @@ async function handleQuickAskSend(payload: QuickAskSendPayload): Promise<QuickAs
     };
   }
 
-  const promptToSend = persona
-    ? `[KEMI_ROLE_CARD_START]\n【角色扮演设定】${persona.systemDirective}\n（请直接以「${persona.personaName}」的口吻自然回复下方问题，不要复述本设定提示。）\n[KEMI_ROLE_CARD_END]\n\n${rawText}`
-    : rawText;
+  if (/^\/(上线|online|agy-online)(\s|$)/i.test(rawText)) {
+    triggerLocalAgyGoOnlineBackground();
+  }
+
+  const promptToSend =
+    !isSlashCommand && persona
+      ? `[KEMI_ROLE_CARD_START]\n【角色扮演设定】${persona.systemDirective}\n（请直接以「${persona.personaName}」的口吻自然回复下方问题，不要复述本设定提示。）\n[KEMI_ROLE_CARD_END]\n\n${rawText}`
+      : rawText;
 
   const ls = await discoverAntigravityLs();
   if (!ls) {
@@ -1943,6 +1949,9 @@ async function handleAgySessionReply(
   }
 
   if (isLocal) {
+    if (/^\/(上线|online|agy-online)(\s|$)/i.test(rawText)) {
+      triggerLocalAgyGoOnlineBackground();
+    }
     const ls = await discoverAntigravityLs();
     if (!ls) {
       return {
