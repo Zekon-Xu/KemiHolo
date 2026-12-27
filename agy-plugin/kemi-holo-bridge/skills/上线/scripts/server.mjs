@@ -144,14 +144,43 @@ const NODE_UID =
 
 const APP_DATA_DIR =
   process.env.ANTIGRAVITY_APP_DATA_DIR || path.join(os.homedir(), '.gemini', 'antigravity');
+const CLI_APP_DATA_DIR =
+  process.env.ANTIGRAVITY_CLI_APP_DATA_DIR || path.join(os.homedir(), '.gemini', 'antigravity-cli');
 const BRAIN_DIR = path.resolve(process.env.BRAIN_DIR || path.join(APP_DATA_DIR, 'brain'));
 const DAEMON_DIR = path.resolve(path.join(APP_DATA_DIR, 'daemon'));
+const DAEMON_DIRS = Array.from(
+  new Set([DAEMON_DIR, path.resolve(path.join(CLI_APP_DATA_DIR, 'daemon'))])
+);
+const ARCHIVED_SIDECAR_FILE = path.join(DATA_DIR, 'archived-sessions.json');
+const DELETED_SIDECAR_FILE = path.join(DATA_DIR, 'deleted-sessions.json');
+
+function loadIdSetSync(filePath) {
+  try {
+    if (fs.existsSync(filePath)) {
+      const arr = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (Array.isArray(arr)) return new Set(arr.map((x) => String(x)));
+    }
+  } catch {}
+  return new Set();
+}
+
+function saveIdSetSync(filePath, idSet) {
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const list = Array.from(idSet).slice(-500);
+    fs.writeFileSync(filePath, JSON.stringify(list, null, 2), 'utf8');
+  } catch {}
+}
+
+const localArchivedFallbackSet = loadIdSetSync(ARCHIVED_SIDECAR_FILE);
+const localDeletedSet = loadIdSetSync(DELETED_SIDECAR_FILE);
 
 const CONVERSATION_ID_RE = /^[0-9a-f-]{36}$/i;
 const HOOK_TTL_MS = 10 * 60 * 1000;
 
 // Live granular AGY hook activity per conversationId + latest global state
 const conversationHookMap = new Map();
+const mainTurnDelegatedMap = new Map();
 let latestGlobalHook = null;
 
 // Queued command execution results to report back to Remote Hub on next heartbeat
@@ -540,24 +569,33 @@ async function discoverLocalLsConfig(forceRefresh = false) {
   }
 
   try {
-    const files = await fsp.readdir(DAEMON_DIR);
     const hubFiles = [];
-    for (const f of files) {
-      if (!f.startsWith('hub_') || !f.endsWith('.json')) continue;
-      const fp = path.join(DAEMON_DIR, f);
+    for (const dDir of DAEMON_DIRS) {
+      let files = [];
       try {
-        const st = await fsp.stat(fp);
-        hubFiles.push({ fp, mtimeMs: st.mtimeMs });
-      } catch {}
+        files = await fsp.readdir(dDir);
+      } catch {
+        continue;
+      }
+      for (const f of files) {
+        if (!f.endsWith('.json')) continue;
+        if (!f.startsWith('hub_') && f !== 'cli-server.json') continue;
+        const fp = path.join(dDir, f);
+        try {
+          const st = await fsp.stat(fp);
+          hubFiles.push({ fp, mtimeMs: st.mtimeMs, isCli: f === 'cli-server.json' });
+        } catch {}
+      }
     }
     hubFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-    for (const item of hubFiles.slice(0, 8)) {
+    for (const item of hubFiles.slice(0, 10)) {
       try {
         const info = JSON.parse(await fsp.readFile(item.fp, 'utf8'));
-        if (!info.httpPort || !info.csrfToken) continue;
+        const lsPort = Number(info.httpPort || info.port) || 0;
+        if (!lsPort || !info.csrfToken) continue;
         if (info.pid && !isPidAlive(info.pid)) continue;
-        const candidateAddr = `127.0.0.1:${info.httpPort}`;
+        const candidateAddr = `127.0.0.1:${lsPort}`;
         if (await probeLsEndpoint(candidateAddr, info.csrfToken, 1000)) {
           cachedLsConfig = {
             available: true,
@@ -565,7 +603,7 @@ async function discoverLocalLsConfig(forceRefresh = false) {
             csrfToken: String(info.csrfToken),
             projectId,
             pid: Number(info.pid) || 0,
-            source: 'daemon_json',
+            source: item.isCli ? 'cli_daemon_json' : 'daemon_json',
           };
           cachedLsCheckedAt = now;
           return cachedLsConfig;
@@ -1066,6 +1104,7 @@ async function scanBrainSessions(limit = 25) {
     const dirs = [];
     for (const ent of entries) {
       if (!ent.isDirectory() || !isValidConversationId(ent.name)) continue;
+      if (localDeletedSet.has(ent.name)) continue;
       try {
         const tp = path.join(BRAIN_DIR, ent.name, '.system_generated', 'logs', 'transcript.jsonl');
         const st = await fsp.stat(tp);
@@ -1086,6 +1125,7 @@ async function scanBrainSessions(limit = 25) {
             runState: info.runState,
             updateTime: info.updateTime,
             createTime: info.createTime,
+            archived: localArchivedFallbackSet.has(d.id),
             pinned: false,
             starred: false,
             tags: info.isSystemOnly ? ['agent'] : [],
@@ -1104,6 +1144,33 @@ async function scanBrainSessions(limit = 25) {
   }
 }
 
+const SWARM_DAEMON_RE =
+  /swarm_monitor|swarm_narrator|You are this swarm's stall monitor|You are this swarm's narrator/;
+const swarmDaemonCache = new Map();
+
+function isSystemSwarmDaemonConversation(convId) {
+  if (!convId || !CONVERSATION_ID_RE.test(convId)) return false;
+  if (swarmDaemonCache.has(convId)) return swarmDaemonCache.get(convId);
+  const candidates = [
+    path.join(BRAIN_DIR, convId, '.system_generated', 'logs', 'transcript.jsonl'),
+    path.join(CLI_APP_DATA_DIR, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'),
+  ];
+  for (const fp of candidates) {
+    try {
+      if (!fs.existsSync(fp)) continue;
+      const fd = fs.openSync(fp, 'r');
+      const buf = Buffer.alloc(4096);
+      const bytesRead = fs.readSync(fd, buf, 0, 4096, 0);
+      fs.closeSync(fd);
+      if (bytesRead <= 0) continue;
+      const isDaemon = SWARM_DAEMON_RE.test(buf.subarray(0, bytesRead).toString('utf8'));
+      if (isDaemon || bytesRead >= 200) swarmDaemonCache.set(convId, isDaemon);
+      return isDaemon;
+    } catch {}
+  }
+  return false;
+}
+
 async function countRunningChildSubagents(rootId) {
   if (!rootId) return 0;
   try {
@@ -1116,7 +1183,13 @@ async function countRunningChildSubagents(rootId) {
     return childRes.data.conversations.filter((ch) => {
       const cid = String(ch?.id || '').trim();
       const tags = Array.isArray(ch?.metadata?.tags) ? ch.metadata.tags : [];
-      return cid && cid !== rootId && !tags.includes('kemi-quick-ask') && ch?.state?.runState === 'RUN_STATE_RUNNING';
+      return (
+        cid &&
+        cid !== rootId &&
+        !tags.includes('kemi-quick-ask') &&
+        ch?.state?.runState === 'RUN_STATE_RUNNING' &&
+        !isSystemSwarmDaemonConversation(cid)
+      );
     }).length;
   } catch {
     return 0;
@@ -1125,17 +1198,22 @@ async function countRunningChildSubagents(rootId) {
 
 async function getLocalSessions() {
   const lsRes = await callConversationService('ListConversations', {
-    pageSize: 30,
-    includeArchived: false,
+    pageSize: 60,
+    includeArchived: true,
   });
 
   if (lsRes.ok && Array.isArray(lsRes.data?.conversations)) {
+    const visibleConvs = lsRes.data.conversations.filter(
+      (conv) => conv?.id && !localDeletedSet.has(conv.id)
+    );
     const enriched = await Promise.all(
-      lsRes.data.conversations.map(async (conv, idx) => {
+      visibleConvs.map(async (conv, idx) => {
+        const isArchived = Boolean(conv.annotations?.archived);
         const isCandidateActive =
-          idx < 3 ||
-          conv.state?.runState === 'RUN_STATE_RUNNING' ||
-          conversationHookMap.has(conv.id);
+          !isArchived &&
+          (idx < 3 ||
+            conv.state?.runState === 'RUN_STATE_RUNNING' ||
+            conversationHookMap.has(conv.id));
         const [brainInfo, activeSubCount] = await Promise.all([
           inspectBrainConversation(conv.id, 14, 1500),
           isCandidateActive ? countRunningChildSubagents(conv.id) : Promise.resolve(0),
@@ -1151,6 +1229,7 @@ async function getLocalSessions() {
             id: conv.id,
             title,
             summary,
+            archived: isArchived,
             runState: activeSubCount > 0 ? 'RUN_STATE_RUNNING' : (conv.state?.runState || 'RUN_STATE_IDLE'),
             subagentCount: activeSubCount,
             updateTime:
@@ -1172,10 +1251,17 @@ async function getLocalSessions() {
           },
           brainInfo.inferredTool
         );
+        const isMainRunning = conv.state?.runState === 'RUN_STATE_RUNNING';
         if (activeSubCount > 0) {
-          const badge = `🐝 ${activeSubCount} 个子代理协作`;
           attached.subagentCount = activeSubCount;
-          if (!attached.liveActivity || attached.liveActivity.state !== 'waiting_input') {
+          // Subagent handoff: ONLY switch session badge to `subagents` when Main Session turn has parked (not actively thinking/working/waiting_input/error)
+          if (
+            !isMainRunning &&
+            (!attached.liveActivity ||
+              (attached.liveActivity.state !== 'waiting_input' &&
+                attached.liveActivity.state !== 'error'))
+          ) {
+            const badge = `🐝 ${activeSubCount} 个子代理协作`;
             attached.hookState = 'subagents';
             attached.activityBadge = badge;
             attached.liveActivity = {
@@ -1187,6 +1273,8 @@ async function getLocalSessions() {
               subagentCount: activeSubCount,
               updatedAt: Date.now(),
             };
+          } else if (attached.liveActivity) {
+            attached.liveActivity.subagentCount = activeSubCount;
           }
         }
         return attached;
@@ -1220,6 +1308,7 @@ async function getLocalSessionDetail(conversationId) {
         runState: conv.state?.runState || 'RUN_STATE_IDLE',
         updateTime: conv.state?.updateTime || brainInfo.updateTime || '',
         createTime: conv.metadata?.createTime || brainInfo.createTime || '',
+        archived: Boolean(conv.annotations?.archived),
         pinned: Boolean(conv.annotations?.pinned),
         starred: Boolean(conv.annotations?.starred),
         source: 'ls',
@@ -1239,6 +1328,7 @@ async function getLocalSessionDetail(conversationId) {
         runState: brainInfo.runState,
         updateTime: brainInfo.updateTime,
         createTime: brainInfo.createTime,
+        archived: localArchivedFallbackSet.has(conversationId),
         pinned: false,
         starred: false,
         source: 'brain_fs',
@@ -1444,6 +1534,116 @@ async function executeLocalSendPrompt(body = {}) {
   };
 }
 
+async function executeLocalManageSession(body = {}) {
+  const action = String(body.action || '').trim().toLowerCase();
+  const conversationId = String(body.conversationId || '').trim();
+  if (!['archive', 'unarchive', 'delete'].includes(action)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: '无效的 action（仅支持 archive | unarchive | delete）',
+    };
+  }
+  if (!isValidConversationId(conversationId)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: '无效的会话 ID (需为 36 位 UUID)',
+    };
+  }
+
+  if (action === 'archive' || action === 'unarchive') {
+    const archived = action === 'archive';
+    const rpcRes = await callConversationService(
+      'UpdateConversation',
+      {
+        conversationId,
+        annotations: { archived },
+      },
+      4500
+    );
+    if (archived) localArchivedFallbackSet.add(conversationId);
+    else localArchivedFallbackSet.delete(conversationId);
+    saveIdSetSync(ARCHIVED_SIDECAR_FILE, localArchivedFallbackSet);
+
+    if (rpcRes.ok) {
+      scheduleFollowUpBurstHeartbeats();
+      return {
+        ok: true,
+        statusCode: 200,
+        action,
+        archived,
+        conversationId,
+        deviceId: NODE_UID,
+        deviceName: DEVICE_NAME,
+        via: 'conversation_service',
+        message: archived
+          ? `📦 已归档 ${DEVICE_NAME} 上的会话`
+          : `↩️ 已恢复 ${DEVICE_NAME} 上的归档会话`,
+      };
+    }
+
+    // Sidecar fallback only if LS is currently closed
+    const brainPath = path.resolve(BRAIN_DIR, conversationId);
+    if (brainPath.startsWith(BRAIN_DIR + path.sep) && fs.existsSync(brainPath)) {
+      scheduleFollowUpBurstHeartbeats();
+      return {
+        ok: true,
+        statusCode: 200,
+        action,
+        archived,
+        conversationId,
+        deviceId: NODE_UID,
+        deviceName: DEVICE_NAME,
+        via: 'sidecar_fallback',
+        message: archived
+          ? `📦 已归档 ${DEVICE_NAME} 上的本地会话`
+          : `↩️ 已恢复 ${DEVICE_NAME} 上的本地会话`,
+      };
+    }
+
+    return {
+      ok: false,
+      statusCode: 502,
+      error: `无法在 ${DEVICE_NAME} 上${archived ? '归档' : '恢复'}会话 (${rpcRes.reason || 'LS 未连接'})`,
+    };
+  }
+
+  // action === 'delete'
+  const delRes = await callConversationService('DeleteConversation', { conversationId }, 4500);
+  conversationHookMap.delete(conversationId);
+  localArchivedFallbackSet.delete(conversationId);
+  saveIdSetSync(ARCHIVED_SIDECAR_FILE, localArchivedFallbackSet);
+
+  const brainPath = path.resolve(BRAIN_DIR, conversationId);
+  const hadBrainDir = brainPath.startsWith(BRAIN_DIR + path.sep) && fs.existsSync(brainPath);
+  if (delRes.ok || hadBrainDir) {
+    localDeletedSet.add(conversationId);
+    saveIdSetSync(DELETED_SIDECAR_FILE, localDeletedSet);
+    if (hadBrainDir) {
+      await fsp.rm(brainPath, { recursive: true, force: true }).catch(() => {});
+    }
+    scheduleFollowUpBurstHeartbeats();
+    return {
+      ok: true,
+      statusCode: 200,
+      action: 'delete',
+      deleted: true,
+      conversationId,
+      deviceId: NODE_UID,
+      deviceName: DEVICE_NAME,
+      via: delRes.ok ? 'conversation_service' : 'brain_fs_fallback',
+      message: `🗑️ 已从 ${DEVICE_NAME} 永久删除该会话`,
+    };
+  }
+
+  return {
+    ok: false,
+    statusCode: 502,
+    error: `无法在 ${DEVICE_NAME} 上删除该会话 (${delRes.reason || 'LS 未连接'})`,
+  };
+}
+
 async function executeLocalHoloAction(body = {}) {
   const state = String(body.state || body.action || 'celebrate').trim();
   const message = typeof body.message === 'string' ? body.message : `Remote action: ${state}`;
@@ -1504,6 +1704,9 @@ async function processPendingCommandsFromHub(commands) {
     let statusCode = 200;
     if (type === 'holo-action' || type === 'holo_action' || type === 'holo') {
       result = await executeLocalHoloAction(payload);
+    } else if (type === 'manage-session' || type === 'manage_session') {
+      result = await executeLocalManageSession(payload);
+      statusCode = result.statusCode || (result.ok ? 200 : 502);
     } else if (type === 'get-session' || type === 'get_session') {
       const detail = await getLocalSessionDetail(String(payload.conversationId || ''));
       statusCode = detail ? 200 : 404;
@@ -1773,18 +1976,50 @@ async function handleApi(req, res, urlObj) {
       return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
     }
 
-    const state = String(body.state || 'working').trim();
+    let state = String(body.state || 'working').trim();
     const actorRole = body.actorRole === 'subagent' ? 'subagent' : 'main';
     const convId = String(body.conversationId || body.rootConversationId || '').trim();
+    if (convId && isSystemSwarmDaemonConversation(convId)) {
+      return sendJson(res, 200, { ok: true, ignored: 'system_swarm_daemon' });
+    }
+    const evName = String(body.event || body.hookEventName || '');
+    if (actorRole === 'main' && convId) {
+      if (evName === 'PreInvocation') {
+        mainTurnDelegatedMap.delete(convId);
+      } else if (
+        body.delegatedToSubagent === true ||
+        body.toolName === 'invoke_subagent' ||
+        body.toolName === 'send_message' ||
+        body.toolName === 'run_workflow'
+      ) {
+        mainTurnDelegatedMap.set(convId, Date.now());
+      }
+    }
+    let effectiveSubCount =
+      typeof body.subagentCount === 'number' ? body.subagentCount : undefined;
+    let effectiveMsg = body.message ? String(body.message) : null;
+    if (actorRole === 'main' && state === 'celebrate') {
+      const recentDelTs = convId ? mainTurnDelegatedMap.get(convId) || 0 : 0;
+      const handedOff =
+        body.handoffToSubagents === true ||
+        (recentDelTs > 0 && Date.now() - recentDelTs <= 120_000) ||
+        (typeof effectiveSubCount === 'number' && effectiveSubCount > 0);
+      if (convId) mainTurnDelegatedMap.delete(convId);
+      if (handedOff) {
+        state = 'subagents';
+        effectiveSubCount = Math.max(1, effectiveSubCount || 1);
+        effectiveMsg = '主会话已完成交接，子智能体继续执行中…';
+      }
+    }
     const record = {
       conversationId: convId || null,
       actorRole,
-      event: String(body.event || body.hookEventName || ''),
+      event: evName,
       state,
       toolName: body.toolName ? String(body.toolName) : null,
-      subagentCount: typeof body.subagentCount === 'number' ? body.subagentCount : undefined,
-      icon: body.icon ? String(body.icon) : null,
-      message: body.message ? String(body.message) : null,
+      subagentCount: effectiveSubCount,
+      icon: state === 'subagents' ? '🐝' : body.icon ? String(body.icon) : null,
+      message: effectiveMsg,
       updatedAt: Date.now(),
     };
 
@@ -1799,10 +2034,19 @@ async function handleApi(req, res, urlObj) {
       body.rootConversationId !== convId &&
       !(actorRole === 'subagent' && (state === 'celebrate' || state === 'idle'))
     ) {
-      conversationHookMap.set(String(body.rootConversationId), {
-        ...record,
-        state: state === 'error' || state === 'waiting_input' ? state : 'subagents',
-      });
+      const rootKey = String(body.rootConversationId);
+      const existingRoot = conversationHookMap.get(rootKey);
+      const mainActivelyRunning =
+        existingRoot &&
+        existingRoot.actorRole === 'main' &&
+        ['thinking', 'working', 'waiting_input', 'error'].includes(existingRoot.state) &&
+        Date.now() - existingRoot.updatedAt < 45_000;
+      if (!mainActivelyRunning) {
+        conversationHookMap.set(rootKey, {
+          ...record,
+          state: state === 'error' || state === 'waiting_input' ? state : 'subagents',
+        });
+      }
     }
 
     scheduleDebouncedHeartbeat(180);
@@ -1909,6 +2153,17 @@ async function handleApi(req, res, urlObj) {
       sessions: local.sessions,
       timestamp: new Date().toISOString(),
     });
+  }
+
+  if (pathname === '/api/sessions/manage' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+    }
+    const result = await executeLocalManageSession(body);
+    return sendJson(res, result.statusCode || (result.ok ? 200 : 502), result);
   }
 
   const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);

@@ -877,6 +877,153 @@
         white-space: nowrap;
       }
 
+      .hud-archive-switch {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        padding: 2px;
+        border-radius: 8px;
+        background: rgba(11, 18, 34, 0.9);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+      }
+
+      .hud-archive-tab {
+        appearance: none;
+        border: 1px solid transparent;
+        background: transparent;
+        color: #94a3b8;
+        font-size: 10px;
+        font-weight: 700;
+        padding: 2px 7px;
+        border-radius: 6px;
+        cursor: pointer;
+        transition: all 0.14s ease;
+      }
+
+      .hud-archive-tab:hover {
+        color: #f1f5f9;
+      }
+
+      .hud-archive-tab.active[data-hud-archive="active"] {
+        background: linear-gradient(135deg, rgba(16, 185, 129, 0.28), rgba(56, 189, 248, 0.28));
+        border-color: rgba(94, 234, 212, 0.6);
+        color: #ecfeff;
+      }
+
+      .hud-archive-tab.active[data-hud-archive="archived"] {
+        background: linear-gradient(135deg, rgba(245, 158, 11, 0.3), rgba(168, 85, 247, 0.28));
+        border-color: rgba(251, 191, 36, 0.72);
+        color: #fef3c7;
+      }
+
+      .hud-conv-item.is-archived {
+        background: linear-gradient(160deg, rgba(26, 22, 42, 0.88), rgba(15, 23, 42, 0.86));
+        border-color: rgba(251, 191, 36, 0.42);
+      }
+
+      .hud-conv-item.is-archived:hover {
+        border-color: rgba(251, 191, 36, 0.82);
+      }
+
+      .hud-archived-banner {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 5px;
+        padding-bottom: 4px;
+        margin-bottom: 2px;
+        border-bottom: 1px dashed rgba(251, 191, 36, 0.26);
+      }
+
+      .hud-archived-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        font-size: 9.8px;
+        font-weight: 800;
+        padding: 1.5px 7px;
+        border-radius: 999px;
+        background: linear-gradient(135deg, rgba(245, 158, 11, 0.28), rgba(217, 119, 6, 0.35));
+        border: 1px solid rgba(251, 191, 36, 0.78);
+        color: #fde68a;
+      }
+
+      .hud-owner-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        font-size: 10.2px;
+        font-weight: 800;
+        padding: 1.5px 8px;
+        border-radius: 999px;
+        white-space: nowrap;
+      }
+
+      .hud-owner-badge.is-local {
+        background: linear-gradient(135deg, rgba(16, 185, 129, 0.3), rgba(34, 211, 238, 0.26));
+        border: 1px solid rgba(52, 211, 153, 0.85);
+        color: #ecfdf5;
+        box-shadow: 0 0 10px rgba(16, 185, 129, 0.25);
+      }
+
+      .hud-owner-badge.is-remote {
+        background: linear-gradient(135deg, rgba(139, 92, 246, 0.34), rgba(56, 189, 248, 0.28));
+        border: 1px solid rgba(192, 132, 252, 0.88);
+        color: #f3e8ff;
+        box-shadow: 0 0 10px rgba(168, 85, 247, 0.28);
+      }
+
+      .hud-conv-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+      }
+
+      .hud-act-btn {
+        appearance: none;
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        background: rgba(15, 23, 42, 0.88);
+        color: #cbd5e1;
+        font-size: 9.8px;
+        font-weight: 650;
+        padding: 1.5px 6px;
+        border-radius: 5px;
+        cursor: pointer;
+        transition: all 0.12s ease;
+        white-space: nowrap;
+      }
+
+      .hud-act-btn:hover {
+        border-color: rgba(56, 189, 248, 0.65);
+        background: rgba(30, 48, 78, 0.94);
+        color: #ffffff;
+      }
+
+      .hud-act-btn.unarchive {
+        border-color: rgba(52, 211, 153, 0.5);
+        background: rgba(16, 185, 129, 0.18);
+        color: #a7f3d0;
+      }
+
+      .hud-act-btn.danger:hover {
+        border-color: rgba(248, 113, 113, 0.7);
+        background: rgba(239, 68, 68, 0.22);
+        color: #fecaca;
+      }
+
+      .hud-act-btn.danger.confirming {
+        border-color: #f87171;
+        background: rgba(220, 38, 38, 0.86);
+        color: #ffffff;
+        font-weight: 800;
+      }
+
+      .hud-act-btn:disabled {
+        opacity: 0.5;
+        cursor: wait;
+      }
+
       /* In-Session Multi-Bubble Conversation View inside `#holo-agy-hud` */
       .hud-session-view {
         display: none;

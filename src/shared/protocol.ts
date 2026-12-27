@@ -236,6 +236,24 @@ export interface AgyQuotaGroupItem {
   buckets: AgyQuotaBucketItem[];
 }
 
+export type AgyManageSessionAction = 'archive' | 'unarchive' | 'delete';
+
+export interface AgyManageSessionPayload {
+  action: AgyManageSessionAction;
+  conversationId: string;
+  deviceId?: string | null;
+  isLocal?: boolean;
+}
+
+export interface AgyManageSessionResponse {
+  ok: boolean;
+  message: string;
+  action?: AgyManageSessionAction;
+  conversationId?: string;
+  archived?: boolean;
+  deleted?: boolean;
+}
+
 export interface AgyDeviceNodeSummary {
   id: string;
   name: string;
@@ -243,6 +261,7 @@ export interface AgyDeviceNodeSummary {
   isLocal: boolean;
   totalCount: number;
   activeCount: number;
+  archivedCount?: number;
 }
 
 export interface AgyRecentConversationItem {
@@ -251,6 +270,7 @@ export interface AgyRecentConversationItem {
   summary: string;
   runState: string;
   isActive: boolean;
+  archived?: boolean;
   statusText: string;
   updatedAtMs: number;
   relativeTimeText: string;
@@ -273,6 +293,8 @@ export interface AgyHudStatusResponse {
 }
 
 export type HudClickActionMode = 'walk_away' | 'random_motion' | 'none';
+
+export type StateControlMode = 'auto' | 'manual';
 
 export type BackgroundMode = 'default' | 'color' | 'image' | 'video';
 
@@ -477,6 +499,8 @@ export interface AppSettings {
   cursorTrailMode?: CursorTrailMode;
   /** Pointer / fingertip particle trail tint hex color '#rrggbb' (default '#4fd1c5' Firefly emerald-cyan) */
   cursorTrailColor?: string;
+  /** Hologram state control mode ('auto' real-time main+subagent state machine by default | 'manual' locked performance test) */
+  stateControlMode?: StateControlMode;
   alwaysOnTop: boolean;
   holoVisible: boolean;
 }
@@ -489,6 +513,8 @@ export interface EventPayload {
   hookEventName?: string;
   toolName?: string;
   subagentCount?: number;
+  delegatedToSubagent?: boolean;
+  handoffToSubagents?: boolean;
   message?: string;
   icon?: 'none' | 'question' | 'alert' | 'star' | 'keyboard' | 'confetti' | string;
   source?: 'agy-hook' | 'agy-mcp' | 'control' | 'system' | string;
@@ -777,6 +803,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   backgroundDim: 0.18,
   cursorTrailMode: 'fluorescence',
   cursorTrailColor: '#4fd1c5',
+  stateControlMode: 'auto',
   alwaysOnTop: true,
   holoVisible: true,
 };
@@ -864,6 +891,7 @@ export interface KemiElectronAPI {
   getAgyHudStatus(): Promise<AgyHudStatusResponse>;
   getAgySessionDetail(payload: AgySessionDetailPayload): Promise<AgySessionDetailResponse>;
   sendAgySessionReply(payload: AgySessionReplyPayload): Promise<AgySessionReplyResponse>;
+  manageAgySession(payload: AgyManageSessionPayload): Promise<AgyManageSessionResponse>;
   getNowPlaying(): Promise<NowPlayingInfo>;
   launchAgy(): Promise<LaunchAgyResult>;
   discoverAgyExecutables(): Promise<AgyExecutableDiscovery>;

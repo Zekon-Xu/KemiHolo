@@ -33,6 +33,28 @@ const HUB_AUTH_FILE = path.join(DATA_DIR, 'hub-auth.json');
 const USER_MODELS_DIR = path.join(DATA_DIR, 'user-models');
 const WALLPAPER_DIR = path.join(DATA_DIR, 'wallpapers');
 const CERTS_DIR = path.resolve(process.env.CERTS_DIR || path.join(DATA_DIR, 'certs'));
+const ARCHIVED_SIDECAR_FILE = path.join(DATA_DIR, 'archived-sessions.json');
+const DELETED_SIDECAR_FILE = path.join(DATA_DIR, 'deleted-sessions.json');
+
+function loadPersistedIdSetSync(filePath) {
+  try {
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (Array.isArray(parsed)) return new Set(parsed.map((x) => String(x)));
+    }
+  } catch {}
+  return new Set();
+}
+
+function savePersistedIdSetSync(filePath, idSet) {
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(Array.from(idSet).slice(-500), null, 2), 'utf8');
+  } catch {}
+}
+
+const localArchivedSidecarIds = loadPersistedIdSetSync(ARCHIVED_SIDECAR_FILE);
+const localDeletedSidecarIds = loadPersistedIdSetSync(DELETED_SIDECAR_FILE);
 
 const PORT = Number.parseInt(process.env.PORT || '19541', 10) || 19541;
 const HOST = (process.env.HOST || '0.0.0.0').trim();
@@ -147,6 +169,7 @@ const pendingCommandWaiters = new Map();
 
 // Live AGY Hook granular states: Map<conversationId, LiveActivity>
 const liveHookStates = new Map();
+const hubMainDelegatedTurns = new Map();
 let latestNodeHookActivity = null;
 let runtimeLsOverride = null;
 let tlsMuxActive = false;
@@ -833,14 +856,41 @@ function getFreshActivity(activity) {
 }
 
 function recordHookActivity(body) {
+  const actorRole = body.actorRole === 'subagent' ? 'subagent' : 'main';
   const rawState = String(body.state || 'working').trim().toLowerCase();
-  const state = VALID_HOLO_STATES.has(rawState) ? rawState : 'working';
+  let state = VALID_HOLO_STATES.has(rawState) ? rawState : 'working';
   const toolName = String(body.toolName || '').trim().slice(0, 48);
-  const subagentCount = Number(body.subagentCount) || 0;
+  let subagentCount = Number(body.subagentCount) || 0;
   const hookEventName = String(body.hookEventName || body.event || '').trim().slice(0, 40);
   const convId = String(body.conversationId || '').trim();
   const rootConvId = String(body.rootConversationId || '').trim();
-  const { icon, label } = formatHookActivityLabel(state, toolName, subagentCount, body.message);
+  if (actorRole === 'main' && convId) {
+    if (hookEventName === 'PreInvocation') {
+      hubMainDelegatedTurns.delete(convId);
+    } else if (
+      body.delegatedToSubagent === true ||
+      toolName === 'invoke_subagent' ||
+      toolName === 'send_message' ||
+      toolName === 'run_workflow'
+    ) {
+      hubMainDelegatedTurns.set(convId, Date.now());
+    }
+  }
+  let rawMessage = body.message;
+  if (actorRole === 'main' && state === 'celebrate') {
+    const delTs = convId ? hubMainDelegatedTurns.get(convId) || 0 : 0;
+    if (
+      body.handoffToSubagents === true ||
+      (delTs > 0 && Date.now() - delTs <= 120_000) ||
+      subagentCount > 0
+    ) {
+      state = 'subagents';
+      subagentCount = Math.max(1, subagentCount);
+      rawMessage = '主会话已完成交接，子智能体继续执行中…';
+    }
+    if (convId) hubMainDelegatedTurns.delete(convId);
+  }
+  const { icon, label } = formatHookActivityLabel(state, toolName, subagentCount, rawMessage);
 
   const entry = {
     conversationId: convId,
@@ -951,8 +1001,8 @@ async function discoverLocalLsConfig(forceRefresh = false) {
     return cachedLsConfig;
   }
 
-  // 2. Auto-discover from ~/.gemini/antigravity/daemon/hub_*.json AND ~/.gemini/antigravity-cli/daemon/hub_*.json
-  try {
+  // 2. Auto-discover from ~/.gemini/antigravity/daemon/{hub_*.json} AND ~/.gemini/antigravity-cli/daemon/{cli-server.json,hub_*.json}
+  const scanDaemonJsonCandidates = async () => {
     const hubFiles = [];
     for (const dDir of DAEMON_DIRS) {
       let files = [];
@@ -962,39 +1012,114 @@ async function discoverLocalLsConfig(forceRefresh = false) {
         continue;
       }
       for (const f of files) {
-        if (!f.startsWith('hub_') || !f.endsWith('.json')) continue;
+        if (!f.endsWith('.json')) continue;
+        if (!f.startsWith('hub_') && f !== 'cli-server.json') continue;
         const fp = path.join(dDir, f);
         try {
           const st = await fsp.stat(fp);
-          hubFiles.push({ fp, mtimeMs: st.mtimeMs });
+          hubFiles.push({ fp, mtimeMs: st.mtimeMs, isCli: f === 'cli-server.json' });
         } catch {}
       }
     }
     hubFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-    for (const item of hubFiles.slice(0, 8)) {
+    for (const item of hubFiles.slice(0, 10)) {
       try {
         const raw = await fsp.readFile(item.fp, 'utf8');
         const info = JSON.parse(raw);
-        if (!info.httpPort || !info.csrfToken) continue;
+        const lsPort = Number(info.httpPort || info.port) || 0;
+        if (!lsPort || !info.csrfToken) continue;
         if (info.pid && !isPidAlive(info.pid)) continue;
-        const candidateAddr = `127.0.0.1:${info.httpPort}`;
+        const candidateAddr = `127.0.0.1:${lsPort}`;
         if (await probeLsEndpoint(candidateAddr, info.csrfToken, 1000)) {
-          cachedLsConfig = {
+          return {
             available: true,
             address: candidateAddr,
             csrfToken: String(info.csrfToken),
             projectId: defaultProjectId,
             pid: Number(info.pid) || 0,
-            lsVersion: info.lsVersion || '',
-            source: 'daemon_json',
+            lsVersion: info.lsVersion || info.version || '',
+            source: item.isCli ? 'cli_daemon_json' : 'daemon_json',
           };
-          cachedLsCheckedAt = now;
-          return cachedLsConfig;
         }
       } catch {}
     }
+    return null;
+  };
+
+  try {
+    const foundDaemon = await scanDaemonJsonCandidates();
+    if (foundDaemon) {
+      cachedLsConfig = foundDaemon;
+      cachedLsCheckedAt = now;
+      return cachedLsConfig;
+    }
   } catch {}
+
+  // 3. Linux /proc + ss fallback for running language_server / agy server processes
+  if (process.platform === 'linux') {
+    try {
+      const procEntries = await fsp.readdir('/proc');
+      for (const ent of procEntries) {
+        if (!/^\d+$/.test(ent)) continue;
+        let cmdline = '';
+        try {
+          cmdline = (await fsp.readFile(`/proc/${ent}/cmdline`, 'utf8')).replace(/\0/g, ' ');
+        } catch {
+          continue;
+        }
+        if (!cmdline.includes('language_server') && !cmdline.includes('csrf_token')) continue;
+        const csrfMatch = /--csrf_token[=\s]+([0-9a-fA-F-]{16,64})/.exec(cmdline);
+        if (!csrfMatch) continue;
+        const csrf = csrfMatch[1];
+        let ssOut = '';
+        try {
+          ssOut = execFileSync('ss', ['-tlnp'], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: 1200,
+          });
+        } catch {}
+        const portMatches = Array.from(
+          ssOut.matchAll(new RegExp(`127\\.0\\.0\\.1:(\\d+)[^\\n]*pid=${ent}\\b`, 'g'))
+        );
+        for (const pm of portMatches) {
+          const addr = `127.0.0.1:${pm[1]}`;
+          if (await probeLsEndpoint(addr, csrf, 900)) {
+            cachedLsConfig = {
+              available: true,
+              address: addr,
+              csrfToken: csrf,
+              projectId: defaultProjectId,
+              pid: Number(ent),
+              source: 'linux_proc_ss',
+            };
+            cachedLsCheckedAt = now;
+            return cachedLsConfig;
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // 4. Auto-start shared Antigravity CLI server (`agy server start`) if `agy` binary exists and server is stopped
+  const agyBin = resolveAgyCliBinary();
+  if (agyBin && (!discoverLocalLsConfig._lastCliStartAttempt || now - discoverLocalLsConfig._lastCliStartAttempt > 30_000)) {
+    discoverLocalLsConfig._lastCliStartAttempt = now;
+    try {
+      execFileSync(agyBin, ['server', 'start'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 4500,
+      });
+      const startedDaemon = await scanDaemonJsonCandidates();
+      if (startedDaemon) {
+        cachedLsConfig = startedDaemon;
+        cachedLsCheckedAt = Date.now();
+        return cachedLsConfig;
+      }
+    } catch {}
+  }
 
   cachedLsConfig = {
     available: false,
@@ -1262,6 +1387,7 @@ async function scanBrainSessions(limit = 25) {
       for (const ent of entries) {
         if (!ent.isDirectory()) continue;
         if (!isValidConversationId(ent.name)) continue;
+        if (localDeletedSidecarIds.has(ent.name)) continue;
         const fullPath = path.resolve(bDir, ent.name);
         try {
           const transcriptPath = path.join(fullPath, '.system_generated', 'logs', 'transcript.jsonl');
@@ -1287,6 +1413,7 @@ async function scanBrainSessions(limit = 25) {
         id: d.id,
         title: info.title,
         summary: info.summary || (info.isSystemOnly ? '后台代理会话' : '暂无消息摘要'),
+        archived: localArchivedSidecarIds.has(d.id),
         runState: info.runState,
         updateTime: info.updateTime,
         createTime: info.createTime,
@@ -1334,6 +1461,30 @@ function attachLiveHookActivities(sessions) {
   return sessions;
 }
 
+const SWARM_DAEMON_RE =
+  /swarm_monitor|swarm_narrator|You are this swarm's stall monitor|You are this swarm's narrator/;
+const swarmDaemonCache = new Map();
+
+function isSystemSwarmDaemonConversation(convId) {
+  if (!convId || !CONVERSATION_ID_RE.test(convId)) return false;
+  if (swarmDaemonCache.has(convId)) return swarmDaemonCache.get(convId);
+  for (const bDir of BRAIN_DIRS) {
+    const fp = path.join(bDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
+    try {
+      if (!fs.existsSync(fp)) continue;
+      const fd = fs.openSync(fp, 'r');
+      const buf = Buffer.alloc(4096);
+      const bytesRead = fs.readSync(fd, buf, 0, 4096, 0);
+      fs.closeSync(fd);
+      if (bytesRead <= 0) continue;
+      const isDaemon = SWARM_DAEMON_RE.test(buf.subarray(0, bytesRead).toString('utf8'));
+      if (isDaemon || bytesRead >= 200) swarmDaemonCache.set(convId, isDaemon);
+      return isDaemon;
+    } catch {}
+  }
+  return false;
+}
+
 async function countRunningChildSubagents(rootId) {
   if (!rootId) return 0;
   try {
@@ -1346,7 +1497,13 @@ async function countRunningChildSubagents(rootId) {
     return childRes.data.conversations.filter((ch) => {
       const cid = String(ch?.id || '').trim();
       const tags = Array.isArray(ch?.metadata?.tags) ? ch.metadata.tags : [];
-      return cid && cid !== rootId && !tags.includes('kemi-quick-ask') && ch?.state?.runState === 'RUN_STATE_RUNNING';
+      return (
+        cid &&
+        cid !== rootId &&
+        !tags.includes('kemi-quick-ask') &&
+        ch?.state?.runState === 'RUN_STATE_RUNNING' &&
+        !isSystemSwarmDaemonConversation(cid)
+      );
     }).length;
   } catch {
     return 0;
@@ -1354,18 +1511,25 @@ async function countRunningChildSubagents(rootId) {
 }
 
 async function getLocalSessions() {
+  const lsInfo = await discoverLocalLsConfig(false);
   const lsRes = await callConversationService('ListConversations', {
-    pageSize: 30,
-    includeArchived: false,
+    pageSize: 60,
+    includeArchived: true,
   });
 
   if (lsRes.ok && Array.isArray(lsRes.data?.conversations)) {
+    const isCliLs = lsInfo.source === 'cli_daemon_json';
+    const visibleConvs = lsRes.data.conversations.filter(
+      (conv) => conv?.id && !localDeletedSidecarIds.has(conv.id),
+    );
     const enriched = await Promise.all(
-      lsRes.data.conversations.map(async (conv, idx) => {
+      visibleConvs.map(async (conv, idx) => {
+        const isArchived = Boolean(conv.annotations?.archived);
         const isCandidateActive =
-          idx < 3 ||
-          conv.state?.runState === 'RUN_STATE_RUNNING' ||
-          Boolean(getFreshActivity(liveHookStates.get(conv.id)));
+          !isArchived &&
+          (idx < 3 ||
+            conv.state?.runState === 'RUN_STATE_RUNNING' ||
+            Boolean(getFreshActivity(liveHookStates.get(conv.id))));
         const [brainInfo, activeSubCount] = await Promise.all([
           inspectBrainConversation(conv.id, 14, 1500),
           isCandidateActive ? countRunningChildSubagents(conv.id) : Promise.resolve(0),
@@ -1375,28 +1539,30 @@ async function getLocalSessions() {
           || brainInfo.title
           || `会话 ${conv.id.slice(0, 8)}`;
         const summary = cleanSnippet(brainInfo.summary || conv.state?.summary || '', 140);
+        const isMainRunning = conv.state?.runState === 'RUN_STATE_RUNNING';
         const runState =
           activeSubCount > 0 ? 'RUN_STATE_RUNNING' : (conv.state?.runState || 'RUN_STATE_IDLE');
         const inferredAct =
-          activeSubCount > 0
+          isMainRunning
             ? {
-                state: 'subagents',
-                icon: '🐝',
-                label: `${activeSubCount} 个子代理协作`,
+                state: brainInfo.inferredTool ? 'working' : 'thinking',
+                icon: brainInfo.inferredTool ? '🛠️' : '🧠',
+                label: brainInfo.inferredTool ? `执行 ${brainInfo.inferredTool}` : '思考中',
                 subagentCount: activeSubCount,
               }
-            : runState === 'RUN_STATE_RUNNING'
+            : activeSubCount > 0
               ? {
-                  state: brainInfo.inferredTool ? 'working' : 'thinking',
-                  icon: brainInfo.inferredTool ? '🛠️' : '🧠',
-                  label: brainInfo.inferredTool ? `执行 ${brainInfo.inferredTool}` : '思考中',
-                  subagentCount: 0,
+                  state: 'subagents',
+                  icon: '🐝',
+                  label: `${activeSubCount} 个子代理协作`,
+                  subagentCount: activeSubCount,
                 }
               : null;
         return {
           id: conv.id,
           title,
           summary,
+          archived: isArchived,
           runState,
           subagentCount: activeSubCount,
           updateTime: conv.state?.updateTime || conv.metadata?.createTime || brainInfo.updateTime || new Date().toISOString(),
@@ -1406,20 +1572,22 @@ async function getLocalSessions() {
           tags: Array.from(new Set([...(conv.metadata?.tags || []), ...(conv.annotations?.tags || [])])),
           projectId: conv.metadata?.projectId || '',
           ...(inferredAct ? { liveActivity: inferredAct } : {}),
-          source: 'ls',
+          source: isCliLs ? 'agy_cli' : 'ls',
           deviceId: 'local',
           deviceName: DEVICE_NAME,
           recentMessages: brainInfo.recentMessages || [],
         };
       }),
     );
-    // Also merge any local antigravity-cli sessions not tracked by the IDE Language Server
-    const extraBrainSessions = await scanBrainSessions(20);
-    const seenIds = new Set(enriched.map((s) => s.id));
-    for (const extra of extraBrainSessions) {
-      if (!seenIds.has(extra.id)) {
-        enriched.push(extra);
-        seenIds.add(extra.id);
+    // Only merge standalone --no-server CLI brain folders when connected to Desktop IDE LS (not CLI LS itself, which is already authoritative)
+    if (!isCliLs) {
+      const extraBrainSessions = await scanBrainSessions(20);
+      const seenIds = new Set(enriched.map((s) => s.id));
+      for (const extra of extraBrainSessions) {
+        if (extra.source === 'agy_cli' && !seenIds.has(extra.id)) {
+          enriched.push(extra);
+          seenIds.add(extra.id);
+        }
       }
     }
     enriched.sort((a, b) => (Date.parse(b.updateTime || '') || 0) - (Date.parse(a.updateTime || '') || 0));
@@ -1427,11 +1595,6 @@ async function getLocalSessions() {
     for (const s of attached) {
       if (s.subagentCount > 0 && s.liveActivity) {
         s.liveActivity.subagentCount = s.subagentCount;
-        if (s.liveActivity.state === 'subagents' || s.liveActivity.state === 'thinking' || s.liveActivity.state === 'working') {
-          s.liveActivity.state = 'subagents';
-          s.liveActivity.icon = '🐝';
-          s.liveActivity.label = `${s.subagentCount} 个子代理协作`;
-        }
       }
     }
     return { lsConnected: true, hasLocalAgy: true, sessions: attached };
@@ -1478,6 +1641,7 @@ async function getLocalSessionDetail(conversationId) {
       runState,
       updateTime: conv.state?.updateTime || brainInfo.updateTime || '',
       createTime: conv.metadata?.createTime || brainInfo.createTime || '',
+      archived: Boolean(conv.annotations?.archived),
       pinned: Boolean(conv.annotations?.pinned),
       starred: Boolean(conv.annotations?.starred),
       liveActivity,
@@ -1496,6 +1660,7 @@ async function getLocalSessionDetail(conversationId) {
       runState: brainInfo.runState,
       updateTime: brainInfo.updateTime,
       createTime: brainInfo.createTime,
+      archived: localArchivedSidecarIds.has(conversationId),
       pinned: false,
       starred: false,
       liveActivity: getFreshActivity(liveHookStates.get(conversationId)),
@@ -2257,6 +2422,124 @@ async function executeLocalSendCommand(body) {
   };
 }
 
+async function executeLocalManageSession(body = {}) {
+  const action = String(body.action || '').trim().toLowerCase();
+  const conversationId = String(body.conversationId || '').trim();
+  if (!['archive', 'unarchive', 'delete'].includes(action)) {
+    return {
+      statusCode: 400,
+      payload: { ok: false, error: '无效的会话操作 action（支持 archive | unarchive | delete）' },
+    };
+  }
+  if (!isValidConversationId(conversationId)) {
+    return {
+      statusCode: 400,
+      payload: { ok: false, error: '无效的会话 ID 格式 (需为 36 位 UUID)' },
+    };
+  }
+
+  if (action === 'archive' || action === 'unarchive') {
+    const archived = action === 'archive';
+    const rpcRes = await callConversationService(
+      'UpdateConversation',
+      {
+        conversationId,
+        annotations: { archived },
+      },
+      4500,
+    );
+    if (archived) localArchivedSidecarIds.add(conversationId);
+    else localArchivedSidecarIds.delete(conversationId);
+    savePersistedIdSetSync(ARCHIVED_SIDECAR_FILE, localArchivedSidecarIds);
+
+    if (rpcRes.ok) {
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          action,
+          archived,
+          conversationId,
+          deviceId: 'local',
+          deviceName: DEVICE_NAME,
+          via: 'conversation_service',
+          message: archived
+            ? `📦 已归档「${DEVICE_NAME}」上的会话`
+            : `↩️ 已恢复「${DEVICE_NAME}」上的归档会话`,
+        },
+      };
+    }
+
+    const existingDir = resolveBrainConversationDir(conversationId);
+    if (existingDir && fs.existsSync(existingDir)) {
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          action,
+          archived,
+          conversationId,
+          deviceId: 'local',
+          deviceName: DEVICE_NAME,
+          via: 'sidecar_fallback',
+          message: archived
+            ? `📦 已归档「${DEVICE_NAME}」上的本地会话`
+            : `↩️ 已恢复「${DEVICE_NAME}」上的本地会话`,
+        },
+      };
+    }
+
+    return {
+      statusCode: 502,
+      payload: {
+        ok: false,
+        error: `无法在 ${DEVICE_NAME} 上${archived ? '归档' : '恢复'}会话 (${rpcRes.reason || 'LS 未就绪'})`,
+      },
+    };
+  }
+
+  // action === 'delete'
+  const delRes = await callConversationService('DeleteConversation', { conversationId }, 4500);
+  liveHookStates.delete(conversationId);
+  localArchivedSidecarIds.delete(conversationId);
+  savePersistedIdSetSync(ARCHIVED_SIDECAR_FILE, localArchivedSidecarIds);
+
+  let removedAnyDir = false;
+  for (const bDir of BRAIN_DIRS) {
+    const candidate = path.resolve(bDir, conversationId);
+    if (candidate.startsWith(bDir + path.sep) && fs.existsSync(candidate)) {
+      removedAnyDir = true;
+      await fsp.rm(candidate, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  if (delRes.ok || removedAnyDir) {
+    localDeletedSidecarIds.add(conversationId);
+    savePersistedIdSetSync(DELETED_SIDECAR_FILE, localDeletedSidecarIds);
+    return {
+      statusCode: 200,
+      payload: {
+        ok: true,
+        action: 'delete',
+        deleted: true,
+        conversationId,
+        deviceId: 'local',
+        deviceName: DEVICE_NAME,
+        via: delRes.ok ? 'conversation_service' : 'brain_fs_fallback',
+        message: `🗑️ 已从「${DEVICE_NAME}」永久删除该会话`,
+      },
+    };
+  }
+
+  return {
+    statusCode: 502,
+    payload: {
+      ok: false,
+      error: `无法在 ${DEVICE_NAME} 上删除该会话 (${delRes.reason || '未找到会话'})`,
+    },
+  };
+}
+
 async function executeLocalHoloCommand(body) {
   const action = String(body.action || body.state || 'celebrate').trim().toLowerCase();
   if (!VALID_HOLO_STATES.has(action)) {
@@ -2305,6 +2588,9 @@ async function processPulledCommands(commands) {
         results.push({ commandId: cmd.id, ok: Boolean(out.payload?.ok), statusCode: out.statusCode, result: out.payload });
       } else if (cmd.type === 'holo-action') {
         const out = await executeLocalHoloCommand(cmd.payload || {});
+        results.push({ commandId: cmd.id, ok: Boolean(out.payload?.ok), statusCode: out.statusCode, result: out.payload });
+      } else if (cmd.type === 'manage-session' || cmd.type === 'manage_session') {
+        const out = await executeLocalManageSession(cmd.payload || {});
         results.push({ commandId: cmd.id, ok: Boolean(out.payload?.ok), statusCode: out.statusCode, result: out.payload });
       } else if (cmd.type === 'get-session') {
         const detail = await getLocalSessionDetail(String(cmd.payload?.conversationId || ''));
@@ -3054,12 +3340,15 @@ async function handleApi(req, res, urlObj) {
     ]);
     const includeLocalWorkstation = ROLE !== 'hub' || local.hasLocalAgy;
 
+    const localActiveCount = local.sessions.filter((s) => !s.archived).length;
+    const localArchivedCount = local.sessions.filter((s) => Boolean(s.archived)).length;
     const localNodeStatus = {
       id: 'local',
       nodeUid: NODE_UID,
       name: DEVICE_NAME,
       url: `http://127.0.0.1:${PORT}`,
       isLocal: true,
+      isHubServer: ROLE === 'hub',
       autoDiscovered: false,
       discoveryMethod: 'local',
       online: true,
@@ -3067,6 +3356,8 @@ async function handleApi(req, res, urlObj) {
       lsConnected: local.lsConnected,
       holoOnline: holo.holoOnline,
       holoState: holo.holoState,
+      activeSessionCount: localActiveCount,
+      archivedCount: localArchivedCount,
     };
 
     if (localOnly) {
@@ -3079,6 +3370,8 @@ async function handleApi(req, res, urlObj) {
         lsConnected: local.lsConnected,
         holoOnline: holo.holoOnline,
         holoState: holo.holoState,
+        activeSessionCount: localActiveCount,
+        archivedCount: localArchivedCount,
         nodes: includeLocalWorkstation ? [localNodeStatus] : [],
         sessions: local.sessions,
       });
@@ -3088,12 +3381,21 @@ async function handleApi(req, res, urlObj) {
     const peerResults = await Promise.all(peerNodes.map((node) => fetchPeerSessions(node)));
     const allNodes = [
       ...(includeLocalWorkstation ? [localNodeStatus] : []),
-      ...peerResults.map((r) => r.nodeStatus),
+      ...peerResults.map((r) => ({
+        ...r.nodeStatus,
+        activeSessionCount: r.sessions.filter((s) => !s.archived).length,
+        archivedCount: r.sessions.filter((s) => Boolean(s.archived)).length,
+      })),
     ];
     const allSessions = [
       ...(includeLocalWorkstation ? local.sessions : []),
       ...peerResults.flatMap((r) => r.sessions),
-    ];
+    ].map((s) => ({
+      ...s,
+      archived: Boolean(s.archived),
+      deviceId: s.deviceId || 'local',
+      deviceName: s.deviceName || DEVICE_NAME,
+    }));
 
     allSessions.sort((a, b) => {
       const ta = Date.parse(a.updateTime || '') || 0;
@@ -3144,10 +3446,138 @@ async function handleApi(req, res, urlObj) {
       desktopAudio: audioDonor?.desktopAudio
         ? { ...audioDonor.desktopAudio, deviceName: audioDonor.name }
         : null,
+      activeSessionCount: allSessions.filter((s) => !s.archived).length,
+      archivedCount: allSessions.filter((s) => Boolean(s.archived)).length,
       nodes: allNodes,
       sessions: allSessions,
       timestamp: new Date().toISOString(),
     });
+  }
+
+  /**
+   * Unified Conversation Lifecycle Management API (Web Hub, Desktop KemiHolo, and Mobile App):
+   * POST /api/sessions/manage
+   * Body: { action: 'archive' | 'unarchive' | 'delete', conversationId: '<uuid>', targetDevice?: '<nodeId|local>' }
+   */
+  if (pathname === '/api/sessions/manage' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+    }
+    const action = String(body.action || '').trim().toLowerCase();
+    const conversationId = String(body.conversationId || '').trim();
+    if (!['archive', 'unarchive', 'delete'].includes(action)) {
+      return sendJson(res, 400, {
+        ok: false,
+        error: '无效的 action（支持 archive | unarchive | delete）',
+      });
+    }
+    if (!CONVERSATION_ID_RE.test(conversationId) || conversationId.includes('..')) {
+      return sendJson(res, 400, {
+        ok: false,
+        error: '无效的会话 ID 格式 (需为 36 位 UUID)',
+      });
+    }
+
+    let targetDevice = String(body.targetDevice || body.deviceId || '').trim();
+    if (targetDevice === NODE_UID || targetDevice === DEVICE_NAME) {
+      targetDevice = 'local';
+    }
+
+    const peers = await getCombinedPeerNodes();
+    if (!targetDevice) {
+      const peerOwner = peers.find(
+        (p) => Array.isArray(p.pushedSessions) && p.pushedSessions.some((s) => s.id === conversationId),
+      );
+      targetDevice = peerOwner ? peerOwner.id : 'local';
+    }
+
+    const applyPeerSessionCacheMutation = (peer) => {
+      const rec = peer?.nodeUid ? discoveredNodes.get(peer.nodeUid) : null;
+      if (!rec || !Array.isArray(rec.pushedSessions)) return;
+      if (action === 'delete') {
+        rec.pushedSessions = rec.pushedSessions.filter((s) => s.id !== conversationId);
+      } else {
+        const target = rec.pushedSessions.find((s) => s.id === conversationId);
+        if (target) target.archived = action === 'archive';
+      }
+    };
+
+    if (targetDevice !== 'local') {
+      const peer = peers.find(
+        (p) => p.id === targetDevice || p.nodeUid === targetDevice || p.name === targetDevice,
+      );
+      if (!peer) {
+        return sendJson(res, 404, { ok: false, error: '未找到目标设备节点或设备已离线' });
+      }
+
+      if (peer.directReachable !== false && peer.url) {
+        const headers = buildPeerAuthHeaders(peer, { 'Content-Type': 'application/json' });
+        try {
+          const peerRes = await fetchJsonWithTimeout(
+            `${peer.url}/api/sessions/manage`,
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ action, conversationId }),
+            },
+            4800,
+          );
+          if (peerRes.ok && peerRes.data?.ok) {
+            applyPeerSessionCacheMutation(peer);
+            return sendJson(res, 200, {
+              ...peerRes.data,
+              deviceId: peer.id,
+              deviceName: peer.name,
+              forwardedTo: peer.name,
+            });
+          }
+        } catch {}
+      }
+
+      if (peer.nodeUid && peer.lastSeenAt && Date.now() - peer.lastSeenAt < 60_000) {
+        const waitRes = await enqueueNodeCommand(
+          peer.nodeUid,
+          'manage-session',
+          { action, conversationId },
+          7500,
+        );
+        if (!waitRes.timedOut && waitRes.ack) {
+          if (waitRes.ack.ok) applyPeerSessionCacheMutation(peer);
+          return sendJson(res, waitRes.ack.statusCode || (waitRes.ack.ok ? 200 : 502), {
+            ...(waitRes.ack.result || { ok: waitRes.ack.ok }),
+            deviceId: peer.id,
+            deviceName: peer.name,
+            forwardedTo: peer.name,
+            via: 'heartbeat_pull',
+          });
+        }
+        applyPeerSessionCacheMutation(peer);
+        return sendJson(res, 200, {
+          ok: true,
+          queued: true,
+          action,
+          conversationId,
+          deviceId: peer.id,
+          deviceName: peer.name,
+          forwardedTo: peer.name,
+          message: `已排入「${peer.name}」心跳队列，将在数秒内完成会话${
+            action === 'delete' ? '删除' : action === 'archive' ? '归档' : '恢复'
+          }`,
+        });
+      }
+
+      return sendJson(res, 502, {
+        ok: false,
+        error: `目标设备「${peer.name}」当前离线，无法执行会话管理操作`,
+      });
+    }
+
+    const localOut = await executeLocalManageSession({ action, conversationId });
+    if (localOut.payload?.ok) scheduleImmediateHeartbeat();
+    return sendJson(res, localOut.statusCode, localOut.payload);
   }
 
   // GET /api/web-models & /api/models (Unified 3D PMX + VRM Character Gallery hosted on Hub)

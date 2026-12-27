@@ -55,6 +55,8 @@ const api: KemiElectronAPI & {
     ipcRenderer.invoke('kemi:get-agy-session-detail', payload),
   sendAgySessionReply: (payload) =>
     ipcRenderer.invoke('kemi:agy-session-reply', payload),
+  manageAgySession: (payload) =>
+    ipcRenderer.invoke('kemi:manage-agy-session', payload),
   getNowPlaying: () => ipcRenderer.invoke('kemi:get-now-playing'),
   launchAgy: () => ipcRenderer.invoke('kemi:launch-agy'),
   discoverAgyExecutables: () => ipcRenderer.invoke('kemi:discover-agy-executables'),

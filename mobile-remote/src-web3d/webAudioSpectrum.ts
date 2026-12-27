@@ -8,10 +8,25 @@ const SPECTRUM_MAX_DB = -20;
 const SPECTRUM_SMOOTHING = 0.70;
 const SPECTRUM_NOISE_GATE = 0.045;
 
-export type WebAudioSourceMode = 'none' | 'local_file' | 'mic' | 'demo_chord' | 'desktop_relay';
+export type WebAudioSourceMode =
+  | 'none'
+  | 'tab_audio'
+  | 'local_file'
+  | 'mic'
+  | 'demo_chord'
+  | 'desktop_relay';
+
+export interface TabAudioToggleResult {
+  ok: boolean;
+  active: boolean;
+  label?: string;
+  reason?: 'unsupported' | 'no_audio_track' | 'cancelled';
+}
 
 export interface WebAudioDiagnostics {
   mode: WebAudioSourceMode;
+  tabAudioActive: boolean;
+  tabAudioLabel: string;
   isPlayingLocalFile: boolean;
   localFileName: string;
   micActive: boolean;
@@ -73,6 +88,12 @@ export class WebAudioSpectrumEngine {
   private mappedSampleRate = 0;
   private sensitivity = 1.0;
   private rmsEnergy = 0;
+
+  // Browser tab / screen system audio capture source (getDisplayMedia)
+  private tabStream: MediaStream | null = null;
+  private tabSource: MediaStreamAudioSourceNode | null = null;
+  private tabAudioLabel = '';
+  public onSourceEnded: (() => void) | null = null;
 
   // Local audio file source
   private audioEl: HTMLAudioElement | null = null;
@@ -161,7 +182,101 @@ export class WebAudioSpectrumEngine {
     }
   }
 
+  public async toggleTabAudio(): Promise<TabAudioToggleResult> {
+    if (this.tabStream) {
+      this.stopTabAudio();
+      return { ok: true, active: false };
+    }
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+      return { ok: false, active: false, reason: 'unsupported' };
+    }
+    const pair = this.ensureAnalyser();
+    if (!pair) return { ok: false, active: false, reason: 'unsupported' };
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+      });
+    } catch {
+      return { ok: false, active: false, reason: 'cancelled' };
+    }
+
+    const audioTracks = stream.getAudioTracks();
+    if (audioTracks.length === 0) {
+      stream.getTracks().forEach((t) => t.stop());
+      return { ok: false, active: false, reason: 'no_audio_track' };
+    }
+
+    this.stopLocalAudio();
+    this.stopMicrophone();
+    this.stopDemoChord();
+
+    // Disable video frame pipeline (zero video rendering overhead) while keeping Chrome/Edge tab audio capture alive
+    for (const vt of stream.getVideoTracks()) {
+      vt.enabled = false;
+    }
+
+    const primaryAudio = audioTracks[0];
+    const cleanLabel = (primaryAudio.label || '网页标签页音频').trim() || '网页标签页音频';
+    this.tabStream = stream;
+    this.tabAudioLabel = cleanLabel;
+
+    const handleEnded = () => {
+      if (this.tabStream === stream) {
+        this.stopTabAudio();
+        this.onSourceEnded?.();
+      }
+    };
+    primaryAudio.addEventListener('ended', handleEnded, { once: true });
+    const firstVideo = stream.getVideoTracks()[0];
+    if (firstVideo) {
+      firstVideo.addEventListener('ended', handleEnded, { once: true });
+    }
+
+    await pair.ctx.resume();
+    // Disconnect analyser from destination so captured tab/system audio never echoes twice through speakers
+    try {
+      pair.analyser.disconnect();
+    } catch {}
+    const audioOnlyStream = new MediaStream([primaryAudio]);
+    this.tabSource = pair.ctx.createMediaStreamSource(audioOnlyStream);
+    this.tabSource.connect(pair.analyser);
+    this.rebuildBarMappings(pair.ctx.sampleRate);
+
+    return { ok: true, active: true, label: cleanLabel };
+  }
+
+  public stopTabAudio(): void {
+    if (this.tabSource) {
+      try {
+        this.tabSource.disconnect();
+      } catch {}
+      this.tabSource = null;
+    }
+    if (this.tabStream) {
+      this.tabStream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {}
+      });
+      this.tabStream = null;
+    }
+    this.tabAudioLabel = '';
+    if (this.mediaElemSource && this.analyser && this.ctx) {
+      try {
+        this.analyser.connect(this.ctx.destination);
+      } catch {}
+    }
+  }
+
   public async playLocalAudioFile(file: File): Promise<boolean> {
+    this.stopTabAudio();
     this.stopMicrophone();
     this.stopDemoChord();
     const pair = this.ensureAnalyser();
@@ -223,6 +338,7 @@ export class WebAudioSpectrumEngine {
     if (!navigator.mediaDevices?.getUserMedia) {
       return false;
     }
+    this.stopTabAudio();
     this.stopLocalAudio();
     this.stopDemoChord();
     const pair = this.ensureAnalyser();
@@ -271,6 +387,7 @@ export class WebAudioSpectrumEngine {
   }
 
   public startDemoChord(audible = false): boolean {
+    this.stopTabAudio();
     this.stopDemoChord();
     this.stopMicrophone();
     const pair = this.ensureAnalyser();
@@ -386,19 +503,23 @@ export class WebAudioSpectrumEngine {
   }
 
   public getActiveMode(): WebAudioSourceMode {
+    if (this.tabStream) {
+      const hasLiveAudio = this.tabStream.getAudioTracks().some((t) => t.readyState === 'live');
+      if (hasLiveAudio) return 'tab_audio';
+      this.stopTabAudio();
+    }
     if (this.demoOscs.length > 0) return 'demo_chord';
     if (this.micStream) return 'mic';
     if (this.audioEl && this.localObjectUrl && !this.audioEl.paused) return 'local_file';
-    if (Date.now() < this.relayActiveUntil) return 'desktop_relay';
     return 'none';
   }
 
   public sampleSpectrumBins(dt: number): { bins: Float32Array; audioLevel: number } {
     const mode = this.getActiveMode();
 
-    // Path A: Real Web Audio 8192-FFT Analyzer (Local File / Mic / Synth Demo)
+    // Path A: Real Web Audio 8192-FFT Analyzer (Browser Tab Loopback / Local File / Mic / Synth Demo)
     if (
-      (mode === 'local_file' || mode === 'mic' || mode === 'demo_chord') &&
+      (mode === 'tab_audio' || mode === 'local_file' || mode === 'mic' || mode === 'demo_chord') &&
       this.analyser &&
       this.freqData
     ) {
@@ -517,11 +638,13 @@ export class WebAudioSpectrumEngine {
     const mode = this.getActiveMode();
     return {
       mode,
+      tabAudioActive: mode === 'tab_audio',
+      tabAudioLabel: this.tabAudioLabel,
       isPlayingLocalFile: Boolean(this.audioEl && this.localObjectUrl && !this.audioEl.paused),
       localFileName: this.localFileName,
       micActive: Boolean(this.micStream),
       demoActive: this.demoOscs.length > 0,
-      desktopRelayActive: Date.now() < this.relayActiveUntil,
+      desktopRelayActive: false,
       isAudioActive: mode !== 'none' && this.rmsEnergy > 0.002,
       rmsEnergy: Number(this.rmsEnergy.toFixed(4)),
       sampleRate: this.ctx?.sampleRate ?? this.mappedSampleRate,
@@ -529,6 +652,7 @@ export class WebAudioSpectrumEngine {
   }
 
   public dispose(): void {
+    this.stopTabAudio();
     this.stopDemoChord();
     this.stopMicrophone();
     this.stopLocalAudio();

@@ -30,6 +30,8 @@ import {
   AgySessionDetailResponse,
   AgySessionReplyPayload,
   AgySessionReplyResponse,
+  AgyManageSessionPayload,
+  AgyManageSessionResponse,
   AppSettings,
   AgyStatus,
   AvatarFormat,
@@ -64,6 +66,7 @@ import {
   RemoteHubProbeResult,
   RenderMode,
   SettingsPatch,
+  StateControlMode,
   StudioLightChannel,
   StudioLightingConfig,
   StudioLightingPresetId,
@@ -700,12 +703,179 @@ let mediaWatcherProc: ChildProcess | null = null;
 let completionSignalSeq = 0;
 let activeMainAgentState: PetState = 'idle';
 let activeMainAgentUpdatedAt = 0;
+let mainTurnDelegatedToSubagent = false;
+let mainHandoffGraceUntil = 0;
 let currentRespondingRootId: string | null = null;
 const activeSubagentsByRoot = new Map<string, Map<string, number>>();
 let liveProjectSubagentCount = 0;
 let lsSubagentSyncInFlight: Promise<number> | null = null;
 let lastLsSubagentSyncAt = 0;
 let lsSubagentPollTimer: ReturnType<typeof setInterval> | null = null;
+
+interface MainTranscriptWatchState {
+  rootId: string;
+  lastSize: number;
+  lastMtimeMs: number;
+  lastProgressAt: number;
+  wasMainRunning: boolean;
+  lastErrorSig: string;
+}
+const mainTranscriptWatch: MainTranscriptWatchState = {
+  rootId: '',
+  lastSize: 0,
+  lastMtimeMs: 0,
+  lastProgressAt: 0,
+  wasMainRunning: false,
+  lastErrorSig: '',
+};
+
+function syncAutoStateToLocalNodeAgent(
+  state: PetState,
+  opts: {
+    conversationId?: string | null;
+    subagentCount?: number;
+    message?: string;
+    icon?: string;
+    toolName?: string;
+  } = {}
+): void {
+  const { hubPin } = getEffectiveClusterConfig();
+  const headers: Record<string, string> = hubPin ? { 'X-Remote-Pin': hubPin } : {};
+  const convId = (opts.conversationId || currentRespondingRootId || '').trim();
+  void postLocalJson(
+    'http://127.0.0.1:19541/api/hook-event',
+    {
+      conversationId: convId || undefined,
+      rootConversationId: convId || undefined,
+      actorRole: 'main',
+      event: 'AutoStateSync',
+      hookEventName: 'AutoStateSync',
+      state,
+      subagentCount: opts.subagentCount ?? liveProjectSubagentCount,
+      toolName: opts.toolName,
+      icon: opts.icon,
+      message: opts.message,
+    },
+    headers,
+    350
+  ).catch(() => {});
+}
+
+const GENUINE_UPSTREAM_OR_DISCONNECT_ERR_RE =
+  /(?:\b429\b|\b503\b|\b500\b|RESOURCE_EXHAUSTED|UNAVAILABLE|CORTEX_ERROR|quota exceeded|rate.?limit|overloaded|deadline exceeded|TLS handshake timeout|connection refused|network is unreachable|proxyconnect|unexpected EOF)/i;
+
+function inspectMainTranscriptTail(rootId: string, nowTs: number): {
+  exists: boolean;
+  grew: boolean;
+  hasStreamingOutput: boolean;
+  waitingForUser: boolean;
+  fatalErrorMessage: string | null;
+  errorSig: string;
+} {
+  const out = {
+    exists: false,
+    grew: false,
+    hasStreamingOutput: false,
+    waitingForUser: false,
+    fatalErrorMessage: null as string | null,
+    errorSig: '',
+  };
+  if (!CONVERSATION_UUID_RE.test(rootId)) return out;
+  const tp = path.join(
+    os.homedir(),
+    '.gemini',
+    'antigravity',
+    'brain',
+    rootId,
+    '.system_generated',
+    'logs',
+    'transcript.jsonl'
+  );
+  if (!fs.existsSync(tp)) return out;
+  try {
+    const st = fs.statSync(tp);
+    out.exists = true;
+    if (mainTranscriptWatch.rootId !== rootId) {
+      mainTranscriptWatch.rootId = rootId;
+      mainTranscriptWatch.lastSize = st.size;
+      mainTranscriptWatch.lastMtimeMs = st.mtimeMs;
+      mainTranscriptWatch.lastProgressAt = nowTs;
+    } else if (st.size !== mainTranscriptWatch.lastSize || st.mtimeMs > mainTranscriptWatch.lastMtimeMs) {
+      out.grew = st.size > mainTranscriptWatch.lastSize;
+      mainTranscriptWatch.lastSize = st.size;
+      mainTranscriptWatch.lastMtimeMs = st.mtimeMs;
+      mainTranscriptWatch.lastProgressAt = nowTs;
+    }
+
+    if (st.size <= 0) return out;
+    const readLen = Math.min(8192, st.size);
+    const fd = fs.openSync(tp, 'r');
+    const buf = Buffer.alloc(readLen);
+    const bytesRead = fs.readSync(fd, buf, 0, readLen, st.size - readLen);
+    fs.closeSync(fd);
+    const lines = buf
+      .subarray(0, bytesRead)
+      .toString('utf8')
+      .split(/\r?\n/)
+      .filter((l) => l.trim().startsWith('{'));
+    const lastLine = lines[lines.length - 1];
+    if (!lastLine) return out;
+    const lastEntry = JSON.parse(lastLine) as {
+      source?: string;
+      type?: string;
+      status?: string;
+      content?: string;
+      error?: string | { message?: string };
+      tool_calls?: Array<{ name?: string }>;
+      created_at?: string;
+    };
+
+    if (lastEntry.source === 'MODEL' && lastEntry.type === 'PLANNER_RESPONSE') {
+      const toolCalls = Array.isArray(lastEntry.tool_calls) ? lastEntry.tool_calls : [];
+      if (toolCalls.some((tc) => tc?.name === 'ask_question')) {
+        out.waitingForUser = true;
+      } else if (
+        (typeof lastEntry.content === 'string' && lastEntry.content.trim().length > 0) ||
+        toolCalls.some((tc) => tc?.name && tc.name !== 'update_focus')
+      ) {
+        out.hasStreamingOutput = true;
+      }
+    }
+
+    const rawErrObj = lastEntry.error;
+    const explicitErrStr =
+      typeof rawErrObj === 'string'
+        ? rawErrObj
+        : typeof rawErrObj?.message === 'string'
+          ? rawErrObj.message
+          : '';
+    const isErrorEntry =
+      lastEntry.status === 'ERROR' ||
+      lastEntry.status === 'FAILED' ||
+      lastEntry.type === 'ERROR' ||
+      lastEntry.type === 'CORTEX_ERROR' ||
+      explicitErrStr.length > 0;
+
+    if (isErrorEntry) {
+      const candidateText = (explicitErrStr || String(lastEntry.content || '')).trim();
+      const entryTs = Date.parse(lastEntry.created_at || '') || st.mtimeMs;
+      // Only treat recent main-session errors (< 2 min) or genuine upstream/network halt as live error
+      if (
+        nowTs - entryTs < 120_000 &&
+        (GENUINE_UPSTREAM_OR_DISCONNECT_ERR_RE.test(candidateText) ||
+          lastEntry.type === 'CORTEX_ERROR' ||
+          lastEntry.status === 'ERROR')
+      ) {
+        out.fatalErrorMessage =
+          candidateText.slice(0, 110) || '主会话请求异常中止 (Google 服务或连接错误)';
+        out.errorSig = `${rootId}:${st.size}:${out.fatalErrorMessage}`;
+      }
+    }
+  } catch {
+    // ignore transient read errors
+  }
+  return out;
+}
 
 interface LiveConvHookActivity {
   state: PetState;
@@ -926,38 +1096,46 @@ async function discoverAntigravityLs(): Promise<{
     }
   }
 
-  // Check active ~/.gemini/antigravity/daemon/hub_*.json files
-  const daemonDir = path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
-  if (fs.existsSync(daemonDir)) {
+  // Check active ~/.gemini/antigravity/daemon/{hub_*.json} AND ~/.gemini/antigravity-cli/daemon/{cli-server.json,hub_*.json}
+  const daemonDirs = [
+    path.join(os.homedir(), '.gemini', 'antigravity', 'daemon'),
+    path.join(os.homedir(), '.gemini', 'antigravity-cli', 'daemon'),
+  ];
+  const daemonFiles: Array<{ fp: string; mtime: number }> = [];
+  for (const daemonDir of daemonDirs) {
+    if (!fs.existsSync(daemonDir)) continue;
     try {
-      const hubFiles = fs
-        .readdirSync(daemonDir)
-        .filter((f) => f.startsWith('hub_') && f.endsWith('.json'))
-        .map((f) => {
-          const fp = path.join(daemonDir, f);
-          return { fp, mtime: fs.statSync(fp).mtimeMs };
-        })
-        .sort((a, b) => b.mtime - a.mtime)
-        .slice(0, 6);
-
-      for (const item of hubFiles) {
+      for (const f of fs.readdirSync(daemonDir)) {
+        if (!f.endsWith('.json')) continue;
+        if (!f.startsWith('hub_') && f !== 'cli-server.json') continue;
+        const fp = path.join(daemonDir, f);
         try {
-          const info = JSON.parse(fs.readFileSync(item.fp, 'utf8')) as {
-            pid?: number;
-            httpPort?: number;
-            csrfToken?: string;
-          };
-          if (!info.httpPort || !info.csrfToken) continue;
-          if (info.pid && !isPidAlive(info.pid)) continue;
-          candidates.push({
-            address: `127.0.0.1:${info.httpPort}`,
-            csrfToken: String(info.csrfToken),
-            projectId: envProj,
-          });
+          daemonFiles.push({ fp, mtime: fs.statSync(fp).mtimeMs });
         } catch {
           // ignore
         }
       }
+    } catch {
+      // ignore
+    }
+  }
+  daemonFiles.sort((a, b) => b.mtime - a.mtime);
+  for (const item of daemonFiles.slice(0, 8)) {
+    try {
+      const info = JSON.parse(fs.readFileSync(item.fp, 'utf8')) as {
+        pid?: number;
+        httpPort?: number;
+        port?: number;
+        csrfToken?: string;
+      };
+      const lsPort = Number(info.httpPort || info.port) || 0;
+      if (!lsPort || !info.csrfToken) continue;
+      if (info.pid && !isPidAlive(info.pid)) continue;
+      candidates.push({
+        address: `127.0.0.1:${lsPort}`,
+        csrfToken: String(info.csrfToken),
+        projectId: envProj,
+      });
     } catch {
       // ignore
     }
@@ -1852,6 +2030,161 @@ async function handleAgySessionReply(
   };
 }
 
+async function handleManageAgySession(
+  payload: AgyManageSessionPayload
+): Promise<AgyManageSessionResponse> {
+  const action = payload?.action;
+  const cleanId = String(payload?.conversationId || '').trim();
+  const deviceId = String(payload?.deviceId || '').trim();
+  const isLocal = payload?.isLocal !== false;
+
+  if (action !== 'archive' && action !== 'unarchive' && action !== 'delete') {
+    return { ok: false, message: '无效的会话操作类型' };
+  }
+  if (!CONVERSATION_UUID_RE.test(cleanId)) {
+    return { ok: false, message: '无效的会话 ID (需为 36 位 UUID)' };
+  }
+
+  if (isLocal) {
+    const ls = await discoverAntigravityLs();
+    if (ls) {
+      const headers = {
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': ls.csrfToken,
+        'x-codeium-csrf-token': ls.csrfToken,
+      };
+      if (action === 'archive' || action === 'unarchive') {
+        const archived = action === 'archive';
+        const res = await postLocalJson(
+          `http://${ls.address}/product.v1.ConversationService/UpdateConversation`,
+          {
+            conversationId: cleanId,
+            annotations: { archived },
+          },
+          headers,
+          4500
+        );
+        if (!res.ok) {
+          return {
+            ok: false,
+            message: `本机会话${archived ? '归档' : '恢复'}失败 (HTTP ${res.status})`,
+          };
+        }
+        // Keep local Node Agent heartbeat snapshot immediately aligned if running
+        const { hubPin } = getEffectiveClusterConfig();
+        void postLocalJson(
+          'http://127.0.0.1:19541/api/sessions/manage',
+          { action, conversationId: cleanId },
+          hubPin ? { 'X-Remote-Pin': hubPin } : {},
+          1500
+        ).catch(() => {});
+        return {
+          ok: true,
+          action,
+          conversationId: cleanId,
+          archived,
+          message: archived ? '📦 已归档本机会话' : '↩️ 已恢复本机归档会话',
+        };
+      }
+
+      // action === 'delete'
+      const delRes = await postLocalJson(
+        `http://${ls.address}/product.v1.ConversationService/DeleteConversation`,
+        { conversationId: cleanId },
+        headers,
+        4500
+      );
+      if (!delRes.ok) {
+        return {
+          ok: false,
+          message: `本机会话删除失败 (HTTP ${delRes.status})`,
+        };
+      }
+      recentHookActivityByConv.delete(cleanId);
+      const { hubPin } = getEffectiveClusterConfig();
+      void postLocalJson(
+        'http://127.0.0.1:19541/api/sessions/manage',
+        { action: 'delete', conversationId: cleanId },
+        hubPin ? { 'X-Remote-Pin': hubPin } : {},
+        1500
+      ).catch(() => {});
+      return {
+        ok: true,
+        action: 'delete',
+        conversationId: cleanId,
+        deleted: true,
+        message: '🗑️ 已永久删除本机会话',
+      };
+    }
+
+    // Fallback to local Node Agent on 127.0.0.1:19541 if LS wasn't directly reachable
+    const { hubPin } = getEffectiveClusterConfig();
+    const localAgentRes = await postLocalJson(
+      'http://127.0.0.1:19541/api/sessions/manage',
+      { action, conversationId: cleanId },
+      hubPin ? { 'X-Remote-Pin': hubPin } : {},
+      3500
+    );
+    if (localAgentRes.ok && localAgentRes.data?.ok !== false) {
+      return {
+        ok: true,
+        action,
+        conversationId: cleanId,
+        archived: action === 'archive' ? true : action === 'unarchive' ? false : undefined,
+        deleted: action === 'delete' ? true : undefined,
+        message: String(localAgentRes.data?.message || '已完成本机会话操作'),
+      };
+    }
+    return {
+      ok: false,
+      message: '未检测到运行中的本地 Antigravity Language Server',
+    };
+  }
+
+  // Remote device session management via Hub POST /api/sessions/manage
+  const { hubUrl, hubPin } = getEffectiveClusterConfig();
+  const candidates = buildHubCandidateUrls(hubUrl);
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      message: '尚未配置远端语音中枢地址 (Hub URL)',
+    };
+  }
+  const pinHeaders: Record<string, string> = hubPin ? { 'X-Remote-Pin': hubPin } : {};
+  const body = {
+    action,
+    conversationId: cleanId,
+    targetDevice: deviceId || undefined,
+  };
+  let remoteRes = await postLocalJson(`${candidates[0]}/api/sessions/manage`, body, pinHeaders, 6500);
+  if (!remoteRes.ok && candidates[1]) {
+    remoteRes = await postLocalJson(`${candidates[1]}/api/sessions/manage`, body, pinHeaders, 6500);
+  }
+  if (!remoteRes.ok || remoteRes.data?.ok === false) {
+    return {
+      ok: false,
+      message: String(
+        remoteRes.data?.error || `远程设备会话操作失败 (HTTP ${remoteRes.status})`
+      ),
+    };
+  }
+  return {
+    ok: true,
+    action,
+    conversationId: cleanId,
+    archived: action === 'archive' ? true : action === 'unarchive' ? false : undefined,
+    deleted: action === 'delete' ? true : undefined,
+    message: String(
+      remoteRes.data?.message ||
+        (action === 'delete'
+          ? '🗑️ 已从远程设备永久删除会话'
+          : action === 'archive'
+            ? '📦 已归档远程设备会话'
+            : '↩️ 已恢复远程设备归档会话')
+    ),
+  };
+}
+
 function formatResetCountdownZh(resetIso: string | null | undefined, nowMs: number): string {
   if (!resetIso) return '满额待命';
   const targetMs = Date.parse(resetIso);
@@ -1917,6 +2250,7 @@ interface RemoteHubSessionPayload {
     id?: string;
     title?: string;
     summary?: string;
+    archived?: boolean;
     runState?: string;
     updateTime?: string;
     createTime?: string;
@@ -2049,13 +2383,15 @@ async function fetchMultiDeviceHubSessions(): Promise<{
   const mergedSessionsMap = new Map<string, NonNullable<RemoteHubSessionPayload['sessions']>[number]>();
   if (hubRes && Array.isArray(hubRes.data.sessions)) {
     for (const s of hubRes.data.sessions) {
-      if (s?.id) mergedSessionsMap.set(String(s.id), s);
+      if (s?.id) mergedSessionsMap.set(`${s.deviceId || 'hub'}:${s.id}`, s);
     }
   }
   if (localAgentRes.ok && Array.isArray(localAgentRes.data.sessions)) {
     for (const s of localAgentRes.data.sessions) {
-      if (s?.id && !mergedSessionsMap.has(String(s.id))) {
-        mergedSessionsMap.set(String(s.id), {
+      if (!s?.id) continue;
+      const alreadyInHub = Array.from(mergedSessionsMap.values()).some((ex) => ex.id === s.id);
+      if (!alreadyInHub) {
+        mergedSessionsMap.set(`${localNodeId}:${s.id}`, {
           ...s,
           deviceId: s.deviceId || localNodeId,
           deviceName: s.deviceName || localDeviceName,
@@ -2133,6 +2469,7 @@ async function handleGetAgyHudStatus(): Promise<AgyHudStatusResponse> {
         summary: cleanTranscriptContent(String(hs.summary || '')).slice(0, 58) || '远程设备会话',
         runState: String(hs.runState || 'RUN_STATE_IDLE'),
         isActive: isRun,
+        archived: Boolean(hs.archived),
         statusText: isRun ? '🟢 运行中' : formatRelativeTimeZh(updMs, nowMs),
         updatedAtMs: updMs,
         relativeTimeText: formatRelativeTimeZh(updMs, nowMs),
@@ -2176,7 +2513,7 @@ async function handleGetAgyHudStatus(): Promise<AgyHudStatusResponse> {
     ),
     postLocalJson(
       `http://${ls.address}/product.v1.ConversationService/ListConversations`,
-      { pageSize: 14, includeArchived: false },
+      { pageSize: 60, includeArchived: true },
       headers,
       2500
     ),
@@ -2359,7 +2696,7 @@ async function handleGetAgyHudStatus(): Promise<AgyHudStatusResponse> {
     ? (convListRes.data.conversations as Array<{
         id?: string;
         metadata?: { createTime?: string; tags?: string[]; rootConversationId?: string };
-        annotations?: { title?: string };
+        annotations?: { title?: string; archived?: boolean };
         state?: { summary?: string; runState?: string; updateTime?: string };
       }>)
     : [];
@@ -2422,13 +2759,15 @@ async function handleGetAgyHudStatus(): Promise<AgyHudStatusResponse> {
         : rawSummary || cleanedTitleFallback
       ).slice(0, 58) || '暂无摘要';
 
+    const isArchived = Boolean(c.annotations?.archived);
     convById.set(id, {
       id,
       title,
       summary,
       runState,
-      isActive,
-      statusText,
+      isActive: isArchived ? false : isActive,
+      archived: isArchived,
+      statusText: isArchived ? formatRelativeTimeZh(updatedAtMs, nowMs) : statusText,
       updatedAtMs,
       relativeTimeText: formatRelativeTimeZh(updatedAtMs, nowMs),
       isQuickAsk,
@@ -2452,14 +2791,18 @@ async function handleGetAgyHudStatus(): Promise<AgyHudStatusResponse> {
       if (hs.deviceName) existing.deviceName = devName;
       if (hs.deviceId) existing.deviceId = devId;
       existing.isLocalDevice = isLocal;
+      if (typeof hs.archived === 'boolean' && !isLocal) {
+        existing.archived = hs.archived;
+      }
       continue;
     }
 
     const tags = Array.isArray(hs.tags) ? hs.tags : [];
     const isQuickAsk = tags.includes('kemi-quick-ask');
+    const isArchived = Boolean(hs.archived);
     const runState = String(hs.runState || 'RUN_STATE_IDLE');
     const updatedAtMs = Date.parse(hs.updateTime || hs.createTime || '') || 0;
-    const isActive = runState === 'RUN_STATE_RUNNING';
+    const isActive = !isArchived && runState === 'RUN_STATE_RUNNING';
     const rawTitle = String(hs.title || '').trim();
     const rawSummary = cleanTranscriptContent(String(hs.summary || '')).replace(/\s+/g, ' ').trim();
 
@@ -2469,6 +2812,7 @@ async function handleGetAgyHudStatus(): Promise<AgyHudStatusResponse> {
       summary: (rawSummary || rawTitle).slice(0, 58) || '跨设备同步会话',
       runState,
       isActive,
+      archived: isArchived,
       statusText: isActive ? '🟢 运行中' : formatRelativeTimeZh(updatedAtMs, nowMs),
       updatedAtMs,
       relativeTimeText: formatRelativeTimeZh(updatedAtMs, nowMs),
@@ -2490,7 +2834,15 @@ async function handleGetAgyHudStatus(): Promise<AgyHudStatusResponse> {
   }
 
   const devices = summarizeConversationDevices(conversations, multiHub.hubNodes);
-  const selectedConvs = selectBalancedMultiDeviceConversations(conversations, 16);
+  const activeConvs = selectBalancedMultiDeviceConversations(
+    conversations.filter((c) => !c.archived),
+    24
+  );
+  const archivedConvs = selectBalancedMultiDeviceConversations(
+    conversations.filter((c) => Boolean(c.archived)),
+    40
+  );
+  const selectedConvs = [...activeConvs, ...archivedConvs];
 
   return {
     ok: true,
@@ -2518,6 +2870,7 @@ function summarizeConversationDevices(
       isLocal: n.isLocal,
       totalCount: 0,
       activeCount: 0,
+      archivedCount: 0,
     });
   }
   for (const c of conversations) {
@@ -2531,11 +2884,16 @@ function summarizeConversationDevices(
         isLocal: Boolean(c.isLocalDevice),
         totalCount: 0,
         activeCount: 0,
+        archivedCount: 0,
       };
       byName.set(dName, entry);
     }
-    entry.totalCount++;
-    if (c.isActive) entry.activeCount++;
+    if (c.archived) {
+      entry.archivedCount = (entry.archivedCount ?? 0) + 1;
+    } else {
+      entry.totalCount++;
+      if (c.isActive) entry.activeCount++;
+    }
   }
   return Array.from(byName.values()).sort((a, b) => {
     if (a.isLocal !== b.isLocal) return a.isLocal ? -1 : 1;
@@ -2607,7 +2965,7 @@ function detectRecentDiskBrainActivity(
   if (!fs.existsSync(brainDir)) return out;
 
   let roleCache: Record<string, { role?: string; rootConversationId?: string; ts?: number }> = {};
-  const roleCachePath = path.join(os.tmpdir(), 'kemi-conv-roles.json');
+  const roleCachePath = path.join(os.tmpdir(), 'kemi-conv-roles-v2.json');
   if (fs.existsSync(roleCachePath)) {
     try {
       roleCache = JSON.parse(fs.readFileSync(roleCachePath, 'utf8')) || {};
@@ -3839,6 +4197,7 @@ function loadPersistedSettings(): void {
         backgroundDim: normalizeBackgroundDim(raw.backgroundDim, 0.18),
         cursorTrailMode: normalizeCursorTrailMode(raw.cursorTrailMode, 'fluorescence'),
         cursorTrailColor: normalizeHexColor(raw.cursorTrailColor, '#4fd1c5'),
+        stateControlMode: (raw.stateControlMode === 'manual' ? 'manual' : 'auto') as StateControlMode,
         alwaysOnTop: typeof raw.alwaysOnTop === 'boolean' ? raw.alwaysOnTop : true,
       };
       const migratingToV8 = schemaVer < 12;
@@ -4602,6 +4961,12 @@ function applySettingsPatch(patch: SettingsPatch): AppSettings {
       settings.cursorTrailColor ?? '#4fd1c5'
     );
   }
+  const switchedBackToAutoState =
+    'stateControlMode' in cleanPatch && cleanPatch.stateControlMode === 'auto';
+  if ('stateControlMode' in cleanPatch) {
+    cleanPatch.stateControlMode =
+      cleanPatch.stateControlMode === 'manual' ? 'manual' : 'auto';
+  }
   if ('widgetSizePreset' in cleanPatch) {
     cleanPatch.widgetSizePreset = normalizeWidgetSizePreset(cleanPatch.widgetSizePreset);
   }
@@ -4752,6 +5117,10 @@ function applySettingsPatch(patch: SettingsPatch): AppSettings {
   trayMenuUpdater?.();
   sendToAllWindows('kemi:settings-changed', settings);
   eventServer?.broadcast({ type: 'settings', payload: settings });
+  if (switchedBackToAutoState) {
+    // Immediately reconcile live state from Language Server & Main Transcript when user switches back to `🤖 自动识别`!
+    void reconcileLiveSubagentCountFromLs(true);
+  }
   return settings;
 }
 
@@ -4883,11 +5252,76 @@ async function runLocalAgyGoOnlineInteractive(): Promise<GoOnlineHubResult> {
 }
 
 const SUBAGENT_ROOT_FALLBACK_KEY = '__default_project__';
+const SWARM_DAEMON_TRANSCRIPT_RE =
+  /swarm_monitor|swarm_narrator|You are this swarm's stall monitor|You are this swarm's narrator/;
+const swarmDaemonConvCache = new Map<string, boolean>();
+const knownMainConversationIds = new Set<string>();
+
+function isSystemSwarmDaemonConversation(convId: string): boolean {
+  const clean = (convId || '').trim();
+  if (!CONVERSATION_UUID_RE.test(clean)) return false;
+  if (swarmDaemonConvCache.has(clean)) return swarmDaemonConvCache.get(clean)!;
+  const candidates = [
+    path.join(
+      os.homedir(),
+      '.gemini',
+      'antigravity',
+      'brain',
+      clean,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl'
+    ),
+    path.join(
+      os.homedir(),
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      clean,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl'
+    ),
+  ];
+  for (const fp of candidates) {
+    try {
+      if (!fs.existsSync(fp)) continue;
+      const fd = fs.openSync(fp, 'r');
+      const buf = Buffer.alloc(4096);
+      const bytesRead = fs.readSync(fd, buf, 0, 4096, 0);
+      fs.closeSync(fd);
+      if (bytesRead <= 0) continue;
+      const isDaemon = SWARM_DAEMON_TRANSCRIPT_RE.test(
+        buf.subarray(0, bytesRead).toString('utf8')
+      );
+      if (isDaemon || bytesRead >= 200) {
+        swarmDaemonConvCache.set(clean, isDaemon);
+      }
+      return isDaemon;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+function purgeIdFromAllSubagentMaps(convId: string): void {
+  if (!convId) return;
+  for (const subMap of activeSubagentsByRoot.values()) {
+    subMap.delete(convId);
+  }
+}
 
 function pruneActiveSubagents(now: number): void {
   for (const [rootKey, subMap] of activeSubagentsByRoot.entries()) {
     for (const [subId, ts] of subMap.entries()) {
-      if (now - ts > 30_000) {
+      if (
+        now - ts > 30_000 ||
+        subId === rootKey ||
+        subId === currentRespondingRootId ||
+        knownMainConversationIds.has(subId) ||
+        isSystemSwarmDaemonConversation(subId)
+      ) {
         subMap.delete(subId);
       }
     }
@@ -4948,10 +5382,40 @@ async function reconcileLiveSubagentCountFromLs(force = false): Promise<number> 
 
     const ls = await discoverAntigravityLs();
     if (!ls) {
-      const hookOnlyCount = getHookActiveSubagentCountForCurrentRoot(Date.now());
+      const nowOffTs = Date.now();
+      const hookOnlyCount = getHookActiveSubagentCountForCurrentRoot(nowOffTs);
       liveProjectSubagentCount = hookOnlyCount;
-      if (petState.subagentCount !== hookOnlyCount) {
-        petState = { ...petState, subagentCount: hookOnlyCount, updatedAt: Date.now() };
+      const isManualMode = (settings.stateControlMode ?? 'auto') === 'manual';
+
+      // Rule 6(b): Client / LS disconnect mid-turn while Main Session was actively running with 0 subagents!
+      if (
+        !isManualMode &&
+        hookOnlyCount === 0 &&
+        (mainTranscriptWatch.wasMainRunning ||
+          activeMainAgentState === 'thinking' ||
+          activeMainAgentState === 'working')
+      ) {
+        mainTranscriptWatch.wasMainRunning = false;
+        activeMainAgentState = 'error';
+        activeMainAgentUpdatedAt = nowOffTs;
+        petState = {
+          ...petState,
+          state: 'error',
+          actorRole: 'main',
+          subagentCount: 0,
+          icon: 'alert',
+          message: 'Antigravity 服务连接中断（主会话意外断开）',
+          updatedAt: nowOffTs,
+        };
+        sendToAllWindows('kemi:pet-state-changed', petState);
+        eventServer?.broadcast({ type: 'event', payload: petState });
+        syncAutoStateToLocalNodeAgent('error', {
+          subagentCount: 0,
+          icon: 'alert',
+          message: petState.message,
+        });
+      } else if (petState.subagentCount !== hookOnlyCount) {
+        petState = { ...petState, subagentCount: hookOnlyCount, updatedAt: nowOffTs };
         sendToAllWindows('kemi:pet-state-changed', petState);
         eventServer?.broadcast({ type: 'event', payload: petState });
       }
@@ -4979,6 +5443,15 @@ async function reconcileLiveSubagentCountFromLs(force = false): Promise<number> 
           })
         : [];
 
+    for (const tc of topConvs) {
+      const tid = String(tc?.id || '').trim();
+      const tpId = String(tc?.metadata?.parentConversationId || '').trim();
+      const trId = String(tc?.metadata?.rootConversationId || '').trim();
+      if (tid && !tpId && (!trId || trId === tid)) {
+        knownMainConversationIds.add(tid);
+        purgeIdFromAllSubagentMaps(tid);
+      }
+    }
     if (topConvs.length > 0 && !agyStatus.connected) {
       agyStatus = {
         connected: true,
@@ -5032,9 +5505,10 @@ async function reconcileLiveSubagentCountFromLs(force = false): Promise<number> 
       const idleDirectChildren: string[] = [];
       for (const ch of children) {
         const cid = String(ch?.id || '').trim();
-        if (!cid || cid === rootId) continue;
+        if (!cid || cid === rootId || knownMainConversationIds.has(cid)) continue;
         const tags = Array.isArray(ch?.metadata?.tags) ? ch.metadata!.tags! : [];
         if (tags.includes('kemi-quick-ask')) continue;
+        if (isSystemSwarmDaemonConversation(cid)) continue;
         const pId = String(ch?.metadata?.parentConversationId || '').trim();
         const rId = String(ch?.metadata?.rootConversationId || '').trim();
         if (rId !== rootId && pId !== rootId) continue;
@@ -5065,7 +5539,15 @@ async function reconcileLiveSubagentCountFromLs(force = false): Promise<number> 
           for (const gc of grandChildren) {
             const gcid = String(gc?.id || '').trim();
             const tags = Array.isArray(gc?.metadata?.tags) ? gc.metadata!.tags! : [];
-            if (!gcid || tags.includes('kemi-quick-ask')) continue;
+            if (
+              !gcid ||
+              gcid === rootId ||
+              knownMainConversationIds.has(gcid) ||
+              tags.includes('kemi-quick-ask') ||
+              isSystemSwarmDaemonConversation(gcid)
+            ) {
+              continue;
+            }
             if (gc?.state?.runState === 'RUN_STATE_RUNNING') {
               activeDirectChildren.push(gcid);
             } else {
@@ -5093,11 +5575,19 @@ async function reconcileLiveSubagentCountFromLs(force = false): Promise<number> 
 
     if (chosenRootId) {
       currentRespondingRootId = chosenRootId;
+      knownMainConversationIds.add(chosenRootId);
+      purgeIdFromAllSubagentMaps(chosenRootId);
+      runningSubIds.delete(chosenRootId);
       const hookMap = activeSubagentsByRoot.get(chosenRootId);
       if (hookMap) {
         const curTs = Date.now();
         for (const [subId, ts] of hookMap.entries()) {
-          if (explicitlyIdleSubIds.has(subId)) {
+          if (
+            subId === chosenRootId ||
+            knownMainConversationIds.has(subId) ||
+            isSystemSwarmDaemonConversation(subId) ||
+            explicitlyIdleSubIds.has(subId)
+          ) {
             hookMap.delete(subId);
           } else if (curTs - ts <= 12_000) {
             runningSubIds.add(subId);
@@ -5108,7 +5598,14 @@ async function reconcileLiveSubagentCountFromLs(force = false): Promise<number> 
         const syncMap = getActiveSubagentMapForRoot(chosenRootId, true)!;
         const curTs = Date.now();
         for (const id of runningSubIds) {
-          if (!syncMap.has(id)) syncMap.set(id, curTs);
+          if (
+            id !== chosenRootId &&
+            !knownMainConversationIds.has(id) &&
+            !isSystemSwarmDaemonConversation(id) &&
+            !syncMap.has(id)
+          ) {
+            syncMap.set(id, curTs);
+          }
         }
       }
     }
@@ -5116,39 +5613,119 @@ async function reconcileLiveSubagentCountFromLs(force = false): Promise<number> 
     const nextCount = runningSubIds.size;
     liveProjectSubagentCount = nextCount;
     const nowTs = Date.now();
-    const isManualControlPreview =
-      petState.source === 'control' && nowTs - petState.updatedAt < 15_000;
+    const isManualControlLocked = (settings.stateControlMode ?? 'auto') === 'manual';
+
+    const transcriptInspection = chosenRootId
+      ? inspectMainTranscriptTail(chosenRootId, nowTs)
+      : {
+          exists: false,
+          grew: false,
+          hasStreamingOutput: false,
+          waitingForUser: false,
+          fatalErrorMessage: null,
+          errorSig: '',
+        };
+
+    mainTranscriptWatch.wasMainRunning = Boolean(chosenRootIsRunning);
 
     let nextState = petState.state;
     let nextIcon = petState.icon;
     let nextMessage = petState.message;
 
-    if (!isManualControlPreview) {
-      if (nextCount > 0) {
-        if (
-          petState.state !== 'waiting_input' &&
-          petState.state !== 'error' &&
-          petState.state !== 'celebrate'
+    if (!isManualControlLocked) {
+      const mainHookFresh =
+        activeMainAgentState !== 'idle' &&
+        activeMainAgentState !== 'celebrate' &&
+        activeMainAgentState !== 'subagents' &&
+        nowTs - activeMainAgentUpdatedAt < 25_000;
+
+      const lastMainActivityTs = Math.max(
+        mainTranscriptWatch.lastProgressAt || nowTs,
+        activeMainAgentUpdatedAt || 0
+      );
+      const isMainStalled =
+        (chosenRootIsRunning ||
+          activeMainAgentState === 'thinking' ||
+          activeMainAgentState === 'working') &&
+        nextCount === 0 &&
+        activeMainAgentState !== 'waiting_input' &&
+        nowTs - lastMainActivityTs >= 95_000;
+
+      // Rule 6(a): Genuine Upstream Google API / Quota / Network Disconnect Error in Main Transcript Tail
+      if (
+        transcriptInspection.fatalErrorMessage &&
+        transcriptInspection.errorSig !== mainTranscriptWatch.lastErrorSig &&
+        !chosenRootIsRunning
+      ) {
+        mainTranscriptWatch.lastErrorSig = transcriptInspection.errorSig;
+        activeMainAgentState = 'error';
+        activeMainAgentUpdatedAt = nowTs;
+        nextState = 'error';
+        nextIcon = 'alert';
+        nextMessage = transcriptInspection.fatalErrorMessage;
+      } else if (isMainStalled) {
+        // Rule 6(c): Main Session Stall Watchdog (>= 95s in thinking/working with 0 subagents & 0 transcript growth)
+        activeMainAgentState = 'error';
+        nextState = 'error';
+        nextIcon = 'alert';
+        nextMessage = '主会话响应超时或连接中断';
+      } else if (chosenRootIsRunning || mainHookFresh) {
+        // Auto-clear previous stall/error once new main transcript progress arrives!
+        if (activeMainAgentState === 'error' && transcriptInspection.grew) {
+          activeMainAgentState = transcriptInspection.hasStreamingOutput ? 'working' : 'thinking';
+          activeMainAgentUpdatedAt = nowTs;
+        }
+
+        if (activeMainAgentState === 'error' && !transcriptInspection.grew && !chosenRootIsRunning) {
+          nextState = 'error';
+          nextIcon = 'alert';
+        } else if (
+          activeMainAgentState === 'waiting_input' ||
+          transcriptInspection.waitingForUser
         ) {
+          // Rule 4: Waiting for user confirmation / question
+          activeMainAgentState = 'waiting_input';
+          nextState = 'waiting_input';
+          nextIcon = 'question';
+          nextMessage = '等待你的确认与输入';
+        } else if (
+          activeMainAgentState === 'working' ||
+          (chosenRootIsRunning && transcriptInspection.hasStreamingOutput && transcriptInspection.grew)
+        ) {
+          // Rule 3: Main Session executing tools OR streaming output content (Main Session Priority even if nextCount > 0!)
+          activeMainAgentState = 'working';
+          nextState = 'working';
+          nextIcon = 'keyboard';
+          nextMessage = petState.toolName ? `正在执行 ${petState.toolName}` : '主会话正在输出与执行…';
+        } else {
+          // Rule 2: Main Session thinking (Main Session Priority even if nextCount > 0!)
+          if (activeMainAgentState === 'idle' || activeMainAgentState === 'subagents') {
+            activeMainAgentState = 'thinking';
+          }
+          nextState = activeMainAgentState === 'error' ? 'error' : 'thinking';
+          nextIcon = nextState === 'error' ? 'alert' : 'star';
+          if (nextState === 'thinking') {
+            nextMessage = nextCount > 0 ? `主会话正在思考（后台 ${nextCount} 个子代理协同）` : '正在思考…';
+          }
+        }
+      } else if (nextCount > 0 || nowTs < mainHandoffGraceUntil) {
+        // Rule 5: Main Session has parked / delegated while subagents are working (or waking within 8s handoff grace window) -> `🪐 多代理 Subagents`
+        const effectiveSubs = Math.max(nextCount, nowTs < mainHandoffGraceUntil ? 1 : 0);
+        if (petState.state !== 'celebrate' && petState.state !== 'waiting_input' && petState.state !== 'error') {
+          activeMainAgentState = 'idle';
           nextState = 'subagents';
           nextIcon = 'star';
-          nextMessage = `当前项目 ${nextCount} 个子智能体并行协同中`;
+          nextMessage =
+            nextCount > 0
+              ? `当前项目 ${nextCount} 个子智能体并行协同中`
+              : '主会话已完成交接，子智能体继续执行中…';
+          if (effectiveSubs > nextCount) {
+            liveProjectSubagentCount = effectiveSubs;
+          }
         }
-      } else if (petState.state === 'subagents') {
-        const mainRecentlyBusy =
-          chosenRootIsRunning ||
-          (activeMainAgentState !== 'idle' &&
-            activeMainAgentState !== 'celebrate' &&
-            activeMainAgentState !== 'subagents' &&
-            nowTs - activeMainAgentUpdatedAt < 25_000);
-        if (mainRecentlyBusy) {
-          nextState =
-            activeMainAgentState !== 'idle' && activeMainAgentState !== 'subagents'
-              ? activeMainAgentState
-              : 'thinking';
-          nextIcon = nextState === 'working' ? 'keyboard' : 'star';
-          nextMessage = '主智能体正在整合结果…';
-        } else {
+      } else {
+        // Rule 1: ALL sessions (Main Session AND all subagents) are idle/finished!
+        if (petState.state !== 'celebrate' && petState.state !== 'error') {
           activeMainAgentState = 'idle';
           nextState = 'idle';
           nextIcon = 'none';
@@ -5157,21 +5734,31 @@ async function reconcileLiveSubagentCountFromLs(force = false): Promise<number> 
       }
     }
 
+    const displayCount = Math.max(nextCount, !isManualControlLocked && nextState === 'subagents' && nowTs < mainHandoffGraceUntil ? 1 : 0);
     if (
-      petState.subagentCount !== nextCount ||
+      petState.subagentCount !== displayCount ||
       petState.state !== nextState ||
       (nextState === 'subagents' && petState.message !== nextMessage)
     ) {
+      const stateChanged = petState.state !== nextState;
       petState = {
         ...petState,
         state: nextState,
-        subagentCount: nextCount,
+        subagentCount: displayCount,
         icon: nextIcon,
         message: nextMessage,
         updatedAt: nowTs,
       };
       sendToAllWindows('kemi:pet-state-changed', petState);
       eventServer?.broadcast({ type: 'event', payload: petState });
+      if (stateChanged && !isManualControlLocked) {
+        syncAutoStateToLocalNodeAgent(nextState, {
+          conversationId: chosenRootId,
+          subagentCount: displayCount,
+          icon: nextIcon,
+          message: nextMessage,
+        });
+      }
     }
 
     return nextCount;
@@ -5213,9 +5800,17 @@ function handleEventPayload(payload: EventPayload): PetRuntimeState {
 
   const actorRole: ActorRole = payload.actorRole === 'subagent' ? 'subagent' : 'main';
   const incomingState = payload.state ?? petState.state;
+  const payloadConvId = (payload.conversationId || '').trim();
+  if (payloadConvId && payload.source === 'agy-hook' && isSystemSwarmDaemonConversation(payloadConvId)) {
+    return petState;
+  }
+  if (actorRole === 'main' && payloadConvId) {
+    knownMainConversationIds.add(payloadConvId);
+    purgeIdFromAllSubagentMaps(payloadConvId);
+  }
   const payloadRootId = (
     payload.rootConversationId ||
-    (actorRole === 'main' ? payload.conversationId : '') ||
+    (actorRole === 'main' ? payloadConvId : '') ||
     ''
   ).trim();
 
@@ -5244,15 +5839,38 @@ function handleEventPayload(payload: EventPayload): PetRuntimeState {
     }
   }
 
-  // Auto-return from renderer celebrate -> idle
+  const isManualControlClick = payload.source === 'control';
+  const isManualTestClick = payload.source === 'control-test';
+  if (isManualControlClick && (settings.stateControlMode ?? 'auto') !== 'manual') {
+    applySettingsPatch({ stateControlMode: 'manual' });
+  }
+  const isLockedManualMode =
+    !isManualControlClick &&
+    !isManualTestClick &&
+    (settings.stateControlMode ?? 'auto') === 'manual';
+
+  // Auto-return from renderer celebrate -> idle (or back to subagents if subagents are working!)
   if (payload.source === 'auto-return') {
+    if (isLockedManualMode) {
+      return petState;
+    }
     const activeSubs = Math.max(liveProjectSubagentCount, getHookActiveSubagentCountForCurrentRoot(now));
+    const mainBusy =
+      activeMainAgentState === 'thinking' ||
+      activeMainAgentState === 'working' ||
+      activeMainAgentState === 'waiting_input' ||
+      activeMainAgentState === 'error';
+    const nextSt: PetState = mainBusy
+      ? activeMainAgentState
+      : activeSubs > 0
+        ? 'subagents'
+        : incomingState;
     petState = {
       ...petState,
-      state: activeSubs > 0 ? 'subagents' : incomingState,
+      state: nextSt,
       subagentCount: activeSubs,
       completionSignal: undefined,
-      icon: activeSubs > 0 ? 'star' : 'none',
+      icon: nextSt === 'subagents' ? 'star' : 'none',
       source: 'auto-return',
       updatedAt: now,
     };
@@ -5262,8 +5880,49 @@ function handleEventPayload(payload: EventPayload): PetRuntimeState {
     return petState;
   }
 
-  // 1. Completion Event (`state === 'celebrate'`): distinguish Main Agent vs. Subagent independently!
-  if (incomingState === 'celebrate') {
+  if (actorRole === 'main' && payload.source === 'agy-hook') {
+    if (payload.hookEventName === 'PreInvocation') {
+      mainTurnDelegatedToSubagent = false;
+    } else if (
+      payload.delegatedToSubagent === true ||
+      payload.handoffToSubagents === true ||
+      payload.toolName === 'invoke_subagent' ||
+      payload.toolName === 'send_message' ||
+      payload.toolName === 'run_workflow'
+    ) {
+      mainTurnDelegatedToSubagent = true;
+    }
+  }
+
+  // Track background state even while locked in manual preview mode, without overriding manual stage preview
+  if (isLockedManualMode) {
+    if (actorRole === 'subagent') {
+      if (incomingState === 'celebrate' && payload.conversationId) {
+        for (const subMap of activeSubagentsByRoot.values()) {
+          subMap.delete(payload.conversationId);
+        }
+      } else if (
+        (incomingState === 'thinking' || incomingState === 'working' || incomingState === 'subagents') &&
+        payload.conversationId
+      ) {
+        const rootKey = payloadRootId || currentRespondingRootId;
+        getActiveSubagentMapForRoot(rootKey, true)!.set(payload.conversationId, now);
+      }
+      liveProjectSubagentCount = Math.max(0, getHookActiveSubagentCountForCurrentRoot(now));
+    } else {
+      activeMainAgentState = incomingState === 'celebrate' ? 'idle' : incomingState;
+      activeMainAgentUpdatedAt = now;
+    }
+    if (petState.subagentCount !== liveProjectSubagentCount) {
+      petState = { ...petState, subagentCount: liveProjectSubagentCount, updatedAt: now };
+      sendToAllWindows('kemi:pet-state-changed', petState);
+      eventServer?.broadcast({ type: 'event', payload: petState });
+    }
+    return petState;
+  }
+
+  // 1. Completion Event (`state === 'celebrate'`): Main Session vs Subagent + CRITICAL SUBAGENT HANDOFF!
+  if (incomingState === 'celebrate' && !isManualControlClick) {
     if (actorRole === 'subagent') {
       if (payload.conversationId) {
         for (const subMap of activeSubagentsByRoot.values()) {
@@ -5273,80 +5932,156 @@ function handleEventPayload(payload: EventPayload): PetRuntimeState {
     } else {
       activeMainAgentState = 'idle';
       activeMainAgentUpdatedAt = now;
+      mainTranscriptWatch.wasMainRunning = false;
     }
 
     const remainingHookSubs = getHookActiveSubagentCountForCurrentRoot(now);
     liveProjectSubagentCount =
       actorRole === 'subagent'
-        ? Math.max(0, Math.min(liveProjectSubagentCount - 1, remainingHookSubs))
-        : remainingHookSubs;
+        ? Math.max(0, Math.min(Math.max(0, liveProjectSubagentCount - 1), remainingHookSubs))
+        : Math.max(liveProjectSubagentCount, remainingHookSubs);
 
-    const mode: AgentCompletionFeedbackMode =
-      actorRole === 'subagent'
-        ? (settings.subagentDoneMode ?? 'sound_only')
-        : (settings.mainAgentDoneMode ?? 'both');
-    const playSound = mode === 'both' || mode === 'sound_only';
-    const playMotion = mode === 'both' || mode === 'motion_only';
+    // CRITICAL SUBAGENT HANDOFF LOGIC (Rule 5 + #273 0.2s–2s handoff race protection):
+    // When the Main Session finishes outputting text to delegate work (`Stop` on main session while `activeSubagents > 0`
+    // OR this turn just invoked a delegation/handoff tool like `invoke_subagent`, `send_message`, `run_workflow`, `swarm(add)`, `post_message(@worker)`),
+    // the task is handed off to subagents, NOT completely finished! Transition straight into `🪐 多代理 Subagents` with ZERO celebrate!
+    const didDelegateInThisTurn =
+      actorRole === 'main' &&
+      !isManualTestClick &&
+      Boolean(mainTurnDelegatedToSubagent || payload.handoffToSubagents);
+    if (actorRole === 'main') {
+      mainTurnDelegatedToSubagent = false;
+    }
 
-    const completionSignal: CompletionSignal = {
-      seq: ++completionSignalSeq,
-      actorRole,
-      mode,
-      playSound,
-      playMotion,
-      timestamp: now,
+    const applyMainToSubagentsHandoff = (activeCount: number): PetRuntimeState => {
+      const shownCount = Math.max(1, activeCount);
+      liveProjectSubagentCount = shownCount;
+      mainHandoffGraceUntil = Date.now() + 8000;
+      const handoffMsg = '主会话已完成交接，子智能体继续执行中…';
+      petState = {
+        state: 'subagents',
+        actorRole: 'main',
+        completionSignal: undefined,
+        toolName: undefined,
+        subagentCount: shownCount,
+        message: handoffMsg,
+        icon: 'star',
+        source: payload.source || 'agy-hook',
+        updatedAt: Date.now(),
+      };
+      sendToAllWindows('kemi:pet-state-changed', petState);
+      eventServer?.broadcast({ type: 'event', payload: petState });
+      syncAutoStateToLocalNodeAgent('subagents', {
+        conversationId: payloadRootId,
+        subagentCount: shownCount,
+        icon: 'star',
+        message: handoffMsg,
+      });
+      void reconcileLiveSubagentCountFromLs(true);
+      return petState;
     };
 
-    let resolvedState: PetState;
-    let resolvedIcon: string | undefined;
+    if (actorRole === 'main' && !isManualTestClick && (liveProjectSubagentCount > 0 || didDelegateInThisTurn)) {
+      return applyMainToSubagentsHandoff(liveProjectSubagentCount);
+    }
 
-    if (playMotion) {
-      resolvedState = 'celebrate';
-      resolvedIcon = payload.icon ?? 'confetti';
-    } else if (actorRole === 'main') {
-      resolvedState = liveProjectSubagentCount > 0 ? 'subagents' : 'idle';
-      resolvedIcon = liveProjectSubagentCount > 0 ? 'star' : 'none';
-    } else {
+    const emitVerifiedCompletion = (verifiedSubCount: number): PetRuntimeState => {
+      const mode: AgentCompletionFeedbackMode =
+        actorRole === 'subagent'
+          ? (settings.subagentDoneMode ?? 'sound_only')
+          : (settings.mainAgentDoneMode ?? 'both');
+      const playSound = mode === 'both' || mode === 'sound_only';
+      const playMotion = mode === 'both' || mode === 'motion_only';
+      const ts = Date.now();
+
+      const completionSignal: CompletionSignal = {
+        seq: ++completionSignalSeq,
+        actorRole,
+        mode,
+        playSound,
+        playMotion,
+        timestamp: ts,
+      };
+
       const mainStillBusy =
         activeMainAgentState !== 'idle' &&
         activeMainAgentState !== 'celebrate' &&
-        now - activeMainAgentUpdatedAt < 90_000;
-      if (liveProjectSubagentCount > 0) {
-        resolvedState = 'subagents';
-        resolvedIcon = 'star';
+        activeMainAgentState !== 'subagents' &&
+        ts - activeMainAgentUpdatedAt < 45_000;
+
+      let resolvedState: PetState;
+      let resolvedIcon: string | undefined;
+
+      if (playMotion) {
+        resolvedState = 'celebrate';
+        resolvedIcon = payload.icon ?? 'confetti';
+      } else if (actorRole === 'main') {
+        resolvedState = verifiedSubCount > 0 ? 'subagents' : 'idle';
+        resolvedIcon = verifiedSubCount > 0 ? 'star' : 'none';
       } else if (mainStillBusy) {
         resolvedState = activeMainAgentState;
         resolvedIcon = petState.icon;
-      } else if (petState.state === 'celebrate' || petState.state === 'subagents') {
+      } else if (verifiedSubCount > 0) {
+        resolvedState = 'subagents';
+        resolvedIcon = 'star';
+      } else {
         resolvedState = 'idle';
         resolvedIcon = 'none';
-      } else {
-        resolvedState = petState.state;
-        resolvedIcon = petState.icon;
       }
-    }
 
-    petState = {
-      state: resolvedState,
-      actorRole,
-      completionSignal,
-      toolName: payload.toolName !== undefined ? payload.toolName : petState.toolName,
-      subagentCount: liveProjectSubagentCount,
-      message:
-        payload.message !== undefined
-          ? payload.message
-          : actorRole === 'subagent'
-            ? '子代理完成阶段进度'
-            : '任务完成！',
-      icon: resolvedIcon,
-      source: payload.source || 'system',
-      updatedAt: now,
+      petState = {
+        state: resolvedState,
+        actorRole,
+        completionSignal,
+        toolName: payload.toolName !== undefined ? payload.toolName : petState.toolName,
+        subagentCount: verifiedSubCount,
+        message:
+          payload.message !== undefined
+            ? payload.message
+            : actorRole === 'subagent'
+              ? '子代理完成阶段进度'
+              : '任务完成！',
+        icon: resolvedIcon,
+        source: payload.source || 'system',
+        updatedAt: ts,
+      };
+
+      sendToAllWindows('kemi:pet-state-changed', petState);
+      eventServer?.broadcast({ type: 'event', payload: petState });
+      if (actorRole === 'main') {
+        syncAutoStateToLocalNodeAgent(resolvedState, {
+          conversationId: payloadRootId,
+          subagentCount: verifiedSubCount,
+          icon: resolvedIcon,
+          message: petState.message,
+        });
+      }
+      return petState;
     };
 
-    sendToAllWindows('kemi:pet-state-changed', petState);
-    eventServer?.broadcast({ type: 'event', payload: petState });
+    // If Main Session `Stop` has cached subagent count === 0 and came from real `agy-hook`,
+    // double-check live Language Server `reconcileLiveSubagentCountFromLs(true)` (~20ms) BEFORE firing final `celebrate`!
+    if (actorRole === 'main' && !isManualTestClick && payload.source === 'agy-hook') {
+      void reconcileLiveSubagentCountFromLs(true)
+        .then((liveLsCount) => {
+          if ((settings.stateControlMode ?? 'auto') === 'manual') return;
+          if (liveLsCount > 0 || mainTurnDelegatedToSubagent) {
+            applyMainToSubagentsHandoff(liveLsCount);
+          } else {
+            emitVerifiedCompletion(0);
+          }
+        })
+        .catch(() => {
+          if ((settings.stateControlMode ?? 'auto') !== 'manual') {
+            emitVerifiedCompletion(0);
+          }
+        });
+      return petState;
+    }
+
+    const completedState = emitVerifiedCompletion(liveProjectSubagentCount);
     void reconcileLiveSubagentCountFromLs(true);
-    return petState;
+    return completedState;
   }
 
   // 2. Non-Completion Events from a Background Subagent (`actorRole === 'subagent'`)
@@ -5361,16 +6096,40 @@ function handleEventPayload(payload: EventPayload): PetRuntimeState {
       incomingState === 'subagents'
     ) {
       const rootKey = payloadRootId || currentRespondingRootId;
-      if (payloadRootId) currentRespondingRootId = payloadRootId;
-      if (payload.conversationId) {
+      if (payloadRootId) {
+        currentRespondingRootId = payloadRootId;
+        knownMainConversationIds.add(payloadRootId);
+        purgeIdFromAllSubagentMaps(payloadRootId);
+      }
+      if (
+        payloadConvId &&
+        payloadConvId !== rootKey &&
+        payloadConvId !== currentRespondingRootId &&
+        !knownMainConversationIds.has(payloadConvId) &&
+        !isSystemSwarmDaemonConversation(payloadConvId)
+      ) {
         const subMap = getActiveSubagentMapForRoot(rootKey, true)!;
-        subMap.set(payload.conversationId, now);
+        subMap.set(payloadConvId, now);
       }
       const hookCount = getHookActiveSubagentCountForCurrentRoot(now);
       const liveSubCount = Math.max(liveProjectSubagentCount, hookCount);
       liveProjectSubagentCount = liveSubCount;
 
-      if (petState.state !== 'waiting_input' && petState.state !== 'error') {
+      // Main Session Priority: do NOT overwrite `thinking`, `working`, `waiting_input`, `error`, or `celebrate` if Main Session is actively running!
+      const mainCurrentlyActive =
+        (activeMainAgentState === 'thinking' ||
+          activeMainAgentState === 'working' ||
+          activeMainAgentState === 'waiting_input' ||
+          activeMainAgentState === 'error') &&
+        now - activeMainAgentUpdatedAt < 45_000;
+
+      if (mainCurrentlyActive || petState.state === 'waiting_input' || petState.state === 'error' || petState.state === 'celebrate') {
+        if (petState.subagentCount !== liveSubCount) {
+          petState = { ...petState, subagentCount: liveSubCount, updatedAt: now };
+          sendToAllWindows('kemi:pet-state-changed', petState);
+          eventServer?.broadcast({ type: 'event', payload: petState });
+        }
+      } else {
         petState = {
           state: 'subagents',
           actorRole: 'subagent',
@@ -5390,10 +6149,16 @@ function handleEventPayload(payload: EventPayload): PetRuntimeState {
     }
   }
 
-  // 3. Main Agent / Manual Control Panel Non-Completion Event
-  if (actorRole === 'main') {
+  // 3. Main Agent (`actorRole === 'main'`) or Manual Control Panel Event
+  if (actorRole === 'main' && !isManualControlClick) {
     activeMainAgentState = incomingState;
     activeMainAgentUpdatedAt = now;
+    mainTranscriptWatch.lastProgressAt = now;
+    if (incomingState === 'thinking' || incomingState === 'working') {
+      mainTranscriptWatch.wasMainRunning = true;
+    } else if (incomingState === 'idle') {
+      mainTranscriptWatch.wasMainRunning = false;
+    }
     if (payloadRootId && incomingState !== 'idle') {
       currentRespondingRootId = payloadRootId;
     }
@@ -5403,17 +6168,23 @@ function handleEventPayload(payload: EventPayload): PetRuntimeState {
     liveProjectSubagentCount,
     getHookActiveSubagentCountForCurrentRoot(now)
   );
-  const effectiveState: PetState =
-    payload.source === 'agy-hook' &&
-    currentLiveCount > 0 &&
-    (incomingState === 'thinking' || incomingState === 'working')
-      ? 'subagents'
-      : incomingState;
+  // Rule 2 & Rule 3: Main Session `thinking` / `working` / `waiting_input` / `error` takes top priority even when subagents > 0!
+  const effectiveState: PetState = incomingState;
 
   petState = {
     state: effectiveState,
     actorRole,
-    completionSignal: undefined,
+    completionSignal:
+      isManualControlClick && incomingState === 'celebrate'
+        ? {
+            seq: ++completionSignalSeq,
+            actorRole: 'main',
+            mode: 'both',
+            playSound: true,
+            playMotion: true,
+            timestamp: now,
+          }
+        : undefined,
     toolName: payload.toolName !== undefined ? payload.toolName : petState.toolName,
     subagentCount: currentLiveCount,
     message: payload.message !== undefined ? payload.message : petState.message,
@@ -6169,6 +6940,10 @@ function registerIpcHandlers(): void {
     return handleAgySessionReply(payload);
   });
 
+  ipcMain.handle('kemi:manage-agy-session', (_e, payload: AgyManageSessionPayload) => {
+    return handleManageAgySession(payload);
+  });
+
   ipcMain.handle('kemi:get-now-playing', () => {
     return getEffectiveNowPlayingInfo();
   });
@@ -6719,6 +7494,7 @@ if (!gotLock) {
       onGetAgyHudStatus: () => handleGetAgyHudStatus(),
       onGetAgySessionDetail: (payload) => handleGetAgySessionDetail(payload),
       onAgySessionReply: (payload) => handleAgySessionReply(payload),
+      onManageAgySession: (payload) => handleManageAgySession(payload),
       onTestSpectrumTone: async (payload) => {
         if (!holoWindow || holoWindow.isDestroyed()) return null;
         const active = payload.active !== false;

@@ -2,7 +2,7 @@ import {
   mountWebHoloStage,
   createCursorTrailOverlay,
   installGlobalTactileButtons,
-} from '/holo-bundle/web-holo-stage.js?v=4.8';
+} from '/holo-bundle/web-holo-stage.js?v=4.9';
 
 const PIN_STORAGE_KEY = 'agy_mobile_remote_pin';
 const PREFS_STORAGE_KEY = 'agy_holo_web_prefs_v1';
@@ -105,6 +105,9 @@ const state = {
   quotaSourceDevice: null,
   desktopAudio: null,
   selectedDevice: 'all',
+  sessionArchiveView: 'active', // 'active' | 'archived'
+  pendingDeleteConfirms: new Map(), // Map<sessionKey, timeoutId>
+  managingSessionKeys: new Set(),
   // In-session multi-turn chat state
   activeSessionKey: null,
   activeSessionId: '',
@@ -151,6 +154,7 @@ const els = {
   topAudioMenuBtn: document.getElementById('topAudioMenuBtn'),
   topAudioBtnLabel: document.getElementById('topAudioBtnLabel'),
   audioPopover: document.getElementById('audioPopover'),
+  toggleTabAudioBtn: document.getElementById('toggleTabAudioBtn'),
   playLocalAudioBtn: document.getElementById('playLocalAudioBtn'),
   toggleLocalPauseBtn: document.getElementById('toggleLocalPauseBtn'),
   toggleMicAudioBtn: document.getElementById('toggleMicAudioBtn'),
@@ -205,6 +209,11 @@ const els = {
   sessionCountText: document.getElementById('sessionCountText'),
   openNewTaskComposerBtn: document.getElementById('openNewTaskComposerBtn'),
   deviceChips: document.getElementById('deviceChips'),
+  sessionArchiveSwitch: document.getElementById('sessionArchiveSwitch'),
+  tabActiveSessions: document.getElementById('tabActiveSessions'),
+  tabArchivedSessions: document.getElementById('tabArchivedSessions'),
+  activeSessionsBadge: document.getElementById('activeSessionsBadge'),
+  archivedSessionsBadge: document.getElementById('archivedSessionsBadge'),
   sessionList: document.getElementById('sessionList'),
   modelsSettingsDrawer: document.getElementById('modelsSettingsDrawer'),
   restoreHiddenModelsBtn: document.getElementById('restoreHiddenModelsBtn'),
@@ -325,6 +334,11 @@ const holoStage = mountWebHoloStage(els.holoStageContainer, {
 });
 
 installGlobalTactileButtons(document);
+
+holoStage.getAudioEngine().onSourceEnded = () => {
+  syncAudioAndNowPlayingUI();
+  showToast('⏹️ 已停止网页标签页音频内录（频谱归零）');
+};
 
 const cursorTrail = els.webCursorTrailCanvas
   ? createCursorTrailOverlay(els.webCursorTrailCanvas, {
@@ -1080,10 +1094,19 @@ function syncStageWithLiveAgentActivity() {
 
 function syncAudioAndNowPlayingUI() {
   const audDiag = holoStage.getAudioEngine().getDiagnostics();
-  const isLocalActive =
-    audDiag.mode === 'local_file' || audDiag.mode === 'mic' || audDiag.mode === 'demo_chord';
+  const isBrowserAudioActive =
+    audDiag.mode === 'tab_audio' ||
+    audDiag.mode === 'local_file' ||
+    audDiag.mode === 'mic' ||
+    audDiag.mode === 'demo_chord';
 
-  els.topAudioMenuBtn.classList.toggle('active-audio', audDiag.mode !== 'none');
+  els.topAudioMenuBtn.classList.toggle('active-audio', isBrowserAudioActive);
+  if (els.toggleTabAudioBtn) {
+    els.toggleTabAudioBtn.classList.toggle('active-capture', Boolean(audDiag.tabAudioActive));
+    els.toggleTabAudioBtn.textContent = audDiag.tabAudioActive
+      ? '⏹️ 停止网页标签页音频内录'
+      : '🖥️ 捕获其他网页标签页音频律动 (Chrome/Edge)';
+  }
   els.toggleLocalPauseBtn.classList.toggle('hidden', !audDiag.localFileName);
   els.toggleMicAudioBtn.textContent = audDiag.micActive
     ? '⏹️ 关闭麦克风环境音律动'
@@ -1092,6 +1115,13 @@ function syncAudioAndNowPlayingUI() {
     ? '⏹️ 停止内置和弦频谱试听'
     : '🎹 试听内置和弦频谱律动';
 
+  // Strictly ONLY activate #nowPlayingCapsule and 3D spectrum when THIS Web Hub browser has an active audio source!
+  // Never display relayed desktop NetEase Cloud Music or relayed desktop bands32 on the Web Hub.
+  if (audDiag.mode === 'tab_audio') {
+    els.nowPlayingText.textContent = `🖥️ 网页音频内录 · ${audDiag.tabAudioLabel || '网页标签页音频'}`;
+    els.nowPlayingCapsule.classList.remove('hidden');
+    return;
+  }
   if (audDiag.mode === 'local_file' && audDiag.localFileName) {
     els.nowPlayingText.textContent = `▶ 本地播放 · ${audDiag.localFileName}`;
     els.nowPlayingCapsule.classList.remove('hidden');
@@ -1106,25 +1136,6 @@ function syncAudioAndNowPlayingUI() {
     els.nowPlayingText.textContent = '🎹 128段全频和弦激光频谱试听中';
     els.nowPlayingCapsule.classList.remove('hidden');
     return;
-  }
-
-  // Check relayed desktop Now-Playing & 32-band audio energy
-  if (!isLocalActive && state.desktopAudio) {
-    holoStage.ingestDesktopAudioRelay(
-      state.desktopAudio.bands32,
-      Boolean(state.desktopAudio.audioActive),
-    );
-    const np = state.desktopAudio.nowPlaying;
-    if (np && np.playing && np.title) {
-      const artistPart = np.artist ? ` — ${np.artist}` : '';
-      const cleanPlayer =
-        np.player && np.player !== '音乐' && np.player !== '网页音乐' ? np.player.trim() : '';
-      els.nowPlayingText.textContent = cleanPlayer
-        ? `▶ ${cleanPlayer} · ${np.title}${artistPart}`
-        : `▶ ${np.title}${artistPart}`;
-      els.nowPlayingCapsule.classList.remove('hidden');
-      return;
-    }
   }
 
   els.nowPlayingCapsule.classList.add('hidden');
@@ -1198,44 +1209,92 @@ async function loadSessions(manual = false) {
   }
 }
 
+function isServerDeviceSession(s) {
+  const name = String(s?.deviceName || '');
+  return (
+    s?.source === 'agy_cli' ||
+    /ai196|服务器|server|linux|中枢/i.test(name) ||
+    (s?.deviceId === 'local' && state.nodes.find((n) => n.id === 'local')?.isHubServer)
+  );
+}
+
 function renderDeviceChips() {
-  const counts = new Map();
+  const activeCounts = new Map();
+  const archivedCounts = new Map();
+  let totalActive = 0;
+  let totalArchived = 0;
+
   for (const s of state.sessions) {
-    counts.set(s.deviceId, (counts.get(s.deviceId) || 0) + 1);
+    if (s.archived) {
+      totalArchived += 1;
+      archivedCounts.set(s.deviceId, (archivedCounts.get(s.deviceId) || 0) + 1);
+    } else {
+      totalActive += 1;
+      activeCounts.set(s.deviceId, (activeCounts.get(s.deviceId) || 0) + 1);
+    }
   }
 
+  const allChipCount = state.sessionArchiveView === 'archived' ? totalArchived : totalActive;
   const chips = [
-    `<button class="chip ${state.selectedDevice === 'all' ? 'active' : ''}" data-device="all" type="button">
+    `<button class="chip ${state.selectedDevice === 'all' ? 'active' : ''}" data-device="all" type="button" title="活跃 ${totalActive} · 已归档 ${totalArchived}">
       <span>🌐 全部设备</span>
-      <span class="chip-count">${state.sessions.length}</span>
+      <span class="chip-count">${allChipCount}</span>
     </button>`,
   ];
 
   for (const node of state.nodes) {
     const active = state.selectedDevice === node.id ? 'active' : '';
     const dotClass = node.online ? (node.lsConnected ? 'dot-online' : 'dot-warn') : 'dot-offline';
-    const cnt = counts.get(node.id) || 0;
+    const actCnt = activeCounts.get(node.id) || 0;
+    const archCnt = archivedCounts.get(node.id) || 0;
+    const displayCnt = state.sessionArchiveView === 'archived' ? archCnt : actCnt;
     chips.push(
-      `<button class="chip ${active}" data-device="${escapeHtml(node.id)}" type="button">
+      `<button class="chip ${active}" data-device="${escapeHtml(node.id)}" type="button" title="活跃 ${actCnt} · 已归档 ${archCnt}">
         <span class="dot ${dotClass}"></span>
         <span>${escapeHtml(node.name)}</span>
-        <span class="chip-count">${cnt}</span>
+        <span class="chip-count">${displayCnt}</span>
       </button>`,
     );
   }
   els.deviceChips.innerHTML = chips.join('');
 }
 
+function syncArchiveSwitchUI(deviceScopedSessions) {
+  const actCount = deviceScopedSessions.filter((s) => !s.archived).length;
+  const archCount = deviceScopedSessions.filter((s) => Boolean(s.archived)).length;
+  const isArchivedView = state.sessionArchiveView === 'archived';
+
+  if (els.activeSessionsBadge) els.activeSessionsBadge.textContent = String(actCount);
+  if (els.archivedSessionsBadge) els.archivedSessionsBadge.textContent = String(archCount);
+  if (els.tabActiveSessions) {
+    els.tabActiveSessions.classList.toggle('active', !isArchivedView);
+    els.tabActiveSessions.setAttribute('aria-selected', !isArchivedView ? 'true' : 'false');
+  }
+  if (els.tabArchivedSessions) {
+    els.tabArchivedSessions.classList.toggle('active', isArchivedView);
+    els.tabArchivedSessions.setAttribute('aria-selected', isArchivedView ? 'true' : 'false');
+  }
+}
+
 function renderSessions() {
-  const filtered =
+  const deviceScoped =
     state.selectedDevice === 'all'
       ? state.sessions
       : state.sessions.filter((s) => s.deviceId === state.selectedDevice);
 
-  els.sessionCountText.textContent = `💬 多设备会话 (${filtered.length} 个 · 点击进入会话内对话)`;
+  syncArchiveSwitchUI(deviceScoped);
+
+  const wantArchived = state.sessionArchiveView === 'archived';
+  const filtered = deviceScoped.filter((s) => Boolean(s.archived) === wantArchived);
+
+  els.sessionCountText.textContent = wantArchived
+    ? `📦 已归档会话 (${filtered.length} 个 · 顶部高亮标注归属设备)`
+    : `💬 活跃会话 (${filtered.length} 个 · 点击进入会话内对话)`;
 
   if (filtered.length === 0) {
-    els.sessionList.innerHTML = `<div class="qa-empty">当前筛选下暂无会话</div>`;
+    els.sessionList.innerHTML = `<div class="qa-empty">${
+      wantArchived ? '当前筛选设备下暂无已归档会话' : '当前筛选设备下暂无活跃会话'
+    }</div>`;
     return;
   }
 
@@ -1243,26 +1302,121 @@ function renderSessions() {
     .map((s) => {
       const key = `${s.deviceId}:${s.id}`;
       const isSelected = state.activeSessionKey === key;
+      const isArchived = Boolean(s.archived);
+      const isServer = isServerDeviceSession(s);
+      const devIcon = isServer ? '🖥️' : '💻';
+      const isConfirmingDelete = state.pendingDeleteConfirms.has(key);
+      const isBusy = state.managingSessionKeys.has(key);
       const sourceBadge =
         s.source === 'ls'
           ? '<span class="badge badge-source">AGY 直连</span>'
-          : '<span class="badge">本地日志</span>';
+          : s.source === 'agy_cli'
+            ? '<span class="badge badge-source">AGY CLI</span>'
+            : '<span class="badge">本地日志</span>';
+
+      const archivedOwnershipHeader = isArchived
+        ? `<div class="card-archived-banner">
+            <span class="archived-tag-pill">📦 已归档</span>
+            <span class="device-owner-pill ${isServer ? 'owner-server' : 'owner-pc'}" title="该归档会话归属设备：${escapeHtml(s.deviceName)}">
+              ${devIcon} ${escapeHtml(s.deviceName)}
+            </span>
+          </div>`
+        : '';
+
+      const archiveBtn = isArchived
+        ? `<button class="sess-act-btn unarchive" data-session-action="unarchive" data-session-key="${escapeHtml(key)}" type="button" ${isBusy ? 'disabled' : ''} title="恢复到活跃会话列表">↩️ 恢复</button>`
+        : `<button class="sess-act-btn" data-session-action="archive" data-session-key="${escapeHtml(key)}" type="button" ${isBusy ? 'disabled' : ''} title="归档此会话（保留记录）">📦 归档</button>`;
+
+      const deleteBtn = `<button class="sess-act-btn danger ${isConfirmingDelete ? 'confirming' : ''}" data-session-action="delete" data-session-key="${escapeHtml(key)}" type="button" ${isBusy ? 'disabled' : ''} title="${isConfirmingDelete ? '再次点击永久删除此会话' : '删除此会话（需二次确认）'}">${
+        isConfirmingDelete ? '确认删除?' : '🗑️ 删除'
+      }</button>`;
+
       return `
-        <article class="session-card ${isSelected ? 'selected' : ''}" data-key="${escapeHtml(key)}">
+        <article class="session-card ${isSelected ? 'selected' : ''} ${isArchived ? 'is-archived' : ''}" data-key="${escapeHtml(key)}" data-conv-id="${escapeHtml(s.id)}">
+          ${archivedOwnershipHeader}
           <div class="card-top">
             <h3 class="card-title">${escapeHtml(s.title)}</h3>
             ${renderSessionStatePill(s)}
           </div>
-          <div class="card-badges">
-            <span class="badge">💻 ${escapeHtml(s.deviceName)}</span>
-            ${sourceBadge}
-            <span class="card-time">${formatRelativeTime(s.updateTime)}</span>
-          </div>
           ${s.summary ? `<p class="card-summary">${escapeHtml(stripRoleCardPrefix(s.summary))}</p>` : ''}
+          <div class="card-footer-row">
+            <div class="card-badges" style="margin-top:0;">
+              ${!isArchived ? `<span class="badge">${devIcon} ${escapeHtml(s.deviceName)}</span>` : ''}
+              ${sourceBadge}
+              <span class="card-time">${formatRelativeTime(s.updateTime)}</span>
+            </div>
+            <div class="card-actions">
+              ${archiveBtn}
+              ${deleteBtn}
+            </div>
+          </div>
         </article>
       `;
     })
     .join('');
+}
+
+async function manageSessionLifecycle(action, session) {
+  if (!session || !session.id) return;
+  const key = `${session.deviceId}:${session.id}`;
+  if (state.managingSessionKeys.has(key)) return;
+
+  if (action === 'delete') {
+    if (!state.pendingDeleteConfirms.has(key)) {
+      const timer = window.setTimeout(() => {
+        state.pendingDeleteConfirms.delete(key);
+        renderSessions();
+      }, 3000);
+      state.pendingDeleteConfirms.set(key, timer);
+      renderSessions();
+      return;
+    }
+    const prevTimer = state.pendingDeleteConfirms.get(key);
+    if (prevTimer) clearTimeout(prevTimer);
+    state.pendingDeleteConfirms.delete(key);
+  }
+
+  state.managingSessionKeys.add(key);
+  renderSessions();
+
+  try {
+    const { ok, data } = await apiFetch('/api/sessions/manage', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action,
+        conversationId: session.id,
+        targetDevice: session.deviceId,
+      }),
+    });
+    if (!ok || !data.ok) {
+      throw new Error(data.error || '会话操作失败');
+    }
+
+    // Optimistic immediate UI update before refresh
+    if (action === 'delete') {
+      state.sessions = state.sessions.filter((s) => `${s.deviceId}:${s.id}` !== key);
+      state.sessionDetails.delete(key);
+      if (state.activeSessionKey === key) exitActiveSession();
+      showToast(data.message || `🗑️ 已永久删除会话「${session.title}」`);
+    } else if (action === 'archive') {
+      const found = state.sessions.find((s) => `${s.deviceId}:${s.id}` === key);
+      if (found) found.archived = true;
+      showToast(data.message || `📦 已归档会话「${session.title}」`);
+    } else if (action === 'unarchive') {
+      const found = state.sessions.find((s) => `${s.deviceId}:${s.id}` === key);
+      if (found) found.archived = false;
+      showToast(data.message || `↩️ 已恢复会话「${session.title}」`);
+    }
+    renderDeviceChips();
+    renderSessions();
+    setTimeout(() => void loadSessions(false), 450);
+  } catch (err) {
+    showToast(err.message || '操作会话失败', true);
+  } finally {
+    state.managingSessionKeys.delete(key);
+    renderSessions();
+  }
 }
 
 function selectSessionForChat(session) {
@@ -1843,6 +1997,31 @@ els.topAudioMenuBtn.addEventListener('click', () => {
 });
 
 // Audio Spectrum Reactive controls
+if (els.toggleTabAudioBtn && !navigator.mediaDevices?.getDisplayMedia && /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent)) {
+  els.toggleTabAudioBtn.classList.add('hidden');
+}
+els.toggleTabAudioBtn?.addEventListener('click', async () => {
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+    showToast('当前浏览器不支持网页标签页音频共享，请使用电脑端 Chrome / Edge', true, 4200);
+    return;
+  }
+  const res = await holoStage.getAudioEngine().toggleTabAudio();
+  syncAudioAndNowPlayingUI();
+  if (!res.ok) {
+    if (res.reason === 'no_audio_track') {
+      showToast('请勾选弹窗左下角的【同时共享标签页音频】', true, 4800);
+    } else if (res.reason === 'unsupported') {
+      showToast('当前浏览器不支持网页标签页音频共享，请使用电脑端 Chrome / Edge', true, 4200);
+    }
+    return;
+  }
+  els.audioPopover.classList.add('hidden');
+  if (res.active) {
+    showToast(`🖥️ 已开启网页音频内录 · ${res.label || '标签页音频'}`);
+  } else {
+    showToast('⏹️ 已停止网页标签页音频内录（频谱归零）');
+  }
+});
 els.playLocalAudioBtn.addEventListener('click', () => {
   els.localAudioFileInput.click();
 });
@@ -1940,7 +2119,29 @@ els.deviceChips.addEventListener('click', (e) => {
   renderDeviceChips();
   renderSessions();
 });
+els.sessionArchiveSwitch?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-archive-view]');
+  if (!btn) return;
+  const nextView = btn.dataset.archiveView === 'archived' ? 'archived' : 'active';
+  if (state.sessionArchiveView !== nextView) {
+    state.sessionArchiveView = nextView;
+    renderDeviceChips();
+    renderSessions();
+  }
+});
 els.sessionList.addEventListener('click', (e) => {
+  const actBtn = e.target.closest('[data-session-action]');
+  if (actBtn) {
+    e.preventDefault();
+    e.stopPropagation();
+    const action = actBtn.dataset.sessionAction;
+    const key = actBtn.dataset.sessionKey;
+    const found = state.sessions.find((s) => `${s.deviceId}:${s.id}` === key);
+    if (found && action) {
+      void manageSessionLifecycle(action, found);
+    }
+    return;
+  }
   const card = e.target.closest('.session-card');
   if (!card) return;
   const found = state.sessions.find((s) => `${s.deviceId}:${s.id}` === card.dataset.key);
@@ -2267,7 +2468,7 @@ window.__agyWebApp = {
 };
 
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js?v=4.8').catch(() => {});
+  navigator.serviceWorker.register('/sw.js?v=4.9').catch(() => {});
 }
 
 // Boot sequence

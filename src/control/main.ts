@@ -777,10 +777,10 @@ function renderShell(): void {
         </div>
       </section>
 
-      <!-- 7 States Tester -->
+      <!-- 7 States + Auto-Recognition Switcher (8-Button Grid) -->
       <section class="card span-2">
         <div class="card-header">
-          <div class="card-title"><span class="accent">✦</span> Kemi 哈基米状态手动测试 (7 种全息演出)</div>
+          <div class="card-title"><span class="accent">✦</span> Kemi 哈基米状态 (7 种全息演出+自动识别)</div>
           <div class="pill active-state" title="自动同步统计当前响应项目的活动中 Subagents 总数">
             <span>🪐 当前响应项目活跃 Subagents：<strong id="val-live-subagents">0</strong> 个（自动实时统计）</span>
           </div>
@@ -788,12 +788,16 @@ function renderShell(): void {
         <div class="state-grid" id="state-buttons">
           ${STATE_METAS.map(
             (s) => `
-            <button class="state-btn" data-state="${s.id}">
+            <button class="state-btn" data-state="${s.id}" type="button">
               <span class="st-top">${s.icon} ${s.label}</span>
               <span class="st-sub">${s.desc}</span>
             </button>
           `
           ).join('')}
+          <button class="state-btn state-btn-auto active" id="btn-state-auto" data-state-mode="auto" type="button">
+            <span class="st-top">🤖 自动识别 Auto <span class="auto-live-badge" id="badge-state-auto">实时联动</span></span>
+            <span class="st-sub">实时联动主会话与子代理 · 默认</span>
+          </button>
         </div>
       </section>
 
@@ -1333,7 +1337,7 @@ function bindEvents(): void {
       state: 'celebrate',
       actorRole: 'main',
       icon: 'confetti',
-      source: 'control',
+      source: 'control-test',
       message: '主代理任务完成！',
     });
     showToast('已发送「主代理完成」测试信号');
@@ -1344,7 +1348,7 @@ function bindEvents(): void {
       state: 'celebrate',
       actorRole: 'subagent',
       icon: 'confetti',
-      source: 'control',
+      source: 'control-test',
       message: '子代理阶段进度汇报完成',
     });
     showToast('已发送「子代理完成」测试信号');
@@ -1478,14 +1482,18 @@ function bindEvents(): void {
     showToast('已重置角色大小与位置');
   });
 
-  // State tester buttons
-  document.querySelectorAll('#state-buttons .state-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
+  // State performance buttons (7 manual performance states + 8th Auto-Recognition mode button)
+  document.querySelectorAll('#state-buttons .state-btn[data-state]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
       const state = btn.getAttribute('data-state') as PetState;
+      if (!state) return;
+      if ((settings.stateControlMode ?? 'auto') !== 'manual') {
+        await patchSettings({ stateControlMode: 'manual' });
+      }
       const payload: EventPayload = {
         state,
         source: 'control',
-        message: `Manual test: ${state}`,
+        message: `手动演出预览: ${state}`,
       };
       if (state === 'waiting_input') {
         payload.icon = 'question';
@@ -1493,9 +1501,19 @@ function bindEvents(): void {
         payload.icon = 'alert';
       } else if (state === 'celebrate') {
         payload.icon = 'confetti';
+      } else if (state === 'working') {
+        payload.icon = 'keyboard';
+      } else if (state === 'thinking' || state === 'subagents') {
+        payload.icon = 'star';
       }
-      sendStateEvent(payload);
+      await sendStateEvent(payload);
+      showToast(`🎭 已锁定手动演出预览：${state}（点击「🤖 自动识别」恢复实时联动）`);
     });
+  });
+
+  document.getElementById('btn-state-auto')?.addEventListener('click', async () => {
+    await patchSettings({ stateControlMode: 'auto' });
+    showToast('🤖 已恢复「自动识别」模式：实时联动主会话与子代理状态');
   });
 
   // Custom model
@@ -1854,9 +1872,11 @@ function syncUI(): void {
   }
 
   // State pill
+  const isAutoStateMode = (settings.stateControlMode ?? 'auto') === 'auto';
   const statePill = document.getElementById('pill-state');
   if (statePill) {
-    statePill.textContent = `状态: ${petState.state}${petState.toolName ? ` (${petState.toolName})` : ''}`;
+    const modePrefix = isAutoStateMode ? '🤖 自动' : '🎭 手动';
+    statePill.textContent = `${modePrefix}: ${petState.state}${petState.toolName ? ` (${petState.toolName})` : ''}`;
   }
 
   // Toggle holo button
@@ -2170,10 +2190,21 @@ function syncUI(): void {
   if (rngOffY) rngOffY.value = String(cOffY);
   if (valOffY) valOffY.textContent = `${cOffY >= 0 ? '+' : ''}${cOffY.toFixed(2)}`;
 
-  // State buttons highlight & live per-project active subagents count
-  document.querySelectorAll('#state-buttons .state-btn').forEach((btn) => {
-    btn.classList.toggle('active', btn.getAttribute('data-state') === petState.state);
+  // State buttons highlight (8-button grid: 7 performance states + 8th Auto-Recognition mode) & live per-project active subagents count
+  const autoStateActive = (settings.stateControlMode ?? 'auto') === 'auto';
+  document.querySelectorAll('#state-buttons .state-btn[data-state]').forEach((btn) => {
+    const isCurrentState = btn.getAttribute('data-state') === petState.state;
+    btn.classList.toggle('active', !autoStateActive && isCurrentState);
+    btn.classList.toggle('auto-current', autoStateActive && isCurrentState);
   });
+  const autoBtn = document.getElementById('btn-state-auto');
+  if (autoBtn) {
+    autoBtn.classList.toggle('active', autoStateActive);
+  }
+  const autoBadge = document.getElementById('badge-state-auto');
+  if (autoBadge) {
+    autoBadge.textContent = autoStateActive ? '实时联动' : '点击恢复';
+  }
   const liveSubEl = document.getElementById('val-live-subagents');
   if (liveSubEl) {
     liveSubEl.textContent = String(Math.max(0, Math.round(petState.subagentCount ?? 0)));

@@ -28,9 +28,44 @@ const REMOTE_PIN = String(
   process.env.REMOTE_PIN || SHARED_CLUSTER.pin || '123456'
 ).trim();
 const REQUEST_TIMEOUT_MS = 350;
-const LS_QUERY_TIMEOUT_MS = 180;
-const ROLE_CACHE_PATH = path.join(os.tmpdir(), 'kemi-conv-roles.json');
+const LS_QUERY_TIMEOUT_MS = 260;
+const ROLE_CACHE_PATH = path.join(os.tmpdir(), 'kemi-conv-roles-v2.json');
 const MAX_CACHE_ENTRIES = 300;
+const SWARM_DAEMON_RE =
+  /swarm_monitor|swarm_narrator|You are this swarm's stall monitor|You are this swarm's narrator/;
+const swarmDaemonCache = new Map();
+
+function isSystemSwarmDaemonConversation(conversationId, transcriptPathHint) {
+  if (!conversationId || !/^[0-9a-f-]{36}$/i.test(conversationId)) return false;
+  if (swarmDaemonCache.has(conversationId)) return swarmDaemonCache.get(conversationId);
+  const candidates = [];
+  if (typeof transcriptPathHint === 'string' && transcriptPathHint.trim()) {
+    candidates.push(transcriptPathHint.trim());
+  }
+  const appDataDir =
+    process.env.ANTIGRAVITY_APP_DATA_DIR || path.join(os.homedir(), '.gemini', 'antigravity');
+  candidates.push(
+    path.join(appDataDir, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl'),
+    path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl')
+  );
+  for (const fp of candidates) {
+    try {
+      if (!fs.existsSync(fp)) continue;
+      const fd = fs.openSync(fp, 'r');
+      const buf = Buffer.alloc(4096);
+      const bytesRead = fs.readSync(fd, buf, 0, 4096, 0);
+      fs.closeSync(fd);
+      if (bytesRead <= 0) continue;
+      const head = buf.subarray(0, bytesRead).toString('utf8');
+      const isDaemon = SWARM_DAEMON_RE.test(head);
+      if (isDaemon || bytesRead >= 200) {
+        swarmDaemonCache.set(conversationId, isDaemon);
+      }
+      return isDaemon;
+    } catch {}
+  }
+  return false;
+}
 
 /**
  * 安全读取 stdin，设置 250ms 超时保护，绝不阻塞 Antigravity 主流程。
@@ -79,13 +114,16 @@ function readRoleCache() {
   }
 }
 
-function writeRoleCache(convId, role, rootConversationId) {
+function writeRoleCache(convId, role, rootConversationId, extra = {}) {
   if (!convId) return;
   try {
     const cache = readRoleCache();
+    const prev = cache[convId] && typeof cache[convId] === 'object' ? cache[convId] : {};
     cache[convId] = {
-      role,
-      rootConversationId: rootConversationId || undefined,
+      ...prev,
+      ...(role ? { role } : {}),
+      ...(rootConversationId ? { rootConversationId } : {}),
+      ...extra,
       ts: Date.now(),
     };
     const keys = Object.keys(cache);
@@ -99,6 +137,46 @@ function writeRoleCache(convId, role, rootConversationId) {
   } catch {
     // ignore cache write failure
   }
+}
+
+function parseToolArguments(input) {
+  const raw =
+    input?.toolCall?.args ??
+    input?.toolCall?.arguments ??
+    input?.toolInput ??
+    input?.tool_input ??
+    input?.arguments ??
+    {};
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return raw && typeof raw === 'object' ? raw : {};
+}
+
+function isSubagentDelegationToolCall(toolName, argsObj) {
+  if (
+    toolName === 'invoke_subagent' ||
+    toolName === 'send_message' ||
+    toolName === 'run_workflow'
+  ) {
+    return true;
+  }
+  if (toolName === 'swarm') {
+    const act = String(argsObj?.action || '').trim().toLowerCase();
+    return act === 'add';
+  }
+  if (toolName === 'post_message') {
+    const txt = String(argsObj?.text || '').trim();
+    if (!txt || !txt.includes('@')) return false;
+    if (/^\[done\]/i.test(txt) || /^@\S+\s+\[done\]/i.test(txt)) return false;
+    return true;
+  }
+  return false;
 }
 
 function discoverLsCandidates() {
@@ -130,34 +208,32 @@ function discoverLsCandidates() {
     }
   }
 
-  const daemonDir = path.join(appDataDir, 'daemon');
-  if (fs.existsSync(daemonDir)) {
+  const daemonDirs = [
+    path.join(appDataDir, 'daemon'),
+    path.join(os.homedir(), '.gemini', 'antigravity-cli', 'daemon'),
+  ];
+  const hubCandidates = [];
+  for (const daemonDir of daemonDirs) {
+    if (!fs.existsSync(daemonDir)) continue;
     try {
-      const hubs = fs
-        .readdirSync(daemonDir)
-        .filter((f) => f.startsWith('hub_') && f.endsWith('.json'))
-        .map((f) => {
-          const fp = path.join(daemonDir, f);
-          try {
-            return { fp, mtimeMs: fs.statSync(fp).mtimeMs };
-          } catch {
-            return null;
-          }
-        })
-        .filter(Boolean)
-        .sort((a, b) => b.mtimeMs - a.mtimeMs)
-        .slice(0, 5);
-
-      for (const h of hubs) {
+      for (const f of fs.readdirSync(daemonDir)) {
+        if (!f.endsWith('.json')) continue;
+        if (!f.startsWith('hub_') && f !== 'cli-server.json') continue;
+        const fp = path.join(daemonDir, f);
         try {
-          const info = JSON.parse(fs.readFileSync(h.fp, 'utf8'));
-          if (!info.httpPort || !info.csrfToken) continue;
-          if (info.pid && !isPidAlive(info.pid)) continue;
-          push(`127.0.0.1:${info.httpPort}`, info.csrfToken);
-        } catch {
-          // ignore
-        }
+          hubCandidates.push({ fp, mtimeMs: fs.statSync(fp).mtimeMs });
+        } catch {}
       }
+    } catch {}
+  }
+  hubCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const h of hubCandidates.slice(0, 6)) {
+    try {
+      const info = JSON.parse(fs.readFileSync(h.fp, 'utf8'));
+      const lsPort = Number(info.httpPort || info.port) || 0;
+      if (!lsPort || !info.csrfToken) continue;
+      if (info.pid && !isPidAlive(info.pid)) continue;
+      push(`127.0.0.1:${lsPort}`, info.csrfToken);
     } catch {
       // ignore
     }
@@ -259,7 +335,8 @@ function detectRoleFromTranscript(conversationId, transcriptPathHint) {
     const appDataDir =
       process.env.ANTIGRAVITY_APP_DATA_DIR || path.join(os.homedir(), '.gemini', 'antigravity');
     candidates.push(
-      path.join(appDataDir, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl')
+      path.join(appDataDir, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl'),
+      path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl')
     );
   }
 
@@ -273,21 +350,33 @@ function detectRoleFromTranscript(conversationId, transcriptPathHint) {
       if (bytesRead <= 0) continue;
 
       const headStr = buf.subarray(0, bytesRead).toString('utf8');
-      if (headStr.includes('<swarm_worker>')) {
-        return 'subagent';
-      }
       const firstLine = headStr.split(/\r?\n/)[0] || '';
       if (firstLine.startsWith('{')) {
         try {
           const step0 = JSON.parse(firstLine);
+          if (
+            step0.source === 'USER_EXPLICIT' ||
+            (typeof step0.content === 'string' && step0.content.includes('<USER_REQUEST>'))
+          ) {
+            return 'main';
+          }
           if (step0.source === 'SYSTEM' && step0.type === 'SYSTEM_MESSAGE') {
             return 'subagent';
           }
-          if (step0.source === 'USER_EXPLICIT' && step0.type === 'USER_INPUT') {
+        } catch {
+          // firstLine exceeded 6KB before newline; inspect step-0 prefix only (never later lines where SKILL.md tool outputs appear)
+          if (
+            firstLine.includes('"source":"USER_EXPLICIT"') ||
+            firstLine.includes('<USER_REQUEST>')
+          ) {
             return 'main';
           }
-        } catch {
-          // ignore truncated line
+          if (
+            firstLine.includes('"source":"SYSTEM"') &&
+            (firstLine.includes('"type":"SYSTEM_MESSAGE"') || firstLine.includes('<swarm_worker>'))
+          ) {
+            return 'subagent';
+          }
         }
       }
     } catch {
@@ -304,26 +393,23 @@ function detectRoleFromTranscript(conversationId, transcriptPathHint) {
  * @returns {Promise<{ actorRole: 'main' | 'subagent', rootConversationId?: string }>}
  */
 async function resolveConversationActorRole(input) {
+  const rawRootIn = input?.rootConversationId || input?.root_conversation_id;
   if (input?.actorRole === 'subagent' || input?.actorRole === 'main') {
     return {
       actorRole: input.actorRole,
       rootConversationId:
-        typeof input.rootConversationId === 'string' ? input.rootConversationId.trim() : undefined,
+        typeof rawRootIn === 'string' && rawRootIn.trim() ? rawRootIn.trim() : undefined,
     };
   }
 
+  const rawConvIn = input?.conversationId || input?.conversation_id;
+  const rawParentIn = input?.parentConversationId || input?.parent_conversation_id;
   const convId =
-    typeof input?.conversationId === 'string' && input.conversationId.trim()
-      ? input.conversationId.trim()
-      : '';
+    typeof rawConvIn === 'string' && rawConvIn.trim() ? rawConvIn.trim() : '';
   const parentFromInput =
-    typeof input?.parentConversationId === 'string' && input.parentConversationId.trim()
-      ? input.parentConversationId.trim()
-      : '';
+    typeof rawParentIn === 'string' && rawParentIn.trim() ? rawParentIn.trim() : '';
   const rootFromInput =
-    typeof input?.rootConversationId === 'string' && input.rootConversationId.trim()
-      ? input.rootConversationId.trim()
-      : '';
+    typeof rawRootIn === 'string' && rawRootIn.trim() ? rawRootIn.trim() : '';
 
   if (parentFromInput || (rootFromInput && convId && rootFromInput !== convId)) {
     writeRoleCache(convId, 'subagent', rootFromInput || parentFromInput);
@@ -334,7 +420,18 @@ async function resolveConversationActorRole(input) {
     return { actorRole: 'main' };
   }
 
-  // 1. Fast disk cache lookup (<1ms)
+  const transcriptHint = input?.transcriptPath || input?.transcript_path;
+  if (isSystemSwarmDaemonConversation(convId, transcriptHint)) {
+    return { actorRole: 'system_daemon', rootConversationId: rootFromInput || undefined };
+  }
+
+  // 1. Fast step-0 transcript verification + disk cache lookup (<1ms)
+  const step0Role = detectRoleFromTranscript(convId, transcriptHint);
+  if (step0Role === 'main') {
+    writeRoleCache(convId, 'main', convId);
+    return { actorRole: 'main', rootConversationId: convId };
+  }
+
   const cache = readRoleCache();
   const cached = cache[convId];
   if (cached && (cached.role === 'main' || cached.role === 'subagent')) {
@@ -390,19 +487,27 @@ function mapHookToUnifiedEvent(input, roleInfo) {
   if (!input || typeof input !== 'object') {
     return null;
   }
+  if (roleInfo?.actorRole === 'system_daemon') {
+    return null;
+  }
 
-  const hookEventName = String(input.hookEventName || '');
-  const toolName = String(input.toolCall?.name || input.toolName || '');
+  const hookEventName = String(input.hookEventName || input.hook_event_name || '');
+  const toolName = String(input.toolCall?.name || input.toolName || input.tool_name || '');
+  const rawConv = input.conversationId || input.conversation_id;
+  const rawRoot = input.rootConversationId || input.root_conversation_id;
   const conversationId =
-    typeof input.conversationId === 'string' && input.conversationId.trim()
-      ? input.conversationId.trim()
+    typeof rawConv === 'string' && rawConv.trim()
+      ? rawConv.trim()
       : undefined;
+  if (conversationId && isSystemSwarmDaemonConversation(conversationId, input.transcriptPath || input.transcript_path)) {
+    return null;
+  }
   const actorRole = roleInfo.actorRole || 'main';
   const isSub = actorRole === 'subagent';
   const rootConversationId =
     roleInfo.rootConversationId ||
-    (typeof input.rootConversationId === 'string' && input.rootConversationId.trim()
-      ? input.rootConversationId.trim()
+    (typeof rawRoot === 'string' && rawRoot.trim()
+      ? rawRoot.trim()
       : !isSub && conversationId
         ? conversationId
         : undefined);
@@ -428,6 +533,12 @@ function mapHookToUnifiedEvent(input, roleInfo) {
       };
 
     case 'PreInvocation':
+      if (!isSub && conversationId) {
+        writeRoleCache(conversationId, 'main', rootConversationId, {
+          lastPreInvocationTs: now,
+          lastDelegatedTs: 0,
+        });
+      }
       return {
         ...base,
         state: isSub ? 'subagents' : 'thinking',
@@ -436,23 +547,6 @@ function mapHookToUnifiedEvent(input, roleInfo) {
       };
 
     case 'PreToolUse': {
-      const rawArgs =
-        input.toolCall?.args ||
-        input.toolCall?.arguments ||
-        input.toolInput ||
-        input.arguments ||
-        {};
-      const swarmAction =
-        typeof rawArgs === 'object' && rawArgs !== null ? String(rawArgs.action || '') : '';
-      if (toolName === 'invoke_subagent' || (toolName === 'swarm' && swarmAction === 'add')) {
-        return {
-          ...base,
-          state: 'subagents',
-          toolName,
-          message: '正在调用子智能体协同…',
-          icon: 'star',
-        };
-      }
       if (toolName === 'ask_question') {
         return {
           ...base,
@@ -462,38 +556,51 @@ function mapHookToUnifiedEvent(input, roleInfo) {
           message: '等待你的确认与输入',
         };
       }
+      const argsObj = parseToolArguments(input);
+      const delegated = !isSub && isSubagentDelegationToolCall(toolName, argsObj);
+      if (delegated && conversationId) {
+        writeRoleCache(conversationId, 'main', rootConversationId, {
+          lastDelegatedTs: now,
+        });
+      }
       return {
         ...base,
         state: isSub ? 'subagents' : 'working',
         toolName: toolName || undefined,
+        ...(delegated ? { delegatedToSubagent: true } : {}),
         message: isSub
           ? toolName
             ? `子代理正在执行 ${toolName}`
             : '子代理协同执行中…'
-          : toolName
-            ? `正在执行 ${toolName}`
-            : '正在执行操作…',
+          : delegated
+            ? `正在派发子智能体任务 (${toolName})…`
+            : toolName
+              ? `正在执行 ${toolName}`
+              : '正在执行操作…',
         icon: isSub ? 'star' : 'keyboard',
       };
     }
 
     case 'PostToolUse': {
-      const hasError = Boolean(
-        (typeof input.error === 'string' && input.error.trim().length > 0) ||
-          input.isError === true ||
-          input.toolResult?.isError === true
-      );
-      if (hasError) {
-        const errMsg =
-          typeof input.error === 'string' && input.error.trim().length > 0
-            ? input.error.trim().slice(0, 120)
-            : '工具执行出错';
+      const rawErr =
+        typeof input.error === 'string' && input.error.trim().length > 0
+          ? input.error.trim()
+          : typeof input.toolResult?.error === 'string'
+            ? input.toolResult.error.trim()
+            : '';
+      // Only trigger `报错自闭 (error)` on genuine upstream API / quota / disconnect failures, NOT minor self-healed tool exit codes
+      const isUpstreamOrFatalDisconnect =
+        rawErr.length > 0 &&
+        /(?:\b429\b|\b503\b|\b500\b|RESOURCE_EXHAUSTED|UNAVAILABLE|CORTEX_ERROR|quota exceeded|rate.?limit|overloaded|TLS handshake timeout|connection refused|network is unreachable|proxyconnect)/i.test(
+          rawErr
+        );
+      if (isUpstreamOrFatalDisconnect && !isSub) {
         return {
           ...base,
           state: 'error',
           toolName: toolName || undefined,
           icon: 'alert',
-          message: errMsg,
+          message: rawErr.slice(0, 120),
         };
       }
       return {
@@ -526,11 +633,30 @@ function mapHookToUnifiedEvent(input, roleInfo) {
               : '执行异常中止',
         };
       }
+      let handoffToSubagents = false;
+      if (!isSub && conversationId) {
+        const cache = readRoleCache();
+        const entry = cache[conversationId];
+        const lastDel = Number(entry?.lastDelegatedTs || 0);
+        const lastPre = Number(entry?.lastPreInvocationTs || 0);
+        if (
+          lastDel > 0 &&
+          (now - lastDel <= 25_000 || (lastPre > 0 && lastDel >= lastPre && now - lastDel <= 120_000))
+        ) {
+          handoffToSubagents = true;
+          writeRoleCache(conversationId, 'main', rootConversationId, { lastDelegatedTs: 0 });
+        }
+      }
       return {
         ...base,
         state: 'celebrate',
-        icon: 'confetti',
-        message: isSub ? '子代理完成阶段进度' : '任务完成！',
+        ...(handoffToSubagents ? { handoffToSubagents: true } : {}),
+        icon: handoffToSubagents ? 'star' : 'confetti',
+        message: handoffToSubagents
+          ? '主会话已完成交接，子智能体继续执行中…'
+          : isSub
+            ? '子代理完成阶段进度'
+            : '任务完成！',
       };
     }
 

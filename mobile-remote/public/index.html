@@ -11,7 +11,7 @@
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <title>AGY 3D Holo Stage · 全息伴侣与多端智能中枢</title>
-  <link rel="stylesheet" href="/styles.css?v=4.8" />
+  <link rel="stylesheet" href="/styles.css?v=4.9" />
 </head>
 <body>
   <!-- Custom Stage Background Layer (visible when backgroundMode is 'color' or 'image') -->
@@ -61,6 +61,7 @@
   <!-- Quick Audio Spectrum Reactive Popover -->
   <div id="audioPopover" class="audio-popover hidden" role="dialog" aria-label="128段激光频谱音频源">
     <div class="popover-title">📊 128段 20Hz–20kHz 激光频谱源</div>
+    <button id="toggleTabAudioBtn" class="ctx-item primary" type="button">🖥️ 捕获其他网页标签页音频律动 (Chrome/Edge)</button>
     <button id="playLocalAudioBtn" class="ctx-item" type="button">🎵 选择本地音乐文件播放律动</button>
     <button id="toggleLocalPauseBtn" class="ctx-item hidden" type="button">⏯️ 暂停 / 继续当前音乐</button>
     <button id="toggleMicAudioBtn" class="ctx-item" type="button">🎙️ 开启麦克风环境音律动</button>
@@ -236,13 +237,21 @@
         </div>
       </section>
 
-      <!-- Multi-Device Filter Chips & Session List -->
+      <!-- Multi-Device Filter Chips, Active/Archived View Switch & Session List -->
       <section class="sessions-section">
         <div class="section-eyebrow">
           <span id="sessionCountText">💬 多设备最近与活动会话</span>
           <button id="openNewTaskComposerBtn" class="link-mini-btn" type="button">⚡ 打开快问小窗 →</button>
         </div>
         <div id="deviceChips" class="device-chips" role="tablist" aria-label="设备筛选"></div>
+        <div id="sessionArchiveSwitch" class="session-archive-switch" role="tablist" aria-label="活跃与已归档会话切换">
+          <button id="tabActiveSessions" class="archive-seg-btn active" data-archive-view="active" role="tab" aria-selected="true" type="button">
+            💬 活跃会话 <span id="activeSessionsBadge" class="seg-count">0</span>
+          </button>
+          <button id="tabArchivedSessions" class="archive-seg-btn" data-archive-view="archived" role="tab" aria-selected="false" type="button">
+            📦 已归档 <span id="archivedSessionsBadge" class="seg-count">0</span>
+          </button>
+        </div>
         <div id="sessionList" class="session-list"></div>
       </section>
     </div>
@@ -454,6 +463,6 @@
   <!-- 60-FPS Pointer & Mobile Fingertip Particle Trail Overlay Canvas -->
   <canvas id="webCursorTrailCanvas" class="cursor-trail-canvas" aria-hidden="true"></canvas>
 
-  <script type="module" src="/app.js?v=4.6"></script>
+  <script type="module" src="/app.js?v=4.9"></script>
 </body>
 </html>

@@ -6,6 +6,9 @@ import {
   LOCAL_SERVER_HTTP_URL,
   LOCAL_SERVER_WS_URL,
   type AgyHudStatusResponse,
+  type AgyManageSessionAction,
+  type AgyManageSessionPayload,
+  type AgyManageSessionResponse,
   type AgyQuotaBucketItem,
   type AgyRecentConversationItem,
   type AgySessionDetailPayload,
@@ -121,6 +124,11 @@ declare global {
       closeAgyHud: () => void;
       toggleAgyHud: () => Promise<void>;
       setAgyHudDeviceFilter: (deviceName: string) => void;
+      setAgyHudArchiveFilter: (view: 'active' | 'archived') => void;
+      manageHudSession: (
+        action: AgyManageSessionAction,
+        conversationId: string
+      ) => Promise<AgyManageSessionResponse>;
       openHudSession: (conversationId: string) => Promise<boolean>;
       closeHudSession: () => void;
       sendHudSessionReply: (text: string) => Promise<boolean>;
@@ -128,6 +136,7 @@ declare global {
         open: boolean;
         loading: boolean;
         deviceFilter: string;
+        archiveFilter: 'active' | 'archived';
         data: AgyHudStatusResponse | null;
         activeSession: {
           id: string;
@@ -624,6 +633,9 @@ function bootstrapHoloRenderer(): void {
   let agyHudData: AgyHudStatusResponse | null = null;
   let agyHudRefreshTimer: number | null = null;
   let agyHudDeviceFilter = 'all';
+  let agyHudArchiveFilter: 'active' | 'archived' = 'active';
+  const hudDeleteConfirmTimers = new Map<string, number>();
+  const hudManagingIds = new Set<string>();
 
   // Anti-spam debounced Walk-Off / Walk-Back controller for HUD & Quick-Ask overlays
   let hudWalkDebounceTimer: number | null = null;
@@ -1198,6 +1210,88 @@ function bootstrapHoloRenderer(): void {
     return (await resp.json()) as AgySessionReplyResponse;
   }
 
+  async function manageAgySessionApi(
+    payload: AgyManageSessionPayload
+  ): Promise<AgyManageSessionResponse> {
+    if (window.kemiAPI?.manageAgySession) {
+      return window.kemiAPI.manageAgySession(payload);
+    }
+    const resp = await fetch(`${LOCAL_SERVER_HTTP_URL}/agy-session-manage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return (await resp.json()) as AgyManageSessionResponse;
+  }
+
+  async function handleHudSessionLifecycleClick(
+    action: AgyManageSessionAction,
+    conv: {
+      id: string;
+      title: string;
+      deviceId?: string;
+      isLocalDevice?: boolean;
+    },
+    bypassConfirm = false
+  ): Promise<AgyManageSessionResponse> {
+    const convKey = `${conv.deviceId || 'local'}:${conv.id}`;
+    if (hudManagingIds.has(convKey)) {
+      return { ok: false, message: '会话操作进行中' };
+    }
+    if (action === 'delete' && !bypassConfirm) {
+      if (!hudDeleteConfirmTimers.has(convKey)) {
+        const timer = window.setTimeout(() => {
+          hudDeleteConfirmTimers.delete(convKey);
+          renderAgyHud();
+        }, 3000);
+        hudDeleteConfirmTimers.set(convKey, timer);
+        renderAgyHud();
+        return { ok: true, message: '等待二次确认删除' };
+      }
+      const existing = hudDeleteConfirmTimers.get(convKey);
+      if (existing !== undefined) window.clearTimeout(existing);
+      hudDeleteConfirmTimers.delete(convKey);
+    }
+
+    hudManagingIds.add(convKey);
+    renderAgyHud();
+    try {
+      const res = await manageAgySessionApi({
+        action,
+        conversationId: conv.id,
+        deviceId: conv.deviceId || null,
+        isLocal: conv.isLocalDevice !== false,
+      });
+      if (res.ok && agyHudData) {
+        if (action === 'delete') {
+          agyHudData.conversations = agyHudData.conversations.filter(
+            (c) => `${c.deviceId || 'local'}:${c.id}` !== convKey
+          );
+          if (activeHudSession?.id === conv.id) closeHudSession();
+        } else {
+          const item = agyHudData.conversations.find(
+            (c) => `${c.deviceId || 'local'}:${c.id}` === convKey
+          );
+          if (item) item.archived = action === 'archive';
+        }
+        showShowcaseToast(res.message);
+        window.setTimeout(() => {
+          void refreshAgyHudNow();
+        }, 350);
+      } else if (!res.ok) {
+        showShowcaseToast(`⚠️ ${res.message || '会话操作失败'}`);
+      }
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showShowcaseToast(`⚠️ 会话操作异常：${msg}`);
+      return { ok: false, message: msg };
+    } finally {
+      hudManagingIds.delete(convKey);
+      renderAgyHud();
+    }
+  }
+
   function stopHudSessionPolling(): void {
     if (hudSessionPollTimer !== null) {
       window.clearInterval(hudSessionPollTimer);
@@ -1558,22 +1652,32 @@ function bootstrapHoloRenderer(): void {
       agyHudDeviceFilter = 'all';
     }
 
-    const filteredConvs =
+    const deviceScopedConvs =
       agyHudDeviceFilter === 'all'
         ? allConvs
         : allConvs.filter((c) => (c.deviceName || '本机设备') === agyHudDeviceFilter);
 
+    const activeScopedCount = deviceScopedConvs.filter((c) => !c.archived).length;
+    const archivedScopedCount = deviceScopedConvs.filter((c) => Boolean(c.archived)).length;
+    const wantArchived = agyHudArchiveFilter === 'archived';
+    const filteredConvs = deviceScopedConvs.filter((c) => Boolean(c.archived) === wantArchived);
+
+    const allActiveTotal = allConvs.filter((c) => !c.archived).length;
+    const allArchivedTotal = allConvs.filter((c) => Boolean(c.archived)).length;
+    const allTabCount = wantArchived ? allArchivedTotal : allActiveTotal;
+
     const deviceTabsHtml =
       deviceSummaries.length > 0
         ? `<div class="hud-device-tabs">
-            <button type="button" class="hud-device-chip ${agyHudDeviceFilter === 'all' ? 'active' : ''}" data-device-filter="all">
-              🌐 全部设备 (${allConvs.length})
+            <button type="button" class="hud-device-chip ${agyHudDeviceFilter === 'all' ? 'active' : ''}" data-device-filter="all" title="活跃 ${allActiveTotal} · 已归档 ${allArchivedTotal}">
+              🌐 全部设备 (${allTabCount})
             </button>
             ${deviceSummaries
               .map((d) => {
                 const icon = d.isLocal ? '💻' : '🖥️';
-                return `<button type="button" class="hud-device-chip ${agyHudDeviceFilter === d.name ? 'active' : ''}" data-device-filter="${escapeHtml(d.name)}">
-                  ${icon} ${escapeHtml(d.name)} (${d.totalCount})
+                const devCount = wantArchived ? (d.archivedCount ?? 0) : d.totalCount;
+                return `<button type="button" class="hud-device-chip ${agyHudDeviceFilter === d.name ? 'active' : ''}" data-device-filter="${escapeHtml(d.name)}" title="活跃 ${d.totalCount} · 已归档 ${d.archivedCount ?? 0}">
+                  ${icon} ${escapeHtml(d.name)} (${devCount})
                 </button>`;
               })
               .join('')}
@@ -1582,15 +1686,32 @@ function bootstrapHoloRenderer(): void {
 
     const convsHtml =
       filteredConvs.length === 0
-        ? '<div class="hud-empty">该设备暂无最近会话记录</div>'
+        ? `<div class="hud-empty">${
+            wantArchived ? '该设备暂无已归档会话' : '该设备暂无活跃会话记录'
+          }</div>`
         : `<div class="hud-conv-list">${filteredConvs
             .map((c) => {
               const devName = c.deviceName || '本机设备';
               const isLocal = c.isLocalDevice !== false;
               const devIcon = isLocal ? '💻' : '🖥️';
+              const isArchived = Boolean(c.archived);
+              const convKey = `${c.deviceId || 'local'}:${c.id}`;
+              const isConfirming = hudDeleteConfirmTimers.has(convKey);
+              const isBusy = hudManagingIds.has(convKey);
+              const archivedHeaderHtml = isArchived
+                ? `<div class="hud-archived-banner">
+                    <span class="hud-archived-pill">📦 已归档</span>
+                    <span class="hud-owner-badge ${isLocal ? 'is-local' : 'is-remote'}" title="归属设备：${escapeHtml(devName)}">${devIcon} ${escapeHtml(devName)}</span>
+                  </div>`
+                : '';
+              const archiveActionBtn = isArchived
+                ? `<button type="button" class="hud-act-btn unarchive" data-hud-conv-action="unarchive" data-conv-id="${escapeHtml(c.id)}" data-device-id="${escapeHtml(c.deviceId || '')}" data-is-local="${isLocal ? '1' : '0'}" ${isBusy ? 'disabled' : ''} title="恢复到活跃会话列表">↩️ 恢复</button>`
+                : `<button type="button" class="hud-act-btn" data-hud-conv-action="archive" data-conv-id="${escapeHtml(c.id)}" data-device-id="${escapeHtml(c.deviceId || '')}" data-is-local="${isLocal ? '1' : '0'}" ${isBusy ? 'disabled' : ''} title="归档此会话">📦 归档</button>`;
+              const deleteActionBtn = `<button type="button" class="hud-act-btn danger ${isConfirming ? 'confirming' : ''}" data-hud-conv-action="delete" data-conv-id="${escapeHtml(c.id)}" data-device-id="${escapeHtml(c.deviceId || '')}" data-is-local="${isLocal ? '1' : '0'}" ${isBusy ? 'disabled' : ''} title="${isConfirming ? '再次点击永久删除' : '删除此会话（二次确认）'}">${isConfirming ? '确认?' : '🗑️ 删除'}</button>`;
+
               return `
             <div
-              class="hud-conv-item ${c.isActive ? 'is-active' : ''}"
+              class="hud-conv-item ${c.isActive ? 'is-active' : ''} ${isArchived ? 'is-archived' : ''}"
               role="button"
               tabindex="0"
               title="点击进入该会话查看对话并语音/文字追问"
@@ -1602,21 +1723,24 @@ function bootstrapHoloRenderer(): void {
               data-run-state="${escapeHtml(c.runState)}"
               data-status-text="${escapeHtml(c.statusText)}"
             >
+              ${archivedHeaderHtml}
               <div class="hud-conv-top">
                 <span class="hud-conv-title" title="${escapeHtml(c.title)}">${escapeHtml(c.title)}</span>
                 <span class="hud-conv-status ${c.isActive ? 'active' : ''}">${escapeHtml(c.statusText)}</span>
               </div>
-              <div class="hud-conv-top" style="gap: 6px; margin-top: 1px;">
-                <span class="hud-device-badge ${isLocal ? 'is-local' : 'is-remote'}">${devIcon} ${escapeHtml(devName)}</span>
+              <div class="hud-conv-top" style="gap: 6px; margin-top: 2px;">
+                ${!isArchived ? `<span class="hud-device-badge ${isLocal ? 'is-local' : 'is-remote'}">${devIcon} ${escapeHtml(devName)}</span>` : ''}
                 <span class="hud-conv-summary" style="flex: 1; min-width: 0;" title="${escapeHtml(c.summary)}">${escapeHtml(c.summary)}</span>
-                <span class="hud-conv-enter-hint">对话 →</span>
+                <div class="hud-conv-actions">
+                  ${archiveActionBtn}
+                  ${deleteActionBtn}
+                </div>
               </div>
             </div>`;
             })
             .join('')}</div>`;
 
     const updatedTimeStr = new Date(agyHudData.updatedAt).toLocaleTimeString();
-    const activeTotal = allConvs.filter((c) => c.isActive).length;
     agyHudBodyEl.innerHTML = `
       <div>
         <div class="hud-section-title">
@@ -1626,9 +1750,12 @@ function bootstrapHoloRenderer(): void {
         ${quotasHtml}
       </div>
       <div>
-        <div class="hud-section-title">
-          <span>💬 多设备会话 (点击进入对话 / 语音追问)</span>
-          <span>${activeTotal} 个活动中</span>
+        <div class="hud-section-title" style="flex-wrap: wrap; gap: 6px;">
+          <span>💬 多设备会话</span>
+          <div class="hud-archive-switch" role="tablist" aria-label="活跃与已归档会话筛选">
+            <button type="button" class="hud-archive-tab ${!wantArchived ? 'active' : ''}" data-hud-archive="active">💬 活跃 (${activeScopedCount})</button>
+            <button type="button" class="hud-archive-tab ${wantArchived ? 'active' : ''}" data-hud-archive="archived">📦 已归档 (${archivedScopedCount})</button>
+          </div>
         </div>
         ${deviceTabsHtml}
         ${convsHtml}
@@ -1638,6 +1765,40 @@ function bootstrapHoloRenderer(): void {
 
   agyHudBodyEl?.addEventListener('click', (e) => {
     const target = e.target as HTMLElement | null;
+    const archTab = target?.closest('.hud-archive-tab[data-hud-archive]') as HTMLElement | null;
+    if (archTab) {
+      e.stopPropagation();
+      const nextArch = archTab.getAttribute('data-hud-archive') === 'archived' ? 'archived' : 'active';
+      if (agyHudArchiveFilter !== nextArch) {
+        agyHudArchiveFilter = nextArch;
+        renderAgyHud();
+      }
+      return;
+    }
+    const actBtn = target?.closest('.hud-act-btn[data-hud-conv-action]') as HTMLElement | null;
+    if (actBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const action = actBtn.getAttribute('data-hud-conv-action') as AgyManageSessionAction;
+      const convId = actBtn.getAttribute('data-conv-id') || '';
+      const deviceId = actBtn.getAttribute('data-device-id') || '';
+      const isLocal = actBtn.getAttribute('data-is-local') !== '0';
+      if (convId && (action === 'archive' || action === 'unarchive' || action === 'delete')) {
+        const found = (agyHudData?.conversations || []).find(
+          (c) => c.id === convId && (c.deviceId || '') === deviceId
+        ) || (agyHudData?.conversations || []).find((c) => c.id === convId);
+        void handleHudSessionLifecycleClick(
+          action,
+          found || {
+            id: convId,
+            title: `会话 ${convId.slice(0, 8)}`,
+            deviceId,
+            isLocalDevice: isLocal,
+          }
+        );
+      }
+      return;
+    }
     const chip = target?.closest('.hud-device-chip[data-device-filter]') as HTMLElement | null;
     if (chip) {
       e.stopPropagation();
@@ -2794,6 +2955,23 @@ function bootstrapHoloRenderer(): void {
       agyHudDeviceFilter = deviceName || 'all';
       renderAgyHud();
     },
+    setAgyHudArchiveFilter: (view: 'active' | 'archived') => {
+      agyHudArchiveFilter = view === 'archived' ? 'archived' : 'active';
+      renderAgyHud();
+    },
+    manageHudSession: async (action: AgyManageSessionAction, conversationId: string) => {
+      if (!agyHudData) await refreshAgyHudNow();
+      const found = (agyHudData?.conversations || []).find((c) => c.id === conversationId);
+      return handleHudSessionLifecycleClick(
+        action,
+        found || {
+          id: conversationId,
+          title: `会话 ${conversationId.slice(0, 8)}`,
+          isLocalDevice: true,
+        },
+        true
+      );
+    },
     openHudSession: (conversationId: string) => openHudSessionById(conversationId),
     closeHudSession: () => closeHudSession(),
     sendHudSessionReply: (text: string) => sendActiveHudSessionReply(text),
@@ -2801,6 +2979,7 @@ function bootstrapHoloRenderer(): void {
       open: agyHudOpen,
       loading: agyHudLoading,
       deviceFilter: agyHudDeviceFilter,
+      archiveFilter: agyHudArchiveFilter,
       data: agyHudData,
       activeSession: activeHudSession
         ? {

@@ -26,6 +26,8 @@ import {
   AgySessionDetailResponse,
   AgySessionReplyPayload,
   AgySessionReplyResponse,
+  AgyManageSessionPayload,
+  AgyManageSessionResponse,
 } from '../src/shared/protocol';
 
 export interface LocalServerCallbacks {
@@ -42,6 +44,7 @@ export interface LocalServerCallbacks {
   onGetAgyHudStatus?: () => Promise<AgyHudStatusResponse>;
   onGetAgySessionDetail?: (payload: AgySessionDetailPayload) => Promise<AgySessionDetailResponse>;
   onAgySessionReply?: (payload: AgySessionReplyPayload) => Promise<AgySessionReplyResponse>;
+  onManageAgySession?: (payload: AgyManageSessionPayload) => Promise<AgyManageSessionResponse>;
   onTestSpectrumTone?: (payload: Record<string, unknown>) => Promise<unknown>;
   onUiOverlayAction?: (payload: Record<string, unknown>) => Promise<unknown>;
   onCaptureHoloScreenshot?: (targetPath?: string) => Promise<{ ok: boolean; path?: string; width?: number; height?: number; error?: string }>;
@@ -711,6 +714,33 @@ export class LocalEventServer {
               conversationId,
               runState: 'RUN_STATE_IDLE',
               error: err instanceof Error ? err.message : String(err),
+            })
+          );
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/agy-session-manage') {
+      readJsonBody((parsed) => {
+        if (!this.callbacks.onManageAgySession) {
+          this.sendJson(req, res, 501, { ok: false, message: 'AGY session manage unavailable' });
+          return;
+        }
+        const actionRaw = String(parsed.action || '').trim().toLowerCase();
+        const action =
+          actionRaw === 'archive' || actionRaw === 'unarchive' || actionRaw === 'delete'
+            ? actionRaw
+            : ('archive' as const);
+        const conversationId = typeof parsed.conversationId === 'string' ? parsed.conversationId : '';
+        const deviceId = typeof parsed.deviceId === 'string' ? parsed.deviceId : null;
+        const isLocal = parsed.isLocal !== false;
+        this.callbacks
+          .onManageAgySession({ action, conversationId, deviceId, isLocal })
+          .then((result) => this.sendJson(req, res, result.ok ? 200 : 502, result))
+          .catch((err) =>
+            this.sendJson(req, res, 500, {
+              ok: false,
+              message: err instanceof Error ? err.message : String(err),
             })
           );
       });
