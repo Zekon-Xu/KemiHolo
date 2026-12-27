@@ -92,7 +92,7 @@ import { discoverCompanion1Calibration } from './calibrationDiscovery';
 // Allow background Web Audio chimes & loopback spectrum analyzer in frameless holoWindow without requiring a click inside it
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
-const SETTINGS_SCHEMA_VERSION = 12;
+const SETTINGS_SCHEMA_VERSION = 13;
 const PLAYMATE_PUBLIC_DIR = 'C:\\Program Files\\PlayMate\\resources\\public';
 let persistedCustomBgFilePath: string | null = null;
 let persistedCustomModelFilePath: string | null = null;
@@ -4008,9 +4008,9 @@ function normalizeHudClickAction(val: unknown, fallback: HudClickActionMode = 'w
   return val === 'walk_away' || val === 'random_motion' || val === 'none' ? val : fallback;
 }
 
-function normalizeHudWalkDelaySec(val: unknown, fallback = 3.0): number {
+function normalizeHudWalkDelaySec(val: unknown, fallback = 0.75): number {
   if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
-  return Math.min(10.0, Math.max(0.5, Number((Math.round(val * 2) / 2).toFixed(1))));
+  return Math.min(5.0, Math.max(0.25, Number((Math.round(val * 20) / 20).toFixed(2))));
 }
 
 function normalizeBackgroundMode(val: unknown, fallback: BackgroundMode = 'default'): BackgroundMode {
@@ -4060,12 +4060,14 @@ function loadPersistedSettings(): void {
     if (fs.existsSync(p)) {
       const raw = JSON.parse(fs.readFileSync(p, 'utf8')) as Partial<AppSettings> & {
         settingsSchemaVersion?: number;
+        hudWalkDelayV2Migrated?: boolean;
         customBackgroundPath?: string | null;
         customModelLocalPath?: string | null;
         customVrmaLocalPath?: string | null;
       };
       const {
         settingsSchemaVersion: rawSchemaVer,
+        hudWalkDelayV2Migrated: rawWalkDelayV2Migrated,
         customBackgroundPath: rawBgPath,
         customModelLocalPath: rawModelPath,
         customVrmaLocalPath: rawVrmaPath,
@@ -4187,7 +4189,13 @@ function loadPersistedSettings(): void {
         musicBarEnabled: typeof raw.musicBarEnabled === 'boolean' ? raw.musicBarEnabled : true,
         characterVisible: typeof raw.characterVisible === 'boolean' ? raw.characterVisible : true,
         hudClickAction: normalizeHudClickAction(raw.hudClickAction, 'walk_away'),
-        hudWalkDelaySec: normalizeHudWalkDelaySec(raw.hudWalkDelaySec, 3.0),
+        hudWalkDelaySec:
+          !rawWalkDelayV2Migrated &&
+          (raw.hudWalkDelaySec === undefined ||
+            raw.hudWalkDelaySec === 3 ||
+            raw.hudWalkDelaySec === 3.0)
+            ? 0.75
+            : normalizeHudWalkDelaySec(raw.hudWalkDelaySec, 0.75),
         backgroundMode: loadedBgMode,
         backgroundColor: normalizeHexColor(raw.backgroundColor, '#070b19'),
         backgroundGradientEnd: normalizeHexColor(raw.backgroundGradientEnd, '#161b33'),
@@ -4287,6 +4295,7 @@ function loadPersistedSettings(): void {
           !hasWindowV6Fields ||
           migratingToV7 ||
           migratingToV8 ||
+          !rawWalkDelayV2Migrated ||
           missingV7Extras
         ) {
           savePersistedSettings();
@@ -4316,6 +4325,7 @@ function savePersistedSettings(): void {
       ...settings,
       ...vmdCfg,
       settingsSchemaVersion: SETTINGS_SCHEMA_VERSION,
+      hudWalkDelayV2Migrated: true,
       customBackgroundPath: persistedCustomBgFilePath,
       customBackgroundUrl: null,
       customModelLocalPath: persistedCustomModelFilePath,
@@ -4922,7 +4932,7 @@ function applySettingsPatch(patch: SettingsPatch): AppSettings {
   if ('hudWalkDelaySec' in cleanPatch) {
     cleanPatch.hudWalkDelaySec = normalizeHudWalkDelaySec(
       cleanPatch.hudWalkDelaySec,
-      settings.hudWalkDelaySec ?? 3.0
+      settings.hudWalkDelaySec ?? 0.75
     );
   }
   if ('backgroundMode' in cleanPatch) {
@@ -5104,6 +5114,7 @@ function applySettingsPatch(patch: SettingsPatch): AppSettings {
     'cursorTrailMode',
     'cursorTrailColor',
     'hudClickAction',
+    'hudWalkDelaySec',
     'syncStageToWebHub',
   ];
   if (
@@ -5138,6 +5149,9 @@ function buildWebHubStagePreferencesPatch(): Record<string, unknown> {
     cursorTrailMode: settings.cursorTrailMode || 'fluorescence',
     cursorTrailColor: settings.cursorTrailColor || '#4fd1c5',
     hudClickAction: settings.hudClickAction || 'walk_away',
+    hudWalkDelaySec: Number(
+      normalizeHudWalkDelaySec(settings.hudWalkDelaySec, 0.75).toFixed(2)
+    ),
   };
   if (settings.studioLighting?.presetId && settings.studioLighting.presetId !== 'custom') {
     patch.lightingPreset = settings.studioLighting.presetId;

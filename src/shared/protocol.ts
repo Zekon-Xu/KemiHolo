@@ -481,7 +481,7 @@ export interface AppSettings {
   characterVisible?: boolean;
   /** Left-click HUD open/close character interaction ('walk_away' debounced walk off/back | 'random_motion' | 'none') */
   hudClickAction?: HudClickActionMode;
-  /** Anti-spam debounce delay in seconds before character walks off-stage or returns (0.5..10.0, default 3.0) */
+  /** Anti-spam debounce delay in seconds before character dissolves off-stage or materializes back (0.25..5.0, default 0.75) */
   hudWalkDelaySec?: number;
   /** Stage background mode ('default' deep space | 'color' custom gradient | 'image' | 'video') */
   backgroundMode?: BackgroundMode;
@@ -794,7 +794,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   musicBarEnabled: true,
   characterVisible: true,
   hudClickAction: 'walk_away',
-  hudWalkDelaySec: 3.0,
+  hudWalkDelaySec: 0.75,
   backgroundMode: 'default',
   backgroundColor: '#070b19',
   backgroundGradientEnd: '#161b33',

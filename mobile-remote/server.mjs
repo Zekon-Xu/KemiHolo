@@ -326,7 +326,7 @@ const CURATED_WEB_MODELS_META = {
 };
 
 const DEFAULT_WEB_PREFERENCES = {
-  prefsSchemaVersion: 2,
+  prefsSchemaVersion: 3,
   selectedModelSlug: 'firefly-3-0',
   hiddenModelSlugs: [],
   characterVisible: true,
@@ -344,10 +344,17 @@ const DEFAULT_WEB_PREFERENCES = {
   quickAskEffort: 'medium',
   quickAskUseRoleCard: true,
   hudClickAction: 'walk_away',
+  hudWalkDelaySec: 0.75,
   cursorTrailMode: 'fluorescence',
   cursorTrailColor: '#4fd1c5',
   updatedAt: null,
 };
+
+function clampWebWalkDelaySec(val, fallback = 0.75) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(5.0, Math.max(0.25, Number((Math.round(num * 20) / 20).toFixed(2))));
+}
 
 let cachedWebPrefs = null;
 
@@ -363,8 +370,18 @@ async function loadWebPreferences() {
       if (!Number.isFinite(sc) || (sc >= 1.26 && sc <= 1.38)) {
         parsed.characterScale = 1.12;
       }
-      parsed.prefsSchemaVersion = 2;
       migrated = true;
+    }
+    if (ver < 3) {
+      if (parsed.hudWalkDelaySec === undefined || Number(parsed.hudWalkDelaySec) === 3) {
+        parsed.hudWalkDelaySec = 0.75;
+      } else {
+        parsed.hudWalkDelaySec = clampWebWalkDelaySec(parsed.hudWalkDelaySec, 0.75);
+      }
+      parsed.prefsSchemaVersion = 3;
+      migrated = true;
+    } else {
+      parsed.hudWalkDelaySec = clampWebWalkDelaySec(parsed.hudWalkDelaySec, 0.75);
     }
     cachedWebPrefs = { ...DEFAULT_WEB_PREFERENCES, ...parsed };
     if (migrated) {
@@ -383,7 +400,7 @@ async function saveWebPreferences(patch = {}) {
   const next = { ...prev };
   for (const k of allowedKeys) {
     if (patch[k] !== undefined && k !== 'updatedAt') {
-      next[k] = patch[k];
+      next[k] = k === 'hudWalkDelaySec' ? clampWebWalkDelaySec(patch[k], prev.hudWalkDelaySec ?? 0.75) : patch[k];
     }
   }
   if (!Array.isArray(next.hiddenModelSlugs)) next.hiddenModelSlugs = [];

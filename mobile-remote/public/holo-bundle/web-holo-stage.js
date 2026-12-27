@@ -48007,7 +48007,7 @@ function s7(r, e = {}) {
     characterOffsetY: e.characterOffsetY ?? 0.3,
     customBackgroundActive: !!e.customBackgroundActive,
     walkAwayEnabled: e.walkAwayEnabled !== !1,
-    walkDelaySec: e.walkDelaySec ?? 3
+    walkDelaySec: de.clamp(e.walkDelaySec ?? 0.75, 0.25, 5)
   }, n = new A1({
     antialias: !0,
     alpha: !0,
@@ -48109,7 +48109,7 @@ function s7(r, e = {}) {
       (C === "hidden" || C === "dissolving_out") && A.walkBackToStage();
       return;
     }
-    const ne = Math.round(de.clamp(t.walkDelaySec, 0.5, 10) * 1e3), ce = A.getWalkPresenceState().phase;
+    const ne = Math.round(de.clamp(t.walkDelaySec, 0.25, 5) * 1e3), ce = A.getWalkPresenceState().phase;
     O ? (ce === "center" || ce === "materializing_in") && (Q = "walk_out", Y = window.setTimeout(() => {
       Y = null, Q = null, O && t.walkAwayEnabled && t.characterVisible && A.walkOffStage();
     }, ne)) : (ce === "hidden" || ce === "dissolving_out") && (Q = "walk_in", Y = window.setTimeout(() => {
@@ -48201,7 +48201,7 @@ function s7(r, e = {}) {
       O !== ce && (O = ce, W());
     },
     applyConfig: (ne) => {
-      Object.assign(t, ne), T.setCharacterVisible(t.characterVisible), T.setSpectrumEnabled(t.spectrumEnabled), T.setDioramaEnabled(t.dioramaEnabled), T.setSceneBrightness(t.sceneBrightness), T.setCustomBackgroundActive(t.customBackgroundActive), n.toneMappingExposure = de.clamp(
+      Object.assign(t, ne), t.walkDelaySec = de.clamp(Number(t.walkDelaySec) || 0.75, 0.25, 5), T.setCharacterVisible(t.characterVisible), T.setSpectrumEnabled(t.spectrumEnabled), T.setDioramaEnabled(t.dioramaEnabled), T.setSceneBrightness(t.sceneBrightness), T.setCustomBackgroundActive(t.customBackgroundActive), n.toneMappingExposure = de.clamp(
         0.84 + t.sceneBrightness * 0.14,
         0.78,
         1.04

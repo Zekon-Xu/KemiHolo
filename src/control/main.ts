@@ -514,12 +514,12 @@ function renderShell(): void {
           <div class="slider-item" style="flex: 1; min-width: 240px;">
             <div class="slider-label">
               <span>⏱️ 消散 / 回场防抖延迟 (频繁开关不触发 · 保持打开 N 秒后化作荧光消散，关闭 N 秒后荧光凝聚回场)</span>
-              <strong id="val-hudWalkDelaySec">3.0s</strong>
+              <strong id="val-hudWalkDelaySec">0.75s</strong>
             </div>
-            <input type="range" id="rng-hudWalkDelaySec" min="0.5" max="10.0" step="0.5" />
+            <input type="range" id="rng-hudWalkDelaySec" min="0.25" max="5.0" step="0.05" />
           </div>
           <button class="btn btn-ghost" id="btn-reset-walk-delay" type="button" style="padding: 5px 10px; font-size: 11.5px;">
-            默认 3.0s
+            默认 0.75s
           </button>
         </div>
 
@@ -1135,8 +1135,8 @@ function bindEvents(): void {
   });
 
   document.getElementById('btn-reset-walk-delay')?.addEventListener('click', async () => {
-    await patchSettings({ hudWalkDelaySec: 3.0 });
-    showToast('已恢复默认离场/回场防抖延迟 (3.0s)');
+    await patchSettings({ hudWalkDelaySec: 0.75 });
+    showToast('已恢复默认消散/回场防抖延迟 (0.75s)');
   });
 
   installGlobalTactileButtons(document);
@@ -2049,11 +2049,11 @@ function syncUI(): void {
   const walkDelay =
     typeof settings.hudWalkDelaySec === 'number' && Number.isFinite(settings.hudWalkDelaySec)
       ? settings.hudWalkDelaySec
-      : 3.0;
+      : 0.75;
   const rngWalkDelay = document.getElementById('rng-hudWalkDelaySec') as HTMLInputElement | null;
   const valWalkDelay = document.getElementById('val-hudWalkDelaySec');
   if (rngWalkDelay) rngWalkDelay.value = String(walkDelay);
-  if (valWalkDelay) valWalkDelay.textContent = `${walkDelay.toFixed(1)}s`;
+  if (valWalkDelay) valWalkDelay.textContent = `${walkDelay.toFixed(2)}s`;
 
   const bgMode: BackgroundMode = settings.backgroundMode ?? 'default';
   document.querySelectorAll('#bg-mode-switcher button[data-bg-mode]').forEach((btn) => {

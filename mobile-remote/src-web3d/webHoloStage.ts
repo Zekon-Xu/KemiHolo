@@ -104,7 +104,7 @@ export function mountWebHoloStage(
     characterOffsetY: initial.characterOffsetY ?? 0.30,
     customBackgroundActive: Boolean(initial.customBackgroundActive),
     walkAwayEnabled: initial.walkAwayEnabled !== false,
-    walkDelaySec: initial.walkDelaySec ?? 3.0,
+    walkDelaySec: THREE.MathUtils.clamp(initial.walkDelaySec ?? 0.75, 0.25, 5.0),
   };
 
   // 1. Mobile GPU Friendly WebGL2 Renderer (capped cleanly at DPR <= 2)
@@ -339,7 +339,7 @@ export function mountWebHoloStage(
       return;
     }
 
-    const delayMs = Math.round(THREE.MathUtils.clamp(cfg.walkDelaySec, 0.5, 10.0) * 1000);
+    const delayMs = Math.round(THREE.MathUtils.clamp(cfg.walkDelaySec, 0.25, 5.0) * 1000);
     const curPhase = animController.getWalkPresenceState().phase;
 
     if (overlayOpen) {
@@ -522,6 +522,7 @@ export function mountWebHoloStage(
     },
     applyConfig: (patch: Partial<WebHoloStageConfig>) => {
       Object.assign(cfg, patch);
+      cfg.walkDelaySec = THREE.MathUtils.clamp(Number(cfg.walkDelaySec) || 0.75, 0.25, 5.0);
       stageEffects.setCharacterVisible(cfg.characterVisible);
       stageEffects.setSpectrumEnabled(cfg.spectrumEnabled);
       stageEffects.setDioramaEnabled(cfg.dioramaEnabled);

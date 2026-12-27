@@ -688,7 +688,7 @@ function bootstrapHoloRenderer(): void {
     }
 
     const overlayOpen = isAnyHudOverlayOpen();
-    const delaySec = THREE.MathUtils.clamp(currentSettings.hudWalkDelaySec ?? 3.0, 0.5, 10.0);
+    const delaySec = THREE.MathUtils.clamp(currentSettings.hudWalkDelaySec ?? 0.75, 0.25, 5.0);
     const delayMs = Math.round(delaySec * 1000);
     const curPhase = animController.getWalkPresenceState().phase;
 
@@ -2541,7 +2541,7 @@ function bootstrapHoloRenderer(): void {
         currentPetState.state === 'idle'
       ) {
         const cooldownMs = Math.round(
-          THREE.MathUtils.clamp(currentSettings.hudWalkDelaySec ?? 3.0, 0.5, 10.0) * 1000
+          THREE.MathUtils.clamp(currentSettings.hudWalkDelaySec ?? 0.75, 0.25, 5.0) * 1000
         );
         const now = Date.now();
         if (now - lastRandomInteractAt >= cooldownMs) {
@@ -3004,7 +3004,7 @@ function bootstrapHoloRenderer(): void {
       const wsState = animController.getWalkPresenceState();
       return {
         mode: currentSettings.hudClickAction ?? 'walk_away',
-        delaySec: currentSettings.hudWalkDelaySec ?? 3.0,
+        delaySec: currentSettings.hudWalkDelaySec ?? 0.75,
         overlayOpen: isAnyHudOverlayOpen(),
         pendingTarget: hudWalkPendingTarget,
         characterVisibleSetting: currentSettings.characterVisible !== false,

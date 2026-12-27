@@ -2,12 +2,18 @@ import {
   mountWebHoloStage,
   createCursorTrailOverlay,
   installGlobalTactileButtons,
-} from '/holo-bundle/web-holo-stage.js?v=4.9';
+} from '/holo-bundle/web-holo-stage.js?v=5.0';
 
 const PIN_STORAGE_KEY = 'agy_mobile_remote_pin';
 const PREFS_STORAGE_KEY = 'agy_holo_web_prefs_v1';
-const PREFS_SCHEMA_VERSION = 2;
+const PREFS_SCHEMA_VERSION = 3;
 const CUSTOM_PIN_RE = /^[\x21-\x7E]{4,64}$/;
+
+function normalizeWalkDelaySec(val, fallback = 0.75) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(5.0, Math.max(0.25, Number((Math.round(num * 20) / 20).toFixed(2))));
+}
 
 function resolveInitialPin() {
   const params = new URLSearchParams(window.location.search);
@@ -32,12 +38,21 @@ function migrateWebPrefsIfNeeded(parsed) {
   if (!parsed || typeof parsed !== 'object') return {};
   const next = { ...parsed };
   const ver = Number(next.prefsSchemaVersion) || 0;
-  if (ver < PREFS_SCHEMA_VERSION) {
+  if (ver < 2) {
     const sc = Number(next.characterScale);
     if (!Number.isFinite(sc) || (sc >= 1.26 && sc <= 1.38)) {
       next.characterScale = 1.12;
     }
+  }
+  if (ver < PREFS_SCHEMA_VERSION) {
+    if (next.hudWalkDelaySec === undefined || Number(next.hudWalkDelaySec) === 3) {
+      next.hudWalkDelaySec = 0.75;
+    } else {
+      next.hudWalkDelaySec = normalizeWalkDelaySec(next.hudWalkDelaySec, 0.75);
+    }
     next.prefsSchemaVersion = PREFS_SCHEMA_VERSION;
+  } else {
+    next.hudWalkDelaySec = normalizeWalkDelaySec(next.hudWalkDelaySec, 0.75);
   }
   return next;
 }
@@ -79,6 +94,7 @@ const DEFAULT_PREFS = {
   quickAskEffort: 'medium',
   quickAskUseRoleCard: true,
   hudClickAction: 'walk_away',
+  hudWalkDelaySec: 0.75,
   cursorTrailMode: 'fluorescence',
   cursorTrailColor: '#4fd1c5',
 };
@@ -231,6 +247,8 @@ const els = {
   prefScaleVal: document.getElementById('prefScaleVal'),
   prefBrightnessRange: document.getElementById('prefBrightnessRange'),
   prefBrightnessVal: document.getElementById('prefBrightnessVal'),
+  prefWalkDelayRange: document.getElementById('prefWalkDelayRange'),
+  prefWalkDelayVal: document.getElementById('prefWalkDelayVal'),
   uploadWallpaperBtn: document.getElementById('uploadWallpaperBtn'),
   wallpaperFileInput: document.getElementById('wallpaperFileInput'),
   colorPickersRow: document.getElementById('colorPickersRow'),
@@ -330,7 +348,7 @@ const holoStage = mountWebHoloStage(els.holoStageContainer, {
   characterScale: Number(state.prefs.characterScale) || 1.12,
   customBackgroundActive: state.prefs.backgroundMode !== 'default',
   walkAwayEnabled: state.prefs.hudClickAction !== 'none',
-  walkDelaySec: 3.0,
+  walkDelaySec: normalizeWalkDelaySec(state.prefs.hudWalkDelaySec, 0.75),
 });
 
 installGlobalTactileButtons(document);
@@ -409,6 +427,9 @@ function syncAllPreferenceControlsUI() {
   els.prefScaleVal.textContent = `${Number(state.prefs.characterScale ?? 1.12).toFixed(2)}x`;
   els.prefBrightnessRange.value = String(state.prefs.sceneBrightness ?? 0.76);
   els.prefBrightnessVal.textContent = Number(state.prefs.sceneBrightness ?? 0.76).toFixed(2);
+  const walkDelay = normalizeWalkDelaySec(state.prefs.hudWalkDelaySec, 0.75);
+  if (els.prefWalkDelayRange) els.prefWalkDelayRange.value = String(walkDelay);
+  if (els.prefWalkDelayVal) els.prefWalkDelayVal.textContent = `${walkDelay.toFixed(2)}s`;
   els.prefBgColor1.value = state.prefs.backgroundColor || '#070b19';
   els.prefBgColor2.value = state.prefs.backgroundGradientEnd || '#161b33';
 
@@ -444,6 +465,7 @@ function syncAllPreferenceControlsUI() {
       state.prefs.backgroundMode === 'color' ||
       (state.prefs.backgroundMode === 'image' && Boolean(state.prefs.customWallpaperUrl)),
     walkAwayEnabled: state.prefs.hudClickAction !== 'none',
+    walkDelaySec: walkDelay,
   });
 }
 
@@ -537,6 +559,7 @@ async function initModelsAndPreferences() {
             body: JSON.stringify({
               preferences: {
                 characterScale: state.prefs.characterScale,
+                hudWalkDelaySec: normalizeWalkDelaySec(state.prefs.hudWalkDelaySec, 0.75),
                 prefsSchemaVersion: PREFS_SCHEMA_VERSION,
               },
             }),
@@ -2268,6 +2291,12 @@ els.prefScaleRange.addEventListener('input', () => {
 els.prefBrightnessRange.addEventListener('input', () => {
   void updatePreferences({ sceneBrightness: Number(els.prefBrightnessRange.value) }, false);
 });
+els.prefWalkDelayRange?.addEventListener('input', () => {
+  void updatePreferences(
+    { hudWalkDelaySec: normalizeWalkDelaySec(els.prefWalkDelayRange.value, 0.75) },
+    false,
+  );
+});
 document.querySelectorAll('.bg-pill[data-bg-mode]').forEach((btn) => {
   btn.addEventListener('click', () => {
     void updatePreferences({ backgroundMode: btn.dataset.bgMode }, true);
@@ -2468,7 +2497,7 @@ window.__agyWebApp = {
 };
 
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js?v=4.9').catch(() => {});
+  navigator.serviceWorker.register('/sw.js?v=5.0').catch(() => {});
 }
 
 // Boot sequence
