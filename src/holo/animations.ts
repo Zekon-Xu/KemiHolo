@@ -33,6 +33,7 @@ export type WalkPresencePhase = DissolvePresencePhase;
 export interface AnimationController {
   setState: (state: PetState, subagentCount?: number) => void;
   getState: () => PetState;
+  setCelebrateAutoReturnEnabled: (enabled: boolean) => void;
   setDayNight: (auto: boolean, override: 'auto' | 'day' | 'night') => void;
   setSceneBrightness: (brightness: number) => void;
   setStudioLighting: (config: StudioLightingConfig) => void;
@@ -166,6 +167,7 @@ export function createAnimationController(
   let currentState: PetState = 'idle';
   let stateEnteredAt = 0;
   let elapsedRef = 0;
+  let celebrateAutoReturnEnabled = true;
 
   let dayNightAuto = true;
   let dayNightOverride: 'auto' | 'day' | 'night' = 'auto';
@@ -484,9 +486,9 @@ export function createAnimationController(
     elapsedRef = elapsed;
     const stateTime = Math.max(0, elapsed - stateEnteredAt);
 
-    // Auto-return from celebrate to calm idle after ~5.0s ONLY (never loop a celebration dance infinitely!)
+    // Auto-return from celebrate to calm idle after ~5.0s ONLY in 'auto' mode (manual preview holds celebrate!)
     const celebrateDuration = 5.0;
-    if (currentState === 'celebrate' && stateTime >= celebrateDuration) {
+    if (celebrateAutoReturnEnabled && currentState === 'celebrate' && stateTime >= celebrateDuration) {
       applyStateImmediate('idle');
       onAutoStateChange?.('idle');
     }
@@ -792,6 +794,9 @@ export function createAnimationController(
   return {
     setState: applyStateImmediate,
     getState: () => currentState,
+    setCelebrateAutoReturnEnabled: (enabled) => {
+      celebrateAutoReturnEnabled = Boolean(enabled);
+    },
     setDayNight: (auto, override) => {
       dayNightAuto = auto;
       dayNightOverride = override;

@@ -796,7 +796,7 @@ function renderShell(): void {
           ).join('')}
           <button class="state-btn state-btn-auto active" id="btn-state-auto" data-state-mode="auto" type="button">
             <span class="st-top">🤖 自动识别 Auto <span class="auto-live-badge" id="badge-state-auto">实时联动</span></span>
-            <span class="st-sub">实时联动主会话与子代理 · 默认</span>
+            <span class="st-sub" id="sub-state-auto">当前识别：✨ 待机 Idle（点击左侧可切手动）</span>
           </button>
         </div>
       </section>
@@ -2190,12 +2190,12 @@ function syncUI(): void {
   if (rngOffY) rngOffY.value = String(cOffY);
   if (valOffY) valOffY.textContent = `${cOffY >= 0 ? '+' : ''}${cOffY.toFixed(2)}`;
 
-  // State buttons highlight (8-button grid: 7 performance states + 8th Auto-Recognition mode) & live per-project active subagents count
+  // State buttons highlight (8-button strict single-selection group: 7 manual performance states + 8th Auto-Recognition mode)
   const autoStateActive = (settings.stateControlMode ?? 'auto') === 'auto';
   document.querySelectorAll('#state-buttons .state-btn[data-state]').forEach((btn) => {
     const isCurrentState = btn.getAttribute('data-state') === petState.state;
     btn.classList.toggle('active', !autoStateActive && isCurrentState);
-    btn.classList.toggle('auto-current', autoStateActive && isCurrentState);
+    btn.classList.remove('auto-current');
   });
   const autoBtn = document.getElementById('btn-state-auto');
   if (autoBtn) {
@@ -2204,6 +2204,18 @@ function syncUI(): void {
   const autoBadge = document.getElementById('badge-state-auto');
   if (autoBadge) {
     autoBadge.textContent = autoStateActive ? '实时联动' : '点击恢复';
+  }
+  const autoSub = document.getElementById('sub-state-auto');
+  if (autoSub) {
+    if (autoStateActive) {
+      const recognizedMeta = STATE_METAS.find((m) => m.id === petState.state);
+      const recognizedLabel = recognizedMeta
+        ? `${recognizedMeta.icon} ${recognizedMeta.label}`
+        : petState.state;
+      autoSub.textContent = `当前识别：${recognizedLabel}（点击左侧可切手动）`;
+    } else {
+      autoSub.textContent = '点击恢复实时联动主会话与子代理';
+    }
   }
   const liveSubEl = document.getElementById('val-live-subagents');
   if (liveSubEl) {

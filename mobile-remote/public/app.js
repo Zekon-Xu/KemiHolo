@@ -1103,6 +1103,12 @@ function renderQuotaGroups() {
 function normalizeLiveActivity(s) {
   const act = s?.liveActivity;
   if (act) {
+    if (act.state === 'celebrate' && act.updatedAt) {
+      const updMs = Date.parse(act.updatedAt);
+      if (Number.isFinite(updMs) && Date.now() - updMs >= 5500) {
+        return null;
+      }
+    }
     if (act.label) return { state: act.state || 'working', icon: act.icon || '🧠', label: act.label };
     if (act.badge) return { state: act.state || 'working', icon: '', label: act.badge };
   }
@@ -1130,6 +1136,31 @@ function renderSessionStatePill(s) {
 }
 
 let lastAppliedStageSubagentCount = -1;
+let lastCelebrateEnteredAt = 0;
+let stageCelebrateReturnTimer = null;
+
+function clearStageCelebrateReturnTimer() {
+  if (stageCelebrateReturnTimer) {
+    clearTimeout(stageCelebrateReturnTimer);
+    stageCelebrateReturnTimer = null;
+  }
+}
+
+function scheduleStageCelebrateAutoReturn() {
+  clearStageCelebrateReturnTimer();
+  lastCelebrateEnteredAt = Date.now();
+  stageCelebrateReturnTimer = setTimeout(() => {
+    stageCelebrateReturnTimer = null;
+    if (!state.qaBusy) {
+      syncStageWithLiveAgentActivity();
+      if (holoStage.getPetState() === 'celebrate' && Date.now() - lastCelebrateEnteredAt >= 5250) {
+        lastAppliedStageSubagentCount = 0;
+        els.liveHookPill.classList.add('hidden');
+        holoStage.setPetState('idle', 0);
+      }
+    }
+  }, 5300);
+}
 
 function syncStageWithLiveAgentActivity() {
   if (state.qaBusy) return; // Quick-Ask keeps character in focused thinking until answer lands
@@ -1147,9 +1178,21 @@ function syncStageWithLiveAgentActivity() {
     const st = liveSubCount > 0 && (!act || act.state !== 'waiting_input') ? 'subagents' : (act?.state || 'thinking');
     const validStates = new Set(['idle', 'thinking', 'working', 'subagents', 'waiting_input', 'error', 'celebrate']);
     const mapped = validStates.has(st) ? st : 'working';
+    if (mapped === 'celebrate' && holoStage.getPetState() === 'celebrate' && lastCelebrateEnteredAt > 0 && Date.now() - lastCelebrateEnteredAt >= 5300) {
+      clearStageCelebrateReturnTimer();
+      lastAppliedStageSubagentCount = 0;
+      els.liveHookPill.classList.add('hidden');
+      holoStage.setPetState('idle', 0);
+      return;
+    }
     if (holoStage.getPetState() !== mapped || liveSubCount !== lastAppliedStageSubagentCount) {
       lastAppliedStageSubagentCount = liveSubCount;
       holoStage.setPetState(mapped, liveSubCount);
+      if (mapped === 'celebrate') {
+        scheduleStageCelebrateAutoReturn();
+      } else {
+        clearStageCelebrateReturnTimer();
+      }
     }
     const labelText =
       mapped === 'subagents' && liveSubCount > 0
@@ -1161,7 +1204,12 @@ function syncStageWithLiveAgentActivity() {
     els.liveHookPill.classList.remove('hidden');
   } else {
     els.liveHookPill.classList.add('hidden');
-    if (holoStage.getPetState() !== 'idle' && holoStage.getPetState() !== 'celebrate') {
+    const curStageState = holoStage.getPetState();
+    const celebrateExpired =
+      curStageState === 'celebrate' &&
+      (lastCelebrateEnteredAt <= 0 || Date.now() - lastCelebrateEnteredAt >= 5300);
+    if (curStageState !== 'idle' && (curStageState !== 'celebrate' || celebrateExpired)) {
+      clearStageCelebrateReturnTimer();
       lastAppliedStageSubagentCount = 0;
       holoStage.setPetState('idle', 0);
     }
@@ -1908,6 +1956,7 @@ async function sendQuickAskPrompt(overrideText) {
             state.qaBusy = false;
             els.qaSendBtn.disabled = false;
             holoStage.setPetState('celebrate');
+            lastCelebrateEnteredAt = Date.now();
             setTimeout(() => {
               if (!state.qaBusy) holoStage.setPetState('idle');
             }, 3800);

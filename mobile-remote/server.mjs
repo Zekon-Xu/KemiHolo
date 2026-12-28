@@ -874,7 +874,7 @@ function getFreshActivity(activity) {
   const ageMs = Date.now() - activity.updatedAtMs;
   const ttlMs = activity.state === 'waiting_input' || activity.state === 'error'
     ? 15 * 60 * 1000
-    : (activity.state === 'celebrate' ? 60 * 1000 : 120 * 1000);
+    : (activity.state === 'celebrate' ? 5500 : 120 * 1000);
   if (ageMs > ttlMs) return null;
   if (activity.state === 'idle') return null;
   return {

@@ -711,6 +711,37 @@ let liveProjectSubagentCount = 0;
 let lsSubagentSyncInFlight: Promise<number> | null = null;
 let lastLsSubagentSyncAt = 0;
 let lsSubagentPollTimer: ReturnType<typeof setInterval> | null = null;
+let celebrateAutoReturnTimer: NodeJS.Timeout | null = null;
+
+function clearCelebrateAutoReturnTimer(): void {
+  if (celebrateAutoReturnTimer) {
+    clearTimeout(celebrateAutoReturnTimer);
+    celebrateAutoReturnTimer = null;
+  }
+}
+
+function syncCelebrateAutoReturnTimer(): void {
+  clearCelebrateAutoReturnTimer();
+  if (
+    petState.state === 'celebrate' &&
+    (settings.stateControlMode ?? 'auto') === 'auto'
+  ) {
+    celebrateAutoReturnTimer = setTimeout(() => {
+      celebrateAutoReturnTimer = null;
+      if (
+        petState.state === 'celebrate' &&
+        (settings.stateControlMode ?? 'auto') === 'auto'
+      ) {
+        handleEventPayload({
+          state: 'idle',
+          icon: 'none',
+          source: 'auto-return',
+          timestamp: Date.now(),
+        });
+      }
+    }, 5200);
+  }
+}
 
 interface MainTranscriptWatchState {
   rootId: string;
@@ -4982,6 +5013,8 @@ function applySettingsPatch(patch: SettingsPatch): AppSettings {
   }
   const switchedBackToAutoState =
     'stateControlMode' in cleanPatch && cleanPatch.stateControlMode === 'auto';
+  const switchedToManualState =
+    'stateControlMode' in cleanPatch && cleanPatch.stateControlMode === 'manual';
   if ('stateControlMode' in cleanPatch) {
     cleanPatch.stateControlMode =
       cleanPatch.stateControlMode === 'manual' ? 'manual' : 'auto';
@@ -5137,7 +5170,10 @@ function applySettingsPatch(patch: SettingsPatch): AppSettings {
   trayMenuUpdater?.();
   sendToAllWindows('kemi:settings-changed', settings);
   eventServer?.broadcast({ type: 'settings', payload: settings });
-  if (switchedBackToAutoState) {
+  if (switchedToManualState) {
+    clearCelebrateAutoReturnTimer();
+  } else if (switchedBackToAutoState) {
+    syncCelebrateAutoReturnTimer();
     // Immediately reconcile live state from Language Server & Main Transcript when user switches back to `🤖 自动识别`!
     void reconcileLiveSubagentCountFromLs(true);
   }
@@ -5410,35 +5446,86 @@ async function reconcileLiveSubagentCountFromLs(force = false): Promise<number> 
       liveProjectSubagentCount = hookOnlyCount;
       const isManualMode = (settings.stateControlMode ?? 'auto') === 'manual';
 
-      // Rule 6(b): Client / LS disconnect mid-turn while Main Session was actively running with 0 subagents!
       if (
-        !isManualMode &&
-        hookOnlyCount === 0 &&
-        (mainTranscriptWatch.wasMainRunning ||
-          activeMainAgentState === 'thinking' ||
-          activeMainAgentState === 'working')
+        agyStatus.connected &&
+        (agyStatus.lastEventAt === null || nowOffTs - agyStatus.lastEventAt > 8000)
       ) {
-        mainTranscriptWatch.wasMainRunning = false;
-        activeMainAgentState = 'error';
-        activeMainAgentUpdatedAt = nowOffTs;
+        agyStatus = {
+          ...agyStatus,
+          connected: false,
+          pluginInstalled: checkAgyPluginInstalled(),
+        };
+        sendToAllWindows('kemi:agy-status-changed', agyStatus);
+        eventServer?.broadcast({ type: 'agy_status', payload: agyStatus });
+      }
+
+      if (!isManualMode && hookOnlyCount === 0) {
+        // Rule 6(b): Client / LS disconnect mid-turn ONLY when Main Session was genuinely running right before LS vanished!
+        if (mainTranscriptWatch.wasMainRunning) {
+          clearCelebrateAutoReturnTimer();
+          mainTranscriptWatch.wasMainRunning = false;
+          activeMainAgentState = 'error';
+          activeMainAgentUpdatedAt = nowOffTs;
+          petState = {
+            ...petState,
+            state: 'error',
+            actorRole: 'main',
+            subagentCount: 0,
+            icon: 'alert',
+            message: 'Antigravity 服务连接中断（主会话意外断开）',
+            updatedAt: nowOffTs,
+          };
+          sendToAllWindows('kemi:pet-state-changed', petState);
+          eventServer?.broadcast({ type: 'event', payload: petState });
+          syncAutoStateToLocalNodeAgent('error', {
+            subagentCount: 0,
+            icon: 'alert',
+            message: petState.message,
+          });
+        } else {
+          // Normal idle / AGY not started / AGY closed after finishing a task:
+          // expire celebrate after 5.2s and reset any stale non-idle state back to 'idle'!
+          const holdFreshCelebrate =
+            petState.source !== 'control' &&
+            petState.state === 'celebrate' &&
+            nowOffTs - petState.updatedAt < 5200;
+          const holdFreshDisconnectError =
+            petState.source !== 'control' &&
+            petState.state === 'error' &&
+            nowOffTs - petState.updatedAt < 30_000;
+          if (!holdFreshCelebrate && !holdFreshDisconnectError) {
+            activeMainAgentState = 'idle';
+            if (petState.state !== 'idle' || petState.subagentCount !== 0) {
+              clearCelebrateAutoReturnTimer();
+              petState = {
+                ...petState,
+                state: 'idle',
+                subagentCount: 0,
+                completionSignal: undefined,
+                icon: 'none',
+                message: 'Kemi ready',
+                updatedAt: nowOffTs,
+              };
+              sendToAllWindows('kemi:pet-state-changed', petState);
+              eventServer?.broadcast({ type: 'event', payload: petState });
+              syncAutoStateToLocalNodeAgent('idle', {
+                subagentCount: 0,
+                icon: 'none',
+                message: 'Kemi ready',
+              });
+            }
+          } else if (petState.subagentCount !== 0) {
+            petState = { ...petState, subagentCount: 0 };
+            sendToAllWindows('kemi:pet-state-changed', petState);
+            eventServer?.broadcast({ type: 'event', payload: petState });
+          }
+        }
+      } else if (petState.subagentCount !== hookOnlyCount) {
         petState = {
           ...petState,
-          state: 'error',
-          actorRole: 'main',
-          subagentCount: 0,
-          icon: 'alert',
-          message: 'Antigravity 服务连接中断（主会话意外断开）',
-          updatedAt: nowOffTs,
+          subagentCount: hookOnlyCount,
+          updatedAt: petState.state === 'celebrate' ? petState.updatedAt : nowOffTs,
         };
-        sendToAllWindows('kemi:pet-state-changed', petState);
-        eventServer?.broadcast({ type: 'event', payload: petState });
-        syncAutoStateToLocalNodeAgent('error', {
-          subagentCount: 0,
-          icon: 'alert',
-          message: petState.message,
-        });
-      } else if (petState.subagentCount !== hookOnlyCount) {
-        petState = { ...petState, subagentCount: hookOnlyCount, updatedAt: nowOffTs };
         sendToAllWindows('kemi:pet-state-changed', petState);
         eventServer?.broadcast({ type: 'event', payload: petState });
       }
@@ -5734,7 +5821,12 @@ async function reconcileLiveSubagentCountFromLs(force = false): Promise<number> 
       } else if (nextCount > 0 || nowTs < mainHandoffGraceUntil) {
         // Rule 5: Main Session has parked / delegated while subagents are working (or waking within 8s handoff grace window) -> `🪐 多代理 Subagents`
         const effectiveSubs = Math.max(nextCount, nowTs < mainHandoffGraceUntil ? 1 : 0);
-        if (petState.state !== 'celebrate' && petState.state !== 'waiting_input' && petState.state !== 'error') {
+        const holdFreshCelebrate =
+          petState.source !== 'control' &&
+          petState.state === 'celebrate' &&
+          nowTs - petState.updatedAt < 5500;
+        const holdError = petState.source !== 'control' && petState.state === 'error';
+        if (!holdFreshCelebrate && petState.state !== 'waiting_input' && !holdError) {
           activeMainAgentState = 'idle';
           nextState = 'subagents';
           nextIcon = 'star';
@@ -5748,7 +5840,12 @@ async function reconcileLiveSubagentCountFromLs(force = false): Promise<number> 
         }
       } else {
         // Rule 1: ALL sessions (Main Session AND all subagents) are idle/finished!
-        if (petState.state !== 'celebrate' && petState.state !== 'error') {
+        const holdFreshCelebrate =
+          petState.source !== 'control' &&
+          petState.state === 'celebrate' &&
+          nowTs - petState.updatedAt < 5500;
+        const holdError = petState.source !== 'control' && petState.state === 'error';
+        if (!holdFreshCelebrate && !holdError) {
           activeMainAgentState = 'idle';
           nextState = 'idle';
           nextIcon = 'none';
@@ -5764,13 +5861,16 @@ async function reconcileLiveSubagentCountFromLs(force = false): Promise<number> 
       (nextState === 'subagents' && petState.message !== nextMessage)
     ) {
       const stateChanged = petState.state !== nextState;
+      if (stateChanged && nextState !== 'celebrate') {
+        clearCelebrateAutoReturnTimer();
+      }
       petState = {
         ...petState,
         state: nextState,
         subagentCount: displayCount,
         icon: nextIcon,
         message: nextMessage,
-        updatedAt: nowTs,
+        updatedAt: stateChanged ? nowTs : petState.updatedAt,
       };
       sendToAllWindows('kemi:pet-state-changed', petState);
       eventServer?.broadcast({ type: 'event', payload: petState });
@@ -5805,6 +5905,7 @@ function stopLiveSubagentSyncWatcher(): void {
     clearInterval(lsSubagentPollTimer);
     lsSubagentPollTimer = null;
   }
+  clearCelebrateAutoReturnTimer();
 }
 
 function handleEventPayload(payload: EventPayload): PetRuntimeState {
@@ -5872,11 +5973,13 @@ function handleEventPayload(payload: EventPayload): PetRuntimeState {
     !isManualTestClick &&
     (settings.stateControlMode ?? 'auto') === 'manual';
 
-  // Auto-return from renderer celebrate -> idle (or back to subagents if subagents are working!)
+  // Auto-return from renderer or main-process timer celebrate -> idle (or back to subagents if subagents are working!)
   if (payload.source === 'auto-return') {
+    clearCelebrateAutoReturnTimer();
     if (isLockedManualMode) {
       return petState;
     }
+    const prevSt = petState.state;
     const activeSubs = Math.max(liveProjectSubagentCount, getHookActiveSubagentCountForCurrentRoot(now));
     const mainBusy =
       activeMainAgentState === 'thinking' ||
@@ -5899,6 +6002,13 @@ function handleEventPayload(payload: EventPayload): PetRuntimeState {
     };
     sendToAllWindows('kemi:pet-state-changed', petState);
     eventServer?.broadcast({ type: 'event', payload: petState });
+    if (prevSt !== nextSt) {
+      syncAutoStateToLocalNodeAgent(nextSt, {
+        subagentCount: activeSubs,
+        icon: petState.icon,
+        message: nextSt === 'idle' ? 'Kemi ready' : petState.message,
+      });
+    }
     void reconcileLiveSubagentCountFromLs(false);
     return petState;
   }
@@ -5977,6 +6087,7 @@ function handleEventPayload(payload: EventPayload): PetRuntimeState {
     }
 
     const applyMainToSubagentsHandoff = (activeCount: number): PetRuntimeState => {
+      clearCelebrateAutoReturnTimer();
       const shownCount = Math.max(1, activeCount);
       liveProjectSubagentCount = shownCount;
       mainHandoffGraceUntil = Date.now() + 8000;
@@ -6069,6 +6180,7 @@ function handleEventPayload(payload: EventPayload): PetRuntimeState {
         updatedAt: ts,
       };
 
+      syncCelebrateAutoReturnTimer();
       sendToAllWindows('kemi:pet-state-changed', petState);
       eventServer?.broadcast({ type: 'event', payload: petState });
       if (actorRole === 'main') {
@@ -6148,11 +6260,16 @@ function handleEventPayload(payload: EventPayload): PetRuntimeState {
 
       if (mainCurrentlyActive || petState.state === 'waiting_input' || petState.state === 'error' || petState.state === 'celebrate') {
         if (petState.subagentCount !== liveSubCount) {
-          petState = { ...petState, subagentCount: liveSubCount, updatedAt: now };
+          petState = {
+            ...petState,
+            subagentCount: liveSubCount,
+            updatedAt: petState.state === 'celebrate' ? petState.updatedAt : now,
+          };
           sendToAllWindows('kemi:pet-state-changed', petState);
           eventServer?.broadcast({ type: 'event', payload: petState });
         }
       } else {
+        clearCelebrateAutoReturnTimer();
         petState = {
           state: 'subagents',
           actorRole: 'subagent',
@@ -6221,6 +6338,7 @@ function handleEventPayload(payload: EventPayload): PetRuntimeState {
     updatedAt: now,
   };
 
+  syncCelebrateAutoReturnTimer();
   sendToAllWindows('kemi:pet-state-changed', petState);
   eventServer?.broadcast({ type: 'event', payload: petState });
   if (payload.source === 'agy-hook' || payload.source === 'agy-mcp' || incomingState === 'subagents') {

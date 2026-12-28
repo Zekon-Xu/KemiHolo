@@ -350,6 +350,7 @@ function bootstrapHoloRenderer(): void {
     stageEffects,
     lights,
     (autoNextState) => {
+      if ((currentSettings.stateControlMode ?? 'auto') !== 'auto') return;
       if (currentPetState.state === autoNextState) return;
       currentPetState = {
         ...currentPetState,
@@ -374,6 +375,7 @@ function bootstrapHoloRenderer(): void {
       }
     }
   );
+  animController.setCelebrateAutoReturnEnabled((currentSettings.stateControlMode ?? 'auto') === 'auto');
   animController.setSceneBrightness(currentSettings.sceneBrightness ?? 0.76);
   animController.setStudioLighting(currentSettings.studioLighting ?? DEFAULT_STUDIO_LIGHTING);
   animController.setState(currentPetState.state, currentPetState.subagentCount);
@@ -2789,6 +2791,9 @@ function bootstrapHoloRenderer(): void {
       color: currentSettings.cursorTrailColor ?? '#4fd1c5',
     });
 
+    animController.setCelebrateAutoReturnEnabled(
+      (currentSettings.stateControlMode ?? 'auto') === 'auto'
+    );
     animController.setDayNight(currentSettings.dayNightAuto, currentSettings.dayNightOverride);
     animController.setVmdSourceConfig(
       currentSettings.hasLocalVmd ?? true,
