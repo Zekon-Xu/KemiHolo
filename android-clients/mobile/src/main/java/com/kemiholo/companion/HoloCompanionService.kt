@@ -110,6 +110,7 @@ class HoloCompanionService : Service() {
     }
 
     private fun pollHubAndDispatchAlerts() {
+        val nowMs = android.os.SystemClock.elapsedRealtime()
         if (!prefs.isHubConfigured) {
             lastSessionStates.clear()
             lastCelebratedAtByConv.clear()
@@ -117,13 +118,25 @@ class HoloCompanionService : Service() {
             sessionCelebrateEnteredAt.clear()
             snapshotCelebrateEnteredAt = 0L
             initializedBaseline = false
+            if (velaGateway.hasConnectedBand() && (nowMs - lastBandPushAtMs >= PERIODIC_BAND_REPUSH_MS)) {
+                lastBandPushAtMs = nowMs
+                val offlineQuota = velaGateway.prepareQuotaPacketForBroadcast(hubClient.fetchBandQuotaFast())
+                velaGateway.broadcastJsonToBand(offlineQuota)
+            }
             return
         }
 
         val snap = hubClient.fetchBandCompactSnapshotFast(includeArchived = true)
-        if (!snap.optBoolean("hubConnected", false)) return
-
-        val nowMs = android.os.SystemClock.elapsedRealtime()
+        if (!snap.optBoolean("hubConnected", false)) {
+            if (velaGateway.hasConnectedBand() && (nowMs - lastBandPushAtMs >= PERIODIC_BAND_REPUSH_MS)) {
+                lastBandPushAtMs = nowMs
+                val fallbackQuota = velaGateway.prepareQuotaPacketForBroadcast(
+                    hubClient.buildBandQuotaJsonFromSnapshot(snap)
+                )
+                velaGateway.broadcastJsonToBand(fallbackQuota)
+            }
+            return
+        }
         val activeArr = snap.optJSONArray("active") ?: JSONArray()
         var summedSubagents = 0
 

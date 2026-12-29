@@ -1529,6 +1529,106 @@ class TvMainActivity : AppCompatActivity(),
             }
         }
 
+        val stageTogglesTitle = TextView(this).apply {
+            text = "🎛️ 舞台显示开关 (角色模型 / 角色脚下底座 / 展柜边框)"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 14f
+            setPadding(0, dp(14), 0, dp(8))
+        }
+        box.addView(stageTogglesTitle)
+
+        val stageTogglesRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        lateinit var btnTogglePedestal: Button
+        lateinit var btnToggleChar: Button
+        lateinit var btnToggleDiorama: Button
+
+        fun renderPedestalLabel(on: Boolean): String = if (on) "💿 角色底座: 开" else "💿 角色底座: 关"
+        fun renderCharLabel(on: Boolean): String = if (on) "👤 角色模型: 开" else "👤 角色模型: 关"
+        fun renderDioramaLabel(on: Boolean): String = if (on) "💠 展柜边框: 开" else "💠 展柜边框: 关"
+
+        btnTogglePedestal = makeTvCapsuleButton(
+            renderPedestalLabel(prefs.pedestalVisible),
+            "#112E38",
+            "#5EEAD4"
+        ) {
+            val next = !prefs.pedestalVisible
+            prefs.pedestalVisible = next
+            btnTogglePedestal.text = renderPedestalLabel(next)
+            stageHost.updateStagePreferencesJson("""{"pedestalVisible":$next}""")
+            Toast.makeText(
+                this,
+                if (next) "💿 已显示角色脚下底座" else "💿 已隐藏角色脚下底座",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        btnToggleChar = makeTvCapsuleButton(
+            renderCharLabel(prefs.characterVisible),
+            "#16253D",
+            "#E2E8F0"
+        ) {
+            val next = !prefs.characterVisible
+            prefs.characterVisible = next
+            btnToggleChar.text = renderCharLabel(next)
+            stageHost.updateStagePreferencesJson("""{"characterVisible":$next}""")
+            Toast.makeText(
+                this,
+                if (next) "👤 已显示 3D 角色模型" else "👤 已隐藏 3D 角色模型",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        btnToggleDiorama = makeTvCapsuleButton(
+            renderDioramaLabel(prefs.dioramaEnabled),
+            "#16253D",
+            "#E2E8F0"
+        ) {
+            val next = !prefs.dioramaEnabled
+            prefs.dioramaEnabled = next
+            btnToggleDiorama.text = renderDioramaLabel(next)
+            stageHost.updateStagePreferencesJson("""{"dioramaEnabled":$next}""")
+            Toast.makeText(
+                this,
+                if (next) "💠 已开启 3D 展柜透视框" else "💠 已关闭 3D 展柜透视框",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        listOf(btnTogglePedestal, btnToggleChar, btnToggleDiorama).forEachIndexed { idx, b ->
+            stageTogglesRow.addView(
+                b,
+                LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                    if (idx > 0) marginStart = dp(8)
+                }
+            )
+        }
+        box.addView(stageTogglesRow)
+
+        stageHost.webView.evaluateJavascript(
+            "(function(){var st=window.__agyWebApp&&window.__agyWebApp.getState&&window.__agyWebApp.getState().stage;return st?JSON.stringify({pedestalVisible:st.pedestalVisible!==false,characterVisible:st.characterVisible!==false,dioramaEnabled:st.dioramaEnabled!==false}):'';})()"
+        ) { rawJson ->
+            try {
+                val unquoted = org.json.JSONTokener(rawJson ?: "").nextValue() as? String ?: return@evaluateJavascript
+                if (unquoted.isBlank()) return@evaluateJavascript
+                val obj = JSONObject(unquoted)
+                val pVis = obj.optBoolean("pedestalVisible", prefs.pedestalVisible)
+                val cVis = obj.optBoolean("characterVisible", prefs.characterVisible)
+                val dVis = obj.optBoolean("dioramaEnabled", prefs.dioramaEnabled)
+                prefs.pedestalVisible = pVis
+                prefs.characterVisible = cVis
+                prefs.dioramaEnabled = dVis
+                if (dialog.isShowing) {
+                    btnTogglePedestal.text = renderPedestalLabel(pVis)
+                    btnToggleChar.text = renderCharLabel(cVis)
+                    btnToggleDiorama.text = renderDioramaLabel(dVis)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
         val lightTitle = TextView(this).apply {
             text = "💡 摄影棚灯光预设 & 激光频谱"
             setTextColor(Color.parseColor("#CBD5E1"))

@@ -18,16 +18,27 @@ public class NotificationData implements Parcelable {
             return new NotificationData[size];
         }
     };
-    public final String message;
-    public final String title;
+    public String title;
+    public String message;
 
-    protected NotificationData(Parcel in) {
-        message = in.readString();
-        title = in.readString();
+    public NotificationData() {
     }
 
-    public NotificationData(String message, String title) {
+    protected NotificationData(Parcel in) {
+        title = in.readString();
+        message = in.readString();
+    }
+
+    public NotificationData(String title, String message) {
+        this.title = title;
         this.message = message;
+    }
+
+    public String getTitle() {
+        return title;
+    }
+
+    public void setTitle(String title) {
         this.title = title;
     }
 
@@ -35,14 +46,14 @@ public class NotificationData implements Parcelable {
         return message;
     }
 
-    public String getTitle() {
-        return title;
+    public void setMessage(String message) {
+        this.message = message;
     }
 
     @Override
     public void writeToParcel(Parcel dest, int flags) {
-        dest.writeString(message);
         dest.writeString(title);
+        dest.writeString(message);
     }
 
     @Override

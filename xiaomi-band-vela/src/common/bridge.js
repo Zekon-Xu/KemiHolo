@@ -15,6 +15,11 @@ function nowHm() {
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
 }
 
+function nowHms() {
+  const d = new Date()
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+}
+
 function clampPct(v, fallback) {
   const num = Number(v)
   if (isNaN(num)) return fallback !== undefined ? fallback : 100
@@ -49,6 +54,88 @@ export function sanitizeVelaText(raw) {
   return out.replace(/\s+/g, ' ').trim()
 }
 
+/**
+ * Decodes UTF-8 Uint8Array to JS string without relying on TextDecoder (missing on Band 9 Pro QuickJS).
+ * Proven critical for Xiaomi Band 9 Pro where `MessageApi.sendMessage(nodeId, byte[])` via
+ * `com.mi.health` XMS delivers `evt.data` as `ArrayBuffer` instead of a JS string!
+ */
+export function decodeUtf8Bytes(bytes) {
+  if (!bytes || typeof bytes.length !== 'number') return ''
+  const len = bytes.length
+  if (len === 0 || len > 16384) return ''
+  try {
+    let escaped = ''
+    for (let i = 0; i < len; i++) {
+      const b = bytes[i] & 0xff
+      escaped += '%' + (b < 16 ? '0' : '') + b.toString(16)
+    }
+    return decodeURIComponent(escaped)
+  } catch (e) {
+    let out = ''
+    let i = 0
+    while (i < len) {
+      const c = bytes[i++] & 0xff
+      if (c < 0x80) {
+        out += String.fromCharCode(c)
+      } else if ((c & 0xe0) === 0xc0 && i < len) {
+        const c2 = bytes[i++] & 0x3f
+        out += String.fromCharCode(((c & 0x1f) << 6) | c2)
+      } else if ((c & 0xf0) === 0xe0 && i + 1 < len) {
+        const c2 = bytes[i++] & 0x3f
+        const c3 = bytes[i++] & 0x3f
+        out += String.fromCharCode(((c & 0x0f) << 12) | (c2 << 6) | c3)
+      } else if ((c & 0xf8) === 0xf0 && i + 2 < len) {
+        i += 3
+      }
+    }
+    return out
+  }
+}
+
+export function decodeInterconnectPayload(rawData) {
+  if (rawData === null || rawData === undefined) return null
+  let input = rawData
+
+  if (typeof ArrayBuffer !== 'undefined') {
+    if (input instanceof ArrayBuffer) {
+      input = decodeUtf8Bytes(new Uint8Array(input))
+    } else if (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(input)) {
+      input = decodeUtf8Bytes(new Uint8Array(input.buffer, input.byteOffset, input.byteLength))
+    } else if (input && typeof input === 'object' && input.buffer instanceof ArrayBuffer) {
+      const off = Number(input.byteOffset) || 0
+      const len = Number(input.byteLength) || input.buffer.byteLength
+      input = decodeUtf8Bytes(new Uint8Array(input.buffer, off, len))
+    }
+  }
+  if (Array.isArray(input)) {
+    input = decodeUtf8Bytes(input)
+  }
+
+  if (typeof input === 'string') {
+    const trimmed = input.trim()
+    if (!trimmed) return null
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (typeof parsed === 'string') {
+        return JSON.parse(parsed.trim())
+      }
+      return parsed
+    } catch (e) {
+      return null
+    }
+  }
+
+  if (typeof input === 'object') {
+    if (input.type !== undefined || input.cmd !== undefined) {
+      return input
+    }
+    if (input.data !== undefined && input.data !== input) {
+      return decodeInterconnectPayload(input.data)
+    }
+  }
+  return null
+}
+
 function createLiteBridge() {
   const state = {
     bleConnected: false,
@@ -56,6 +143,7 @@ function createLiteBridge() {
     received: false,
     lastOkAt: 0,
     lastSendOkAt: 0,
+    rxSeq: 0,
     ok: true,
     devs: 0,
     st: 'idle',
@@ -72,12 +160,14 @@ function createLiteBridge() {
     gpt: -1,
     bat: -1,
     chg: false,
-    syncHm: ''
+    syncHm: '',
+    syncHms: ''
   }
 
   let conn = null
-  let initialized = false
+  let cacheLoaded = false
   let seq = 1
+  let lastDiagAt = 0
   const listeners = {}
   const lastHapticAt = {}
   let celebrateTimer = null
@@ -96,6 +186,7 @@ function createLiteBridge() {
     state.bleConnecting = false
     state.received = true
     state.lastOkAt = Date.now()
+    state.rxSeq = (state.rxSeq || 0) + 1
   }
 
   function notify() {
@@ -161,7 +252,8 @@ function createLiteBridge() {
           cwr: state.cwr,
           gpt: state.gpt,
           bat: state.bat,
-          syncHm: state.syncHm
+          syncHm: state.syncHm,
+          syncHms: state.syncHms
         })
       })
     } catch (e) {
@@ -170,6 +262,8 @@ function createLiteBridge() {
   }
 
   function hydrateCache() {
+    if (cacheLoaded) return
+    cacheLoaded = true
     try {
       storage.get({
         key: STORAGE_QUOTA_KEY,
@@ -196,6 +290,7 @@ function createLiteBridge() {
                 state.bat = Math.round(c.bat)
               }
               state.syncHm = String(c.syncHm || '')
+              state.syncHms = String(c.syncHms || c.syncHm || '')
               notify()
             }
           } catch (err) {
@@ -269,6 +364,7 @@ function createLiteBridge() {
       state.chg = false
     }
     state.syncHm = nowHm()
+    state.syncHms = nowHms()
     if (state.st === 'celebrate' || state.st === 'done') {
       scheduleCelebrateReset()
     } else {
@@ -337,6 +433,8 @@ function createLiteBridge() {
 
   function applyHapticAlert(msg) {
     markPacketReceived()
+    state.syncHm = nowHm()
+    state.syncHms = nowHms()
     const ev = String(msg.event || 'celebrate').toLowerCase()
     const now = Date.now()
     if (ev === 'celebrate' || ev === 'error' || ev === 'waiting_input') {
@@ -367,15 +465,7 @@ function createLiteBridge() {
   }
 
   function handleIncoming(rawData) {
-    if (!rawData) return
-    let msg = rawData
-    if (typeof rawData === 'string') {
-      try {
-        msg = JSON.parse(rawData)
-      } catch (e) {
-        return
-      }
-    }
+    const msg = decodeInterconnectPayload(rawData)
     if (!msg || typeof msg !== 'object') return
 
     const tp = String(msg.type || '').toUpperCase()
@@ -387,15 +477,60 @@ function createLiteBridge() {
       applyLegacySnapshot(msg)
     } else if (tp === 'PONG') {
       markPacketReceived()
+      state.syncHm = nowHm()
+      state.syncHms = nowHms()
       notify()
     }
   }
 
+  function attachCallbacks(target) {
+    if (!target) return
+    target.onopen = () => {
+      state.bleConnecting = true
+      notify()
+      sendGetQuotaNow(true)
+    }
+    target.onclose = () => {
+      if (state.lastOkAt === 0 && (state.bleConnected || state.bleConnecting)) {
+        state.bleConnected = false
+        state.bleConnecting = false
+        notify()
+      }
+    }
+    target.onerror = () => {
+      if (state.lastOkAt === 0 && (state.bleConnected || state.bleConnecting)) {
+        state.bleConnected = false
+        state.bleConnecting = false
+        notify()
+      }
+    }
+    target.onmessage = evt => {
+      const payload = evt && evt.data !== undefined ? evt.data : evt
+      handleIncoming(payload)
+    }
+  }
+
+  function ensureConnection(rebindCallbacks) {
+    hydrateCache()
+    try {
+      if (!conn) {
+        conn = interconnect.instance()
+        attachCallbacks(conn)
+      } else if (rebindCallbacks) {
+        attachCallbacks(conn)
+      }
+    } catch (e) {
+      conn = null
+    }
+    return conn
+  }
+
   function sendRaw(payload, opts) {
     const options = opts || {}
-    if (!conn) init()
-    if (!conn) {
+    const activeConn = ensureConnection(false)
+    if (!activeConn) {
       if (!options.silent) toast('请确认小米运动健康已连接')
+      if (typeof options.onFail === 'function') options.onFail('no_conn', -1)
       return false
     }
 
@@ -416,9 +551,6 @@ function createLiteBridge() {
           state.bleConnecting = false
           notify()
         }
-        if (!options.silent) {
-          toast('请打开小米运动健康与KemiHolo')
-        }
         if (typeof options.onFail === 'function') {
           options.onFail(errData, errCode)
         }
@@ -426,7 +558,7 @@ function createLiteBridge() {
     }
 
     try {
-      conn.send({
+      activeConn.send({
         data: jsonText,
         success() {
           clearPendingFailTimer()
@@ -448,59 +580,71 @@ function createLiteBridge() {
     }
   }
 
+  function sendGetQuotaNow(silent, opts) {
+    const options = Object.assign({}, opts || {}, { silent: silent !== false })
+    return sendRaw({ cmd: 'GET_QUOTA', ts: Date.now() }, options)
+  }
+
+  /**
+   * Actively wakes up Xiaomi Health (`com.mi.health`) XMS interconnect session on Band 9 Pro
+   * (following both `Gu-Mie/wrist-navigation` `getReadyState` and Xiaomi official `conn.diagnosis`)
+   * and immediately dispatches `GET_QUOTA`.
+   */
+  function wakeAndRequestQuota(silent, opts) {
+    const activeConn = ensureConnection(true)
+    if (!activeConn) {
+      if (opts && typeof opts.onFail === 'function') opts.onFail('no_conn', -1)
+      return false
+    }
+    const requestedAt = Date.now()
+    try {
+      if (typeof activeConn.getReadyState === 'function') {
+        activeConn.getReadyState({
+          success(res) {
+            if (res && (Number(res.status) === 1 || Number(res) === 1)) {
+              state.bleConnecting = true
+              if (state.lastOkAt < requestedAt) {
+                sendGetQuotaNow(true)
+              }
+            }
+          },
+          fail() {}
+        })
+      }
+    } catch (e) {
+      // ignore
+    }
+
+    try {
+      if (typeof activeConn.diagnosis === 'function' && requestedAt - lastDiagAt >= 2500) {
+        lastDiagAt = requestedAt
+        activeConn.diagnosis({
+          timeout: 3500,
+          success() {
+            if (state.lastOkAt < requestedAt) {
+              sendGetQuotaNow(true)
+            }
+          },
+          fail() {}
+        })
+      }
+    } catch (e) {
+      // ignore
+    }
+
+    return sendGetQuotaNow(silent, opts)
+  }
+
   function requestQuota(silent) {
-    return sendRaw({ cmd: 'GET_QUOTA' }, { silent: silent !== false })
+    return wakeAndRequestQuota(silent)
   }
 
   function init() {
-    if (initialized && conn) return
-    initialized = true
     hydrateCache()
+  }
 
-    try {
-      conn = interconnect.instance()
-      if (conn) {
-        conn.onopen = () => {
-          state.bleConnecting = true
-          notify()
-          requestQuota(true)
-        }
-        conn.onclose = () => {
-          // Mi Fitness XMS closes idle transient sessions between packets;
-          // preserve active sync state once any message has arrived from phone.
-          if (state.lastOkAt === 0 && (state.bleConnected || state.bleConnecting)) {
-            state.bleConnected = false
-            state.bleConnecting = false
-            notify()
-          }
-        }
-        conn.onerror = () => {
-          if (state.lastOkAt === 0 && (state.bleConnected || state.bleConnecting)) {
-            state.bleConnected = false
-            state.bleConnecting = false
-            notify()
-          }
-        }
-        conn.onmessage = evt => {
-          const payload = evt && evt.data !== undefined ? evt.data : evt
-          handleIncoming(payload)
-        }
-        if (typeof conn.getReadyState === 'function') {
-          conn.getReadyState({
-            success(res) {
-              if (res && (Number(res.status) === 1 || Number(res) === 1)) {
-                state.bleConnecting = true
-                notify()
-                requestQuota(true)
-              }
-            }
-          })
-        }
-        requestQuota(true)
-      }
-    } catch (e) {
-      conn = null
-    }
+  function connectReady() {
+    wakeAndRequestQuota(true)
   }
 
   function subscribe(fn) {
@@ -515,8 +659,10 @@ function createLiteBridge() {
   return {
     state,
     init,
+    connectReady,
     subscribe,
     requestQuota,
+    wakeAndRequestQuota,
     hapticTap,
     toast,
     setKeepScreenOn
@@ -536,5 +682,7 @@ export function getBridge(ctx) {
 
 export default {
   getBridge,
-  sanitizeVelaText
+  sanitizeVelaText,
+  decodeUtf8Bytes,
+  decodeInterconnectPayload
 }

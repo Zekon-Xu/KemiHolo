@@ -38,9 +38,9 @@ public class NodeApi extends BaseApi {
         }
     }
 
-    public void isWearAppInstalled(String packageName, Callback<Boolean> callback) {
+    public void isWearAppInstalled(String nodeId, Callback<Boolean> callback) {
         try {
-            apiClient.proxyHandle.isWearAppInstalled(packageName, new IWearAppInstalledCallback.Stub() {
+            apiClient.proxyHandle.isWearAppInstalled(nodeId, new IWearAppInstalledCallback.Stub() {
                 @Override
                 public void onWearAppInstalled(boolean result) throws RemoteException {
                     if (callback != null) {
@@ -62,9 +62,9 @@ public class NodeApi extends BaseApi {
         }
     }
 
-    public void launchWearApp(String id, String packageName, Result<Status> result) {
+    public void launchWearApp(String id, String uri, Result<Status> result) {
         try {
-            apiClient.proxyHandle.launchWearApp(id, packageName, new IWearAppLaunchedCallback.Stub() {
+            apiClient.proxyHandle.launchWearApp(id, uri, new IWearAppLaunchedCallback.Stub() {
                 @Override
                 public void onWearAppLaunched(Status status) throws RemoteException {
                     if (result != null) {

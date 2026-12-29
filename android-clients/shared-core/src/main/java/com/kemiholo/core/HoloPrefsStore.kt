@@ -50,6 +50,24 @@ class HoloPrefsStore(context: Context) {
             prefs.edit().putBoolean(KEY_MOBILE_KEEP_SCREEN_ON_CLOCK, value).apply()
         }
 
+    var pedestalVisible: Boolean
+        get() = prefs.getBoolean(KEY_PEDESTAL_VISIBLE, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_PEDESTAL_VISIBLE, value).apply()
+        }
+
+    var characterVisible: Boolean
+        get() = prefs.getBoolean(KEY_CHARACTER_VISIBLE, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_CHARACTER_VISIBLE, value).apply()
+        }
+
+    var dioramaEnabled: Boolean
+        get() = prefs.getBoolean(KEY_DIORAMA_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_DIORAMA_ENABLED, value).apply()
+        }
+
     val isHubConfigured: Boolean
         get() = !standaloneOfflineMode && hubUrl.isNotBlank()
 
@@ -97,6 +115,9 @@ class HoloPrefsStore(context: Context) {
         private const val KEY_NOTIFICATIONS_ENABLED = "notifications_enabled"
         private const val KEY_SHOWN_FIRST_SETUP = "shown_first_setup"
         private const val KEY_MOBILE_KEEP_SCREEN_ON_CLOCK = "mobile_keep_screen_on_clock"
+        private const val KEY_PEDESTAL_VISIBLE = "stage_pedestal_visible"
+        private const val KEY_CHARACTER_VISIBLE = "stage_character_visible"
+        private const val KEY_DIORAMA_ENABLED = "stage_diorama_enabled"
         private const val KEY_CERT_PREFIX = "tofu_cert_sha256_"
 
         fun normalizeHubUrl(input: String): String {

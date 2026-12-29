@@ -479,6 +479,8 @@ export interface AppSettings {
   musicBarEnabled: boolean;
   /** Toggle 3D character + pedestal + particles visibility (false = pure background + optional spectrum) */
   characterVisible?: boolean;
+  /** Toggle 3D obsidian pedestal / stage platform under character's feet (default true) */
+  pedestalVisible?: boolean;
   /** Left-click HUD open/close character interaction ('walk_away' debounced walk off/back | 'random_motion' | 'none') */
   hudClickAction?: HudClickActionMode;
   /** Anti-spam debounce delay in seconds before character dissolves off-stage or materializes back (0.25..5.0, default 0.75) */
@@ -793,6 +795,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   spectrumMaxHeight: 0.68,
   musicBarEnabled: true,
   characterVisible: true,
+  pedestalVisible: true,
   hudClickAction: 'walk_away',
   hudWalkDelaySec: 0.75,
   backgroundMode: 'default',

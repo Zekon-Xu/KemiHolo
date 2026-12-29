@@ -11,7 +11,7 @@
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <title>AGY 3D Holo Stage · 全息伴侣与多端智能中枢</title>
-  <link rel="stylesheet" href="/styles.css?v=5.2" />
+  <link rel="stylesheet" href="/styles.css?v=5.3" />
 </head>
 <body>
   <!-- Custom Stage Background Layer (visible when backgroundMode is 'color' or 'image') -->
@@ -97,6 +97,9 @@
     <div class="ctx-divider"></div>
     <button id="ctxToggleCharBtn" class="ctx-item" role="menuitem" type="button">
       <span id="ctxToggleCharLabel">👤 隐藏 3D 角色模型</span>
+    </button>
+    <button id="ctxTogglePedestalBtn" class="ctx-item" role="menuitem" type="button">
+      <span id="ctxTogglePedestalLabel">💿 隐藏角色脚下底座</span>
     </button>
     <button id="ctxToggleSpecBtn" class="ctx-item" role="menuitem" type="button">
       <span id="ctxToggleSpecLabel">📊 关闭背景频谱特效</span>
@@ -296,6 +299,10 @@
           <input id="prefCharVisible" type="checkbox" checked />
         </label>
         <label class="toggle-card">
+          <span>💿 显示角色脚下底座</span>
+          <input id="prefPedestalVisible" type="checkbox" checked />
+        </label>
+        <label class="toggle-card">
           <span>📊 128段背景激光频谱</span>
           <input id="prefSpectrumEnabled" type="checkbox" checked />
         </label>
@@ -481,6 +488,6 @@
   <!-- 60-FPS Pointer & Mobile Fingertip Particle Trail Overlay Canvas -->
   <canvas id="webCursorTrailCanvas" class="cursor-trail-canvas" aria-hidden="true"></canvas>
 
-  <script type="module" src="/app.js?v=5.2"></script>
+  <script type="module" src="/app.js?v=5.3"></script>
 </body>
 </html>

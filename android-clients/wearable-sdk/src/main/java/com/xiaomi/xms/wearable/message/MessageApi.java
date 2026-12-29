@@ -14,7 +14,17 @@ public class MessageApi extends BaseApi {
     public void addListener(String id, OnMessageReceivedListener listener, Result<Status> result) {
         try {
             apiClient.onMessageReceivedListener = listener;
-            apiClient.proxyHandle.addListener(id, apiClient.messageListenerStub, new IMessageCallback.Stub() {
+            IMessageListener.Stub freshStub = new IMessageListener.Stub() {
+                @Override
+                public void onMessageReceived(String nodeId, byte[] message) throws RemoteException {
+                    OnMessageReceivedListener active = listener != null ? listener : apiClient.onMessageReceivedListener;
+                    if (active != null) {
+                        active.onMessageReceived(nodeId, message);
+                    }
+                }
+            };
+            apiClient.activeMessageListenerStub = freshStub;
+            apiClient.proxyHandle.addListener(id, freshStub, new IMessageCallback.Stub() {
                 @Override
                 public void onMessageSent(Status status) throws RemoteException {
                     if (result != null) {

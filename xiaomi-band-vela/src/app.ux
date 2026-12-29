@@ -1,14 +1,6 @@
 <script>
-import { getBridge } from './common/bridge'
-
 export default {
-  bridge: null,
-  onCreate() {
-    this.bridge = getBridge(null)
-    this.bridge.init()
-  },
-  onDestroy() {
-    // Keep lightweight quota cache intact for fast cold start
-  }
+  onCreate() {},
+  onDestroy() {}
 }
 </script>

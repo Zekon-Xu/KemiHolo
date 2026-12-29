@@ -1,53 +1,53 @@
 <template>
   <div class="page">
-    <!-- Zone 1: Top Clock + Date/Battery + Keep-Screen-On Pill -->
+    <!-- Zone 1: Top Clock + Date/Battery + Keep-Screen-On Pill (y = 14..52px) -->
     <div class="top-bar">
-      <div class="top-left" @click="onRefresh">
-        <text class="clock-hm">{{clockHm}}</text>
-        <text class="date-bat">{{dateBatText}}</text>
+      <div class="top-left" onclick="onRefresh">
+        <text class="clock-hm" onclick="onRefresh">{{clockHm}}</text>
+        <text class="date-bat" onclick="onRefresh">{{dateBatText}}</text>
       </div>
-      <div class="aod-btn" style="background-color: {{aodBg}}; border-color: {{aodBorder}};" @click="toggleKeepScreenOn">
-        <text class="aod-txt" style="color: {{aodColor}};">{{aodLabel}}</text>
+      <div class="aod-btn" style="background-color: {{aodBg}}; border-color: {{aodBorder}};" onclick="toggleKeepScreenOn">
+        <text class="aod-txt" style="color: {{aodColor}};" onclick="toggleKeepScreenOn">{{aodLabel}}</text>
       </div>
     </div>
 
-    <!-- Zone 2: Prominent Session Running Status Card (100% Static Classes + Static Inner Column Wrapper) -->
-    <div class="status-card" style="background-color: {{statusBg}}; border-color: {{statusBorder}};" @click="onRefresh">
-      <div class="status-inner">
-        <div class="st-row-a">
-          <text class="st-title" style="color: {{statusColor}};">{{statusTitle}}</text>
-          <div class="st-badge">
-            <text class="st-badge-txt">{{onlineBadge}}</text>
+    <!-- Zone 2: Prominent Session Running Status Card (y = 58..136px, 100% Static Classes) -->
+    <div class="status-card" style="background-color: {{statusBg}}; border-color: {{statusBorder}};" onclick="onRefresh">
+      <div class="status-inner" onclick="onRefresh">
+        <div class="st-row-a" onclick="onRefresh">
+          <text class="st-title" style="color: {{statusColor}};" onclick="onRefresh">{{statusTitle}}</text>
+          <div class="st-badge" onclick="onRefresh">
+            <text class="st-badge-txt" onclick="onRefresh">{{onlineBadge}}</text>
           </div>
         </div>
-        <div class="st-row-b">
-          <text class="st-sub">{{statusSub}}</text>
+        <div class="st-row-b" onclick="onRefresh">
+          <text class="st-sub" onclick="onRefresh">{{statusSub}}</text>
         </div>
       </div>
     </div>
 
-    <!-- Zone 3: 2-Column Quota + Exact Refresh Time Card (100% Static Classes, Zero Dynamic Class) -->
-    <div class="quota-card" @click="onRefresh">
+    <!-- Zone 3: 2-Column Quota + Exact Refresh Time Card (y = 142..346px, 100% Static Classes) -->
+    <div class="quota-card" onclick="onRefresh">
       <!-- Gemini 5h & Weekly -->
-      <div class="q-block">
-        <div class="q-head">
-          <text class="q-brand-g">Gemini</text>
-          <text class="q-head-meta">{{syncText}}</text>
+      <div class="q-block" onclick="onRefresh">
+        <div class="q-head" onclick="onRefresh">
+          <text class="q-brand-g" onclick="onRefresh">Gemini</text>
+          <text class="q-head-meta" onclick="onRefresh">{{syncText}}</text>
         </div>
-        <div class="q-cols">
-          <div class="q-col">
-            <text class="q-col-num">5h: {{g5}}%</text>
-            <div class="bar-track">
+        <div class="q-cols" onclick="onRefresh">
+          <div class="q-col" onclick="onRefresh">
+            <text class="q-col-num" onclick="onRefresh">5h: {{g5}}%</text>
+            <div class="bar-track" onclick="onRefresh">
               <div class="bar-fill" style="width: {{g5Px}}px; background-color: {{g5Color}};"></div>
             </div>
-            <text class="q-col-reset" style="color: {{g5ResetColor}};">{{g5Reset}}</text>
+            <text class="q-col-reset" style="color: {{g5ResetColor}};" onclick="onRefresh">{{g5Reset}}</text>
           </div>
-          <div class="q-col">
-            <text class="q-col-num">周: {{gw}}%</text>
-            <div class="bar-track">
+          <div class="q-col" onclick="onRefresh">
+            <text class="q-col-num" onclick="onRefresh">周: {{gw}}%</text>
+            <div class="bar-track" onclick="onRefresh">
               <div class="bar-fill" style="width: {{gwPx}}px; background-color: {{gwColor}};"></div>
             </div>
-            <text class="q-col-reset" style="color: {{gwResetColor}};">{{gwReset}}</text>
+            <text class="q-col-reset" style="color: {{gwResetColor}};" onclick="onRefresh">{{gwReset}}</text>
           </div>
         </div>
       </div>
@@ -55,33 +55,33 @@
       <div class="q-divider"></div>
 
       <!-- Claude 5h & Weekly -->
-      <div class="q-block-c">
-        <div class="q-head">
-          <text class="q-brand-c">Claude</text>
-          <text class="q-head-meta">{{claudeMetaText}}</text>
+      <div class="q-block-c" onclick="onRefresh">
+        <div class="q-head" onclick="onRefresh">
+          <text class="q-brand-c" onclick="onRefresh">Claude</text>
+          <text class="q-head-meta" onclick="onRefresh">{{claudeMetaText}}</text>
         </div>
-        <div class="q-cols">
-          <div class="q-col">
-            <text class="q-col-num">5h: {{c5}}%</text>
-            <div class="bar-track">
+        <div class="q-cols" onclick="onRefresh">
+          <div class="q-col" onclick="onRefresh">
+            <text class="q-col-num" onclick="onRefresh">5h: {{c5}}%</text>
+            <div class="bar-track" onclick="onRefresh">
               <div class="bar-fill" style="width: {{c5Px}}px; background-color: {{c5Color}};"></div>
             </div>
-            <text class="q-col-reset" style="color: {{c5ResetColor}};">{{c5Reset}}</text>
+            <text class="q-col-reset" style="color: {{c5ResetColor}};" onclick="onRefresh">{{c5Reset}}</text>
           </div>
-          <div class="q-col">
-            <text class="q-col-num">周: {{cw}}%</text>
-            <div class="bar-track">
+          <div class="q-col" onclick="onRefresh">
+            <text class="q-col-num" onclick="onRefresh">周: {{cw}}%</text>
+            <div class="bar-track" onclick="onRefresh">
               <div class="bar-fill" style="width: {{cwPx}}px; background-color: {{cwColor}};"></div>
             </div>
-            <text class="q-col-reset" style="color: {{cwResetColor}};">{{cwReset}}</text>
+            <text class="q-col-reset" style="color: {{cwResetColor}};" onclick="onRefresh">{{cwReset}}</text>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- Zone 4: Single Clean Centered Refresh Button (Zero Voice Button) -->
-    <div class="btn-refresh" @click="onRefresh">
-      <text class="btn-refresh-txt">刷新状态与额度</text>
+    <!-- Zone 4: Refresh Button at y = 354..406px (74px safe margin above y=480 bottom gesture zone!) -->
+    <div class="btn-refresh" style="background-color: {{refreshBtnBg}}; border-color: {{refreshBtnBorder}};" onclick="onRefresh">
+      <text class="btn-refresh-txt" style="color: {{refreshBtnColor}};" onclick="onRefresh">{{refreshBtnText}}</text>
     </div>
   </div>
 </template>
@@ -94,6 +94,13 @@ import { getBridge } from '../../common/bridge'
 const KEEP_ON_KEY = 'kemiholo_band_keep_on_v2'
 const BAR_MAX_PX = 132
 const WEEK_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+
+const BTN_IDLE = {
+  text: '刷新状态与额度',
+  bg: '#0c192c',
+  border: '#38bdf8',
+  color: '#e0f2fe'
+}
 
 function pad2(n) {
   return n < 10 ? `0${n}` : `${n}`
@@ -302,6 +309,17 @@ export default {
     cwReset: '待同步刷新时间',
     c5ResetColor: '#94a3b8',
     cwResetColor: '#94a3b8',
+    refreshBtnText: BTN_IDLE.text,
+    refreshBtnBg: BTN_IDLE.bg,
+    refreshBtnBorder: BTN_IDLE.border,
+    refreshBtnColor: BTN_IDLE.color,
+    btnPhase: 'idle',
+    lastRefreshTapAt: 0,
+    lastAodTapAt: 0,
+    manualTapPrevRxSeq: 0,
+    manualRetryTimer: null,
+    manualTimeoutTimer: null,
+    btnResetTimer: null,
     clockTimer: null,
     wakeTimerA: null,
     wakeTimerB: null,
@@ -324,6 +342,10 @@ export default {
     })
   },
 
+  onReady() {
+    getBridge(this).connectReady()
+  },
+
   onShow() {
     this.updateClockAndDate()
     this.refreshBattery()
@@ -339,14 +361,46 @@ export default {
   onHide() {
     this.stopClockLoop()
     this.stopVisibleSyncLoop()
+    this.clearManualRefreshTimers(true)
   },
 
   onDestroy() {
     this.stopClockLoop()
     this.stopVisibleSyncLoop()
+    this.clearManualRefreshTimers(true)
     if (typeof this.unsub === 'function') {
       this.unsub()
       this.unsub = null
+    }
+  },
+
+  setRefreshButtonVisual(text, bg, border, color) {
+    if (this.refreshBtnText !== text) this.refreshBtnText = text
+    if (this.refreshBtnBg !== bg) this.refreshBtnBg = bg
+    if (this.refreshBtnBorder !== border) this.refreshBtnBorder = border
+    if (this.refreshBtnColor !== color) this.refreshBtnColor = color
+  },
+
+  resetRefreshButtonIdle() {
+    this.btnPhase = 'idle'
+    this.setRefreshButtonVisual(BTN_IDLE.text, BTN_IDLE.bg, BTN_IDLE.border, BTN_IDLE.color)
+  },
+
+  clearManualRefreshTimers(resetIdle) {
+    if (this.manualRetryTimer) {
+      clearTimeout(this.manualRetryTimer)
+      this.manualRetryTimer = null
+    }
+    if (this.manualTimeoutTimer) {
+      clearTimeout(this.manualTimeoutTimer)
+      this.manualTimeoutTimer = null
+    }
+    if (this.btnResetTimer) {
+      clearTimeout(this.btnResetTimer)
+      this.btnResetTimer = null
+    }
+    if (resetIdle) {
+      this.resetRefreshButtonIdle()
     }
   },
 
@@ -356,21 +410,21 @@ export default {
     const enteredAt = Date.now()
     this.showEnteredAt = enteredAt
 
-    // 1. Immediate 0ms sync request on wrist raise / app show
-    bridge.requestQuota(true)
+    // 1. Immediate 0ms interconnect wake + sync request on wrist raise / app show
+    bridge.wakeAndRequestQuota(true)
 
-    // 2. Multi-shot wake retries at 650ms & 1800ms if Xiaomi Health interconnect took ~500ms to wake
+    // 2. Multi-shot wake retries at 700ms & 1800ms if Xiaomi Health interconnect took ~500ms to wake
     this.wakeTimerA = setTimeout(() => {
       this.wakeTimerA = null
       if (bridge.state.lastOkAt < enteredAt) {
-        bridge.requestQuota(true)
+        bridge.wakeAndRequestQuota(true)
       }
-    }, 650)
+    }, 700)
 
     this.wakeTimerB = setTimeout(() => {
       this.wakeTimerB = null
       if (bridge.state.lastOkAt < enteredAt) {
-        bridge.requestQuota(true)
+        bridge.wakeAndRequestQuota(true)
       }
     }, 1800)
 
@@ -491,6 +545,10 @@ export default {
   },
 
   toggleKeepScreenOn() {
+    const now = Date.now()
+    if (now - this.lastAodTapAt < 350) return
+    this.lastAodTapAt = now
+
     const bridge = getBridge(this)
     const next = !this.keepScreenOn
     this.keepScreenOn = next
@@ -523,9 +581,27 @@ export default {
     if (card.border !== this.statusBorder) this.statusBorder = card.border
     if (card.color !== this.statusColor) this.statusColor = card.color
 
-    const hasSynced = !!(st.received || st.syncHm)
-    const nextSync = st.syncHm ? `同步 ${st.syncHm}` : '待同步'
+    const hasSynced = !!(st.received || st.syncHm || st.syncHms)
+    const displaySyncClock = st.syncHms || st.syncHm || ''
+    const nextSync = displaySyncClock ? `同步 ${displaySyncClock}` : '待同步'
     if (nextSync !== this.syncText) this.syncText = nextSync
+
+    // Instant visual confirmation on refresh button when fresh packet arrives!
+    if (this.btnPhase === 'syncing' && (st.rxSeq || 0) > this.manualTapPrevRxSeq) {
+      this.clearManualRefreshTimers(false)
+      this.btnPhase = 'ok'
+      const okClock = displaySyncClock || this.clockHm
+      this.setRefreshButtonVisual(
+        `同步成功 ${okClock}`,
+        '#065f46',
+        '#34d399',
+        '#ecfdf5'
+      )
+      this.btnResetTimer = setTimeout(() => {
+        this.btnResetTimer = null
+        this.resetRefreshButtonIdle()
+      }, 1500)
+    }
 
     const nextClaudeMeta = st.gpt >= 0 ? `GPT: ${st.gpt}%` : 'Claude / GPT'
     if (nextClaudeMeta !== this.claudeMetaText) this.claudeMetaText = nextClaudeMeta
@@ -572,14 +648,53 @@ export default {
   },
 
   onRefresh() {
+    const now = Date.now()
+    // 400ms debounce prevents double-firing when both parent <div> and child <text> bind onclick
+    if (now - this.lastRefreshTapAt < 400) return
+    this.lastRefreshTapAt = now
+
     const bridge = getBridge(this)
     bridge.hapticTap('short')
     this.updateClockAndDate()
     this.refreshBattery()
-    const ok = bridge.requestQuota(false)
-    if (ok) {
-      bridge.toast('正在刷新状态与额度...')
-    }
+
+    this.clearManualRefreshTimers(false)
+    this.btnPhase = 'syncing'
+    this.manualTapPrevRxSeq = bridge.state.rxSeq || 0
+    this.setRefreshButtonVisual(
+      '正在同步手机...',
+      '#0284c7',
+      '#7dd3fc',
+      '#ffffff'
+    )
+
+    bridge.wakeAndRequestQuota(true)
+
+    const baseSeq = this.manualTapPrevRxSeq
+    this.manualRetryTimer = setTimeout(() => {
+      this.manualRetryTimer = null
+      if (this.btnPhase === 'syncing' && (bridge.state.rxSeq || 0) <= baseSeq) {
+        bridge.wakeAndRequestQuota(true)
+      }
+    }, 950)
+
+    this.manualTimeoutTimer = setTimeout(() => {
+      this.manualTimeoutTimer = null
+      if (this.btnPhase === 'syncing' && (bridge.state.rxSeq || 0) <= baseSeq) {
+        this.btnPhase = 'warn'
+        this.setRefreshButtonVisual(
+          '未连手机(点重连)',
+          '#78350f',
+          '#fbbf24',
+          '#fef3c7'
+        )
+        bridge.toast('请确认小米运动健康与KemiHolo已连接')
+        this.btnResetTimer = setTimeout(() => {
+          this.btnResetTimer = null
+          this.resetRefreshButtonIdle()
+        }, 2200)
+      }
+    }, 2800)
   }
 }
 </script>
@@ -595,8 +710,8 @@ export default {
 
 .top-bar {
   width: 304px;
-  height: 42px;
-  margin-top: 20px;
+  height: 38px;
+  margin-top: 14px;
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
@@ -604,13 +719,13 @@ export default {
 
 .top-left {
   width: 204px;
-  height: 42px;
+  height: 38px;
   flex-direction: row;
   align-items: center;
 }
 
 .clock-hm {
-  font-size: 30px;
+  font-size: 29px;
   font-weight: bold;
   color: #f8fafc;
   lines: 1;
@@ -625,7 +740,7 @@ export default {
 }
 
 .aod-btn {
-  width: 88px;
+  width: 90px;
   height: 34px;
   background-color: #0c1322;
   border-radius: 17px;
@@ -637,6 +752,10 @@ export default {
 }
 
 .aod-txt {
+  width: 86px;
+  height: 32px;
+  line-height: 32px;
+  text-align: center;
   font-size: 15px;
   font-weight: bold;
   color: #94a3b8;
@@ -645,10 +764,10 @@ export default {
 
 .status-card {
   width: 304px;
-  height: 84px;
-  margin-top: 8px;
+  height: 78px;
+  margin-top: 6px;
   background-color: #0c1322;
-  border-radius: 20px;
+  border-radius: 19px;
   border-width: 2px;
   border-style: solid;
   border-color: #1e293b;
@@ -659,14 +778,14 @@ export default {
 
 .status-inner {
   width: 276px;
-  height: 58px;
+  height: 54px;
   flex-direction: column;
   justify-content: space-between;
 }
 
 .st-row-a {
   width: 276px;
-  height: 30px;
+  height: 28px;
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
@@ -674,7 +793,7 @@ export default {
 
 .st-title {
   width: 192px;
-  font-size: 22px;
+  font-size: 21px;
   font-weight: bold;
   color: #94a3b8;
   lines: 1;
@@ -700,8 +819,8 @@ export default {
 
 .st-row-b {
   width: 276px;
-  height: 22px;
-  margin-top: 6px;
+  height: 21px;
+  margin-top: 5px;
   flex-direction: row;
   align-items: center;
 }
@@ -716,13 +835,13 @@ export default {
 
 .quota-card {
   width: 304px;
-  height: 214px;
-  margin-top: 8px;
+  height: 204px;
+  margin-top: 6px;
   background-color: #0b1220;
   border-width: 2px;
   border-style: solid;
   border-color: #1e293b;
-  border-radius: 20px;
+  border-radius: 19px;
   flex-direction: column;
   justify-content: center;
   align-items: center;
@@ -730,21 +849,21 @@ export default {
 
 .q-block {
   width: 276px;
-  height: 88px;
+  height: 84px;
   flex-direction: column;
 }
 
 .q-block-c {
   width: 276px;
-  height: 88px;
-  margin-top: 8px;
+  height: 84px;
+  margin-top: 7px;
   flex-direction: column;
 }
 
 .q-divider {
   width: 276px;
   height: 1px;
-  margin-top: 8px;
+  margin-top: 7px;
   background-color: #1e293b;
 }
 
@@ -779,21 +898,21 @@ export default {
 
 .q-cols {
   width: 276px;
-  height: 62px;
-  margin-top: 4px;
+  height: 59px;
+  margin-top: 3px;
   flex-direction: row;
   justify-content: space-between;
 }
 
 .q-col {
   width: 132px;
-  height: 62px;
+  height: 59px;
   flex-direction: column;
 }
 
 .q-col-num {
   width: 132px;
-  height: 22px;
+  height: 21px;
   font-size: 18px;
   font-weight: bold;
   color: #f8fafc;
@@ -803,7 +922,7 @@ export default {
 .bar-track {
   width: 132px;
   height: 10px;
-  margin-top: 5px;
+  margin-top: 4px;
   background-color: #1e293b;
   border-radius: 5px;
   flex-direction: row;
@@ -819,7 +938,7 @@ export default {
 .q-col-reset {
   width: 132px;
   height: 18px;
-  margin-top: 5px;
+  margin-top: 4px;
   font-size: 13px;
   color: #94a3b8;
   lines: 1;
@@ -829,7 +948,7 @@ export default {
 .btn-refresh {
   width: 304px;
   height: 48px;
-  margin-top: 10px;
+  margin-top: 8px;
   border-radius: 18px;
   background-color: #0c192c;
   border-width: 2px;
@@ -840,7 +959,11 @@ export default {
 }
 
 .btn-refresh-txt {
-  font-size: 19px;
+  width: 300px;
+  height: 44px;
+  line-height: 44px;
+  text-align: center;
+  font-size: 18px;
   font-weight: bold;
   color: #e0f2fe;
   lines: 1;

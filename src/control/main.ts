@@ -412,6 +412,13 @@ function renderShell(): void {
             </label>
           </div>
           <div class="toggle-row">
+            <span>💿 显示角色脚下底座 (关闭后隐藏脚下黑曜石展台与光环)</span>
+            <label class="switch">
+              <input type="checkbox" id="chk-pedestal-visible" />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+          <div class="toggle-row">
             <span>📊 背景音乐频谱特效 (128段超清激光频谱 · 20Hz–20kHz)</span>
             <label class="switch">
               <input type="checkbox" id="chk-spectrum" />
@@ -1076,6 +1083,12 @@ function bindEvents(): void {
         ? '👤 已恢复显示 3D 角色模型'
         : '👤 已隐藏 3D 角色模型（纯背景 / 纯音乐频谱模式）'
     );
+  });
+
+  document.getElementById('chk-pedestal-visible')?.addEventListener('change', (e) => {
+    const checked = (e.target as HTMLInputElement).checked;
+    void patchSettings({ pedestalVisible: checked });
+    showToast(checked ? '💿 已显示角色脚下底座' : '💿 已隐藏角色脚下底座');
   });
 
   document.getElementById('chk-spectrum')?.addEventListener('change', (e) => {
@@ -2020,6 +2033,9 @@ function syncUI(): void {
   // Character visibility, Spectrum, Sensitivity, MaxHeight, WalkAway, Background, Music Bar, Diorama, Audio & DayNight
   const chkCharVis = document.getElementById('chk-character-visible') as HTMLInputElement | null;
   if (chkCharVis) chkCharVis.checked = settings.characterVisible !== false;
+
+  const chkPedestalVis = document.getElementById('chk-pedestal-visible') as HTMLInputElement | null;
+  if (chkPedestalVis) chkPedestalVis.checked = settings.pedestalVisible !== false;
 
   const chkSpec = document.getElementById('chk-spectrum') as HTMLInputElement | null;
   if (chkSpec) chkSpec.checked = settings.spectrumEnabled !== false;

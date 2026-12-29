@@ -67,6 +67,7 @@ declare global {
         characterOffsetY?: number;
       }) => void;
       setDioramaEnabled: (enabled: boolean) => void;
+      setPedestalVisible: (visible: boolean) => void;
       setSpectrumEnabled: (enabled: boolean) => void;
       setMusicBarEnabled: (enabled: boolean) => void;
       setSimulatedNowPlaying: (override: Partial<NowPlayingInfo> | null) => void;
@@ -246,6 +247,8 @@ declare global {
         maxSkirtFlareDeg: number;
         dioramaEnabled: boolean;
         characterVisible: boolean;
+        pedestalVisible: boolean;
+        pedestalGroupVisible: boolean;
         backgroundMode: string;
         spectrumEnabled: boolean;
         spectrumSensitivity: number;
@@ -338,6 +341,7 @@ function bootstrapHoloRenderer(): void {
     currentSettings.showStageBox ?? currentSettings.dioramaEnabled ?? true
   );
   stageEffects.setCharacterVisible(currentSettings.characterVisible !== false);
+  stageEffects.setPedestalVisible(currentSettings.pedestalVisible !== false);
   stageEffects.setSpectrumEnabled(currentSettings.spectrumEnabled !== false);
   stageEffects.setSpectrumMaxHeight(currentSettings.spectrumMaxHeight ?? 0.68);
   stageEffects.setSceneBrightness(currentSettings.sceneBrightness ?? 0.72);
@@ -481,6 +485,8 @@ function bootstrapHoloRenderer(): void {
   const ctxRandomMotionBtn = document.getElementById('ctx-item-random-motion');
   const ctxToggleCharacterBtn = document.getElementById('ctx-item-toggle-character');
   const ctxCharacterLabelEl = document.getElementById('ctx-character-label');
+  const ctxTogglePedestalBtn = document.getElementById('ctx-item-toggle-pedestal');
+  const ctxPedestalLabelEl = document.getElementById('ctx-pedestal-label');
   const ctxToggleSpectrumBtn = document.getElementById('ctx-item-toggle-spectrum');
   const ctxSpectrumLabelEl = document.getElementById('ctx-spectrum-label');
 
@@ -910,6 +916,13 @@ function bootstrapHoloRenderer(): void {
           : '👤 显示 3D 角色模型';
     }
 
+    if (ctxPedestalLabelEl) {
+      ctxPedestalLabelEl.textContent =
+        currentSettings.pedestalVisible !== false
+          ? '💿 隐藏角色脚下底座'
+          : '💿 显示角色脚下底座';
+    }
+
     if (ctxSpectrumLabelEl) {
       ctxSpectrumLabelEl.textContent =
         currentSettings.spectrumEnabled !== false
@@ -940,6 +953,12 @@ function bootstrapHoloRenderer(): void {
         currentSettings.characterVisible !== false
           ? '👤 隐藏 3D 角色模型'
           : '👤 显示 3D 角色模型';
+    }
+    if (ctxPedestalLabelEl) {
+      ctxPedestalLabelEl.textContent =
+        currentSettings.pedestalVisible !== false
+          ? '💿 隐藏角色脚下底座'
+          : '💿 显示角色脚下底座';
     }
     if (ctxSpectrumLabelEl) {
       ctxSpectrumLabelEl.textContent =
@@ -2450,6 +2469,14 @@ function bootstrapHoloRenderer(): void {
     showShowcaseToast(nextVisible ? '👤 已显示 3D 角色模型' : '👤 已隐藏 3D 角色模型 (仅展示背景/频谱)');
   });
 
+  ctxTogglePedestalBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeContextMenu();
+    const nextVisible = !(currentSettings.pedestalVisible !== false);
+    patchHoloSettings({ pedestalVisible: nextVisible });
+    showShowcaseToast(nextVisible ? '💿 已显示角色脚下底座' : '💿 已隐藏角色脚下底座');
+  });
+
   ctxToggleSpectrumBtn?.addEventListener('click', (e) => {
     e.stopPropagation();
     closeContextMenu();
@@ -2786,6 +2813,7 @@ function bootstrapHoloRenderer(): void {
 
     const charVis = currentSettings.characterVisible !== false;
     stageEffects.setCharacterVisible(charVis);
+    stageEffects.setPedestalVisible(currentSettings.pedestalVisible !== false);
     cursorTrail?.setConfig({
       mode: currentSettings.cursorTrailMode ?? 'fluorescence',
       color: currentSettings.cursorTrailColor ?? '#4fd1c5',
@@ -2975,6 +3003,11 @@ function bootstrapHoloRenderer(): void {
       currentSettings.dioramaEnabled = enabled;
       currentSettings.showStageBox = enabled;
       stageEffects.setDioramaEnabled(enabled);
+    },
+    setPedestalVisible: (visible: boolean) => {
+      currentSettings.pedestalVisible = Boolean(visible);
+      stageEffects.setPedestalVisible(currentSettings.pedestalVisible);
+      syncWidgetOverlayUI();
     },
     setSpectrumEnabled: (enabled: boolean) => {
       currentSettings.spectrumEnabled = enabled;
@@ -3291,6 +3324,8 @@ function bootstrapHoloRenderer(): void {
       ...animController.getMotionInfo(),
       dioramaEnabled: stageEffects.stageBoxGroup.visible,
       characterVisible: currentSettings.characterVisible !== false,
+      pedestalVisible: currentSettings.pedestalVisible !== false,
+      pedestalGroupVisible: stageEffects.plinthGroup.visible,
       backgroundMode: currentSettings.backgroundMode ?? 'default',
       spectrumEnabled: currentSettings.spectrumEnabled !== false,
       spectrumSensitivity: currentSettings.spectrumSensitivity ?? 1.0,

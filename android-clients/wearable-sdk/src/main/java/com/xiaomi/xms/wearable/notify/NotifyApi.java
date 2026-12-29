@@ -19,17 +19,16 @@ public class NotifyApi extends BaseApi {
         try {
             apiClient.proxyHandle.sendNotify(id, data, new INotifyCallback.Stub() {
                 @Override
-                public void padding() throws RemoteException {
-
-                }
-
-                @Override
                 public void onResult(Status status) throws RemoteException {
-                    result.onResult(status);
+                    if (result != null) {
+                        result.onResult(status);
+                    }
                 }
             });
         } catch (Throwable e) {
-            e.printStackTrace();
+            if (result != null) {
+                result.onResult(Status.RESULT_DISCONNECTED);
+            }
         }
     }
 }

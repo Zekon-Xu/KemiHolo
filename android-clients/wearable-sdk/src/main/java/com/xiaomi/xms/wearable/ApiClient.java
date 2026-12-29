@@ -48,6 +48,7 @@ public class ApiClient {
     private final Context context;
     public volatile IWearableInterface wearableInterface;
     public volatile OnMessageReceivedListener onMessageReceivedListener;
+    public volatile IMessageListener activeMessageListenerStub;
     public volatile boolean isBind;
     public volatile long lastBindAttemptMs;
     public volatile String boundHostPackage = "";
@@ -57,17 +58,12 @@ public class ApiClient {
         this.connection = new ServiceConnection() {
             @Override
             public void onBindingDied(ComponentName name) {
-                wearableInterface = null;
-                isBind = false;
-                boundHostPackage = "";
-                openService();
+                handleServiceLost(true);
             }
 
             @Override
             public void onNullBinding(ComponentName name) {
-                wearableInterface = null;
-                isBind = false;
-                boundHostPackage = "";
+                handleServiceLost(false);
             }
 
             @Override
@@ -84,12 +80,13 @@ public class ApiClient {
                 if (name != null && name.getPackageName() != null) {
                     boundHostPackage = name.getPackageName();
                 }
-                if (iWearableInterface != null) {
+                for (OnServiceConnectionListener listener : onServiceConnectionListener) {
                     try {
-                        iWearableInterface.setServiceConnectedListener(new IServiceConnectedListener.Stub() {
-                        });
-                    } catch (RemoteException ignored) {
+                        listener.onServiceConnected();
+                    } catch (Throwable ignored) {
                     }
+                }
+                if (iWearableInterface != null) {
                     List<InvokeInfo> pending;
                     synchronized (worklist) {
                         pending = new ArrayList<>(worklist);
@@ -101,11 +98,10 @@ public class ApiClient {
                         } catch (IllegalAccessException | InvocationTargetException ignored) {
                         }
                     }
-                }
-                for (OnServiceConnectionListener listener : onServiceConnectionListener) {
                     try {
-                        listener.onServiceConnected();
-                    } catch (Throwable ignored) {
+                        iWearableInterface.setServiceConnectedListener(new IServiceConnectedListener.Stub() {
+                        });
+                    } catch (RemoteException ignored) {
                     }
                 }
             }
@@ -168,10 +164,10 @@ public class ApiClient {
                 new InvocationHandler() {
                     @Override
                     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-                        if (wearableInterface == null && !isBind) {
+                        if (!isServiceConnected() && !isBind) {
                             openService();
                         }
-                        if (wearableInterface == null && isBind) {
+                        if (!isServiceConnected() && isBind) {
                             synchronized (worklist) {
                                 if (worklist.size() < 32) {
                                     worklist.addLast(new InvokeInfo(method, args));
@@ -187,6 +183,28 @@ public class ApiClient {
         openService();
     }
 
+    private void handleServiceLost(boolean shouldRebind) {
+        wearableInterface = null;
+        try {
+            context.unbindService(connection);
+        } catch (Throwable ignored) {
+        }
+        isBind = false;
+        boundHostPackage = "";
+        synchronized (worklist) {
+            worklist.clear();
+        }
+        for (OnServiceConnectionListener listener : onServiceConnectionListener) {
+            try {
+                listener.onServiceDisconnected();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (shouldRebind) {
+            openService();
+        }
+    }
+
     public static ApiClient getInstance(Context context) {
         if (instance == null) {
             synchronized (ApiClient.class) {
@@ -199,27 +217,47 @@ public class ApiClient {
     }
 
     public boolean isServiceConnected() {
-        return wearableInterface != null;
+        IWearableInterface iface = wearableInterface;
+        if (iface == null) {
+            return false;
+        }
+        IBinder binder = iface.asBinder();
+        if (binder != null && !binder.isBinderAlive()) {
+            wearableInterface = null;
+            return false;
+        }
+        return true;
+    }
+
+    public synchronized boolean forceReconnectService() {
+        wearableInterface = null;
+        try {
+            this.context.unbindService(this.connection);
+        } catch (Throwable ignored) {
+        }
+        this.isBind = false;
+        this.boundHostPackage = "";
+        return openService();
     }
 
     public synchronized boolean forceRebindService() {
-        if (this.wearableInterface != null) {
+        if (isServiceConnected()) {
             return true;
         }
-        if (this.isBind) {
-            try {
-                this.context.unbindService(this.connection);
-            } catch (Throwable ignored) {
-            }
-            this.isBind = false;
+        wearableInterface = null;
+        try {
+            this.context.unbindService(this.connection);
+        } catch (Throwable ignored) {
         }
+        this.isBind = false;
         return openService();
     }
 
     public synchronized boolean openService() {
-        if (this.wearableInterface != null) {
+        if (isServiceConnected()) {
             return true;
         }
+        wearableInterface = null;
         long now = SystemClock.elapsedRealtime();
         if (this.isBind && (now - this.lastBindAttemptMs > 3500L)) {
             try {

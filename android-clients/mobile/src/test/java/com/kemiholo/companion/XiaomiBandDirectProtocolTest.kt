@@ -446,6 +446,26 @@ class XiaomiBandDirectProtocolTest {
         assertEquals("99887766554433221100ffeeddccbbaa", fromZip[0].authKey)
     }
 
+    @Test
+    fun testXmsWearableSdkAlignmentWithOfficialAar() {
+        val nd = com.xiaomi.xms.wearable.notify.NotificationData("[完成] AGY 任务完成", "[AI196] 测试标题")
+        assertEquals("[完成] AGY 任务完成", nd.title)
+        assertEquals("[AI196] 测试标题", nd.message)
+
+        val notifyCbMethods = com.xiaomi.xms.wearable.notify.INotifyCallback::class.java.declaredMethods
+            .map { it.name }
+        assertEquals(listOf("onResult"), notifyCbMethods)
+
+        assertEquals("data_manager", com.xiaomi.xms.wearable.auth.Permission.DEVICE_MANAGER.name)
+        assertEquals("notify", com.xiaomi.xms.wearable.auth.Permission.NOTIFY.name)
+        assertEquals(1, com.xiaomi.xms.wearable.node.DataSubscribeResult.RESULT_CONNECTION_CONNECTED)
+        assertEquals(2, com.xiaomi.xms.wearable.node.DataSubscribeResult.RESULT_CONNECTION_DISCONNECTED)
+        assertEquals(0, com.xiaomi.xms.wearable.Status.RESULT_SUCCESS.code)
+        assertEquals(-6, com.xiaomi.xms.wearable.Status.RESULT_SIGNATURE_VERIFY_FAILED.code)
+        assertEquals(-7, com.xiaomi.xms.wearable.Status.RESULT_PERMISSION_DENIED.code)
+        assertEquals(-8, com.xiaomi.xms.wearable.Status.RESULT_APP_NOT_INSTALLED.code)
+    }
+
     private fun locateReleaseFile(fileName: String): File {
         val candidates = listOf(
             File("../../release/$fileName"),

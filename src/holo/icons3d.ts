@@ -72,6 +72,7 @@ export interface HoloStageEffects {
   root: THREE.Group;
   stageBoxGroup: THREE.Group;
   spectrumGroup: THREE.Group;
+  plinthGroup: THREE.Group;
   pedestalRing: THREE.Mesh;
   auraRing: THREE.Mesh;
   magicCircle: THREE.Mesh;
@@ -89,6 +90,7 @@ export interface HoloStageEffects {
   setSubagentCount: (count: number) => void;
   setDioramaEnabled: (enabled: boolean) => void;
   setCharacterVisible: (visible: boolean) => void;
+  setPedestalVisible: (visible: boolean) => void;
   setCharacterPropsSuppressed: (suppressed: boolean) => void;
   setDissolvePresence: (
     phase: DissolvePresencePhase,
@@ -1240,6 +1242,7 @@ export function createHoloStageEffects(): HoloStageEffects {
   let stageBrightnessFactor = 1.0;
   let dioramaSettingEnabled = true;
   let characterStageVisible = true;
+  let pedestalSettingEnabled = true;
   let characterPropsSuppressed = false;
   let customBgActive = false;
 
@@ -1987,7 +1990,8 @@ export function createHoloStageEffects(): HoloStageEffects {
     // When characterVisible === false: hide plinth, firefly motes, backdrop aura, AND stageBox wireframe
     // so `characterVisible: false` + `spectrumEnabled: true` = ONLY background + spectrum,
     // and `characterVisible: false` + `spectrumEnabled: false` = ONLY pure clean background!
-    plinth.plinthGroup.visible = characterStageVisible && dissolveAlpha > 0.01;
+    plinth.plinthGroup.visible =
+      characterStageVisible && pedestalSettingEnabled && dissolveAlpha > 0.01;
     fireflyParticles.visible = characterStageVisible;
     backdropAura.visible = characterStageVisible && !customBgActive;
     stageBox.backWall.visible = !customBgActive;
@@ -2386,6 +2390,7 @@ export function createHoloStageEffects(): HoloStageEffects {
     root,
     stageBoxGroup,
     spectrumGroup,
+    plinthGroup: plinth.plinthGroup,
     pedestalRing,
     auraRing,
     magicCircle,
@@ -2415,6 +2420,10 @@ export function createHoloStageEffects(): HoloStageEffects {
       if (!characterStageVisible) {
         hideAllCharacterBadgesAndProps();
       }
+    },
+    setPedestalVisible: (visible: boolean) => {
+      pedestalSettingEnabled = Boolean(visible);
+      syncStageElementVisibilities();
     },
     setCharacterPropsSuppressed: (suppressed: boolean) => {
       characterPropsSuppressed = Boolean(suppressed);

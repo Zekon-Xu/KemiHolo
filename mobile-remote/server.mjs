@@ -330,6 +330,7 @@ const DEFAULT_WEB_PREFERENCES = {
   selectedModelSlug: 'firefly-3-0',
   hiddenModelSlugs: [],
   characterVisible: true,
+  pedestalVisible: true,
   spectrumEnabled: true,
   dioramaEnabled: true,
   lightingPreset: 'hsr-figurine',
@@ -393,6 +394,12 @@ async function loadWebPreferences() {
     if (parsed.characterOffsetY !== undefined) {
       parsed.characterOffsetY = clampWebCharacterOffsetY(parsed.characterOffsetY, 0.0);
     }
+    if (typeof parsed.pedestalVisible !== 'boolean') {
+      parsed.pedestalVisible = true;
+    }
+    if (typeof parsed.characterVisible !== 'boolean') {
+      parsed.characterVisible = true;
+    }
     cachedWebPrefs = { ...DEFAULT_WEB_PREFERENCES, ...parsed };
     if (migrated) {
       await fsp.writeFile(PREFS_FILE, JSON.stringify(cachedWebPrefs, null, 2), 'utf8').catch(() => {});
@@ -414,6 +421,16 @@ async function saveWebPreferences(patch = {}) {
         next[k] = clampWebWalkDelaySec(patch[k], prev.hudWalkDelaySec ?? 0.75);
       } else if (k === 'characterOffsetY') {
         next[k] = clampWebCharacterOffsetY(patch[k], prev.characterOffsetY ?? 0.0);
+      } else if (
+        k === 'pedestalVisible' ||
+        k === 'characterVisible' ||
+        k === 'spectrumEnabled' ||
+        k === 'dioramaEnabled' ||
+        k === 'quickAskUseRoleCard'
+      ) {
+        if (typeof patch[k] === 'boolean') {
+          next[k] = patch[k];
+        }
       } else {
         next[k] = patch[k];
       }

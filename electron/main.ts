@@ -4233,6 +4233,7 @@ function loadPersistedSettings(): void {
           : normalizeSpectrumMaxHeight(raw.spectrumMaxHeight, 0.68),
         musicBarEnabled: typeof raw.musicBarEnabled === 'boolean' ? raw.musicBarEnabled : true,
         characterVisible: typeof raw.characterVisible === 'boolean' ? raw.characterVisible : true,
+        pedestalVisible: typeof raw.pedestalVisible === 'boolean' ? raw.pedestalVisible : true,
         hudClickAction: normalizeHudClickAction(raw.hudClickAction, 'walk_away'),
         hudWalkDelaySec:
           !rawWalkDelayV2Migrated &&
@@ -5040,6 +5041,12 @@ function applySettingsPatch(patch: SettingsPatch): AppSettings {
   if ('agyExecutablePath' in cleanPatch) {
     cleanPatch.agyExecutablePath = normalizeAgyExecutablePath(cleanPatch.agyExecutablePath);
   }
+  if ('characterVisible' in cleanPatch) {
+    cleanPatch.characterVisible = Boolean(cleanPatch.characterVisible);
+  }
+  if ('pedestalVisible' in cleanPatch) {
+    cleanPatch.pedestalVisible = Boolean(cleanPatch.pedestalVisible);
+  }
 
   let mergedStudioLighting = settings.studioLighting ?? DEFAULT_STUDIO_LIGHTING;
   if (cleanPatch.studioLighting) {
@@ -5149,6 +5156,7 @@ function applySettingsPatch(patch: SettingsPatch): AppSettings {
   }
   const stageLinkageKeys: (keyof SettingsPatch)[] = [
     'characterVisible',
+    'pedestalVisible',
     'spectrumEnabled',
     'dioramaEnabled',
     'showStageBox',
@@ -5190,6 +5198,7 @@ let webStageSyncTimer: NodeJS.Timeout | null = null;
 function buildWebHubStagePreferencesPatch(): Record<string, unknown> {
   const patch: Record<string, unknown> = {
     characterVisible: settings.characterVisible !== false,
+    pedestalVisible: settings.pedestalVisible !== false,
     spectrumEnabled: settings.spectrumEnabled !== false,
     dioramaEnabled: Boolean(settings.dioramaEnabled),
     sceneBrightness: Number((settings.sceneBrightness ?? 0.76).toFixed(2)),

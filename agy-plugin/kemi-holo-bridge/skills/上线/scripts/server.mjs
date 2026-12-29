@@ -55,6 +55,78 @@ const DEFAULT_DATA_DIR =
 const DATA_DIR = path.resolve(DEFAULT_DATA_DIR);
 const RUNTIME_ENV_FILE = path.join(DATA_DIR, 'runtime-env.json');
 const INBOX_FILE = path.join(DATA_DIR, 'inbox.json');
+const PREFS_FILE = path.join(DATA_DIR, 'web-preferences.json');
+
+const DEFAULT_WEB_PREFERENCES = {
+  prefsSchemaVersion: 3,
+  selectedModelSlug: 'firefly-3-0',
+  hiddenModelSlugs: [],
+  characterVisible: true,
+  pedestalVisible: true,
+  spectrumEnabled: true,
+  dioramaEnabled: true,
+  lightingPreset: 'hsr-figurine',
+  shadingMode: 'soft',
+  sceneBrightness: 0.76,
+  characterScale: 1.12,
+  characterOffsetY: 0.0,
+  backgroundMode: 'default',
+  backgroundColor: '#070b19',
+  backgroundGradientEnd: '#161b33',
+  customWallpaperUrl: null,
+  quickAskFamily: 'helium',
+  quickAskEffort: 'medium',
+  quickAskUseRoleCard: true,
+  hudClickAction: 'walk_away',
+  hudWalkDelaySec: 0.75,
+  cursorTrailMode: 'fluorescence',
+  cursorTrailColor: '#4fd1c5',
+  updatedAt: null,
+};
+
+let cachedWebPrefs = null;
+
+async function loadWebPreferences() {
+  if (cachedWebPrefs) return cachedWebPrefs;
+  try {
+    const raw = await fsp.readFile(PREFS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) || {};
+    if (typeof parsed.pedestalVisible !== 'boolean') parsed.pedestalVisible = true;
+    if (typeof parsed.characterVisible !== 'boolean') parsed.characterVisible = true;
+    cachedWebPrefs = { ...DEFAULT_WEB_PREFERENCES, ...parsed };
+    return cachedWebPrefs;
+  } catch {
+    cachedWebPrefs = { ...DEFAULT_WEB_PREFERENCES };
+    return cachedWebPrefs;
+  }
+}
+
+async function saveWebPreferences(patch = {}) {
+  const prev = await loadWebPreferences();
+  const allowedKeys = Object.keys(DEFAULT_WEB_PREFERENCES);
+  const next = { ...prev };
+  for (const k of allowedKeys) {
+    if (patch[k] !== undefined && k !== 'updatedAt') {
+      if (
+        k === 'pedestalVisible' ||
+        k === 'characterVisible' ||
+        k === 'spectrumEnabled' ||
+        k === 'dioramaEnabled' ||
+        k === 'quickAskUseRoleCard'
+      ) {
+        if (typeof patch[k] === 'boolean') next[k] = patch[k];
+      } else {
+        next[k] = patch[k];
+      }
+    }
+  }
+  if (!Array.isArray(next.hiddenModelSlugs)) next.hiddenModelSlugs = [];
+  next.updatedAt = new Date().toISOString();
+  cachedWebPrefs = next;
+  await fsp.mkdir(path.dirname(PREFS_FILE), { recursive: true });
+  await fsp.writeFile(PREFS_FILE, JSON.stringify(next, null, 2), 'utf8');
+  return next;
+}
 
 function loadPersistedRuntimeEnv() {
   try {
@@ -2248,6 +2320,26 @@ async function handleApi(req, res, urlObj) {
       hubUrl: Array.from(dynamicHubUrls)[0] || null,
       pinConfigured: Boolean(REMOTE_PIN),
     });
+  }
+
+  if (pathname === '/api/preferences' && req.method === 'GET') {
+    const preferences = await loadWebPreferences();
+    return sendJson(res, 200, { ok: true, preferences });
+  }
+
+  if (pathname === '/api/preferences' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+    }
+    const patch =
+      body && typeof body.preferences === 'object' && body.preferences
+        ? body.preferences
+        : body || {};
+    const preferences = await saveWebPreferences(patch);
+    return sendJson(res, 200, { ok: true, preferences });
   }
 
   if (pathname === '/api/quota' && req.method === 'GET') {

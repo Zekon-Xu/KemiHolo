@@ -8,6 +8,8 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
@@ -66,8 +68,12 @@ class BandInstallerDialog(
 
     private var activeDialog: Dialog? = null
     private var activeWebLoginDialog: Dialog? = null
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var diagTicker: Runnable? = null
 
     fun dismiss() {
+        diagTicker?.let { uiHandler.removeCallbacks(it) }
+        diagTicker = null
         activeWebLoginDialog?.dismiss()
         activeWebLoginDialog = null
         activeDialog?.dismiss()
@@ -519,6 +525,31 @@ class BandInstallerDialog(
             ViewGroup.LayoutParams.MATCH_PARENT,
             dp(40)
         ).apply { topMargin = dp(6) })
+        val postInstallWakeTestBtn = makeBtn("📡 恢复连接后：点此一键唤醒手环应用并测试同步", "#0284C7", "#FFFFFF").apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setOnClickListener {
+                val gw = gatewayProvider()
+                if (gw == null) {
+                    Toast.makeText(activity, "伴侣服务正在启动，请稍候", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                keepDirectCheck.isChecked = false
+                isEnabled = false
+                statusBanner.setTextColor(Color.parseColor("#7DD3FC"))
+                statusBanner.text = "⏳ 正在通过《小米运动健康》唤醒手环 KemiHolo 并推送实时额度…"
+                gw.testSyncAndLaunchWearApp { ok, msg ->
+                    isEnabled = true
+                    statusBanner.setTextColor(
+                        if (ok) Color.parseColor("#86EFAC") else Color.parseColor("#FDE68A")
+                    )
+                    statusBanner.text = msg
+                }
+            }
+        }
+        postInstallBox.addView(postInstallWakeTestBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(40)
+        ).apply { topMargin = dp(6) })
         box.addView(postInstallBox, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -678,6 +709,50 @@ class BandInstallerDialog(
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(4) })
 
+        val testWakeBandBtn = makeBtn("📡 通过小米运动健康测试同步并唤醒手环应用", "#0369A1", "#F0F9FF").apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setOnClickListener {
+                val gw = gatewayProvider()
+                if (gw == null) {
+                    Toast.makeText(activity, "伴侣服务正在启动，请稍候", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                keepDirectCheck.isChecked = false
+                isEnabled = false
+                statusBanner.setTextColor(Color.parseColor("#7DD3FC"))
+                statusBanner.text = "⏳ 正在通过《小米运动健康》执行 launchWearApp(/pages/index) 并推送实时状态与额度…"
+                gw.testSyncAndLaunchWearApp { ok, msg ->
+                    isEnabled = true
+                    statusBanner.setTextColor(
+                        if (ok) Color.parseColor("#86EFAC") else Color.parseColor("#FDE68A")
+                    )
+                    statusBanner.text = msg
+                }
+            }
+        }
+        box.addView(testWakeBandBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(42)
+        ).apply { topMargin = dp(6) })
+
+        val xmsDiagBox = TextView(activity).apply {
+            text = gatewayProvider()?.getXmsDiagnosticsText()
+                ?: "🔬 XMS 实时诊断：伴侣网关初始化中…"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#CC0B1324"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor("#4438BDF8"))
+            }
+        }
+        box.addView(xmsDiagBox, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(7) })
+
         val exportRpkBtn = makeBtn("📤 导出当前所选内置 .rpk / 用其他工具打开", "#1E293B", "#CBD5E1").apply {
             setOnClickListener { exportOrOpenBundledRpk(selectedOption) }
         }
@@ -685,6 +760,27 @@ class BandInstallerDialog(
             ViewGroup.LayoutParams.MATCH_PARENT,
             dp(38)
         ).apply { topMargin = dp(8) })
+
+        val ticker = object : Runnable {
+            override fun run() {
+                if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return
+                gatewayProvider()?.let { gw ->
+                    val nextDiag = gw.getXmsDiagnosticsText()
+                    if (nextDiag != xmsDiagBox.text.toString()) {
+                        xmsDiagBox.text = nextDiag
+                    }
+                }
+                uiHandler.postDelayed(this, 1500L)
+            }
+        }
+        diagTicker = ticker
+        dialog.setOnDismissListener {
+            uiHandler.removeCallbacks(ticker)
+            if (diagTicker === ticker) diagTicker = null
+        }
+
+        gatewayProvider()?.refreshBandConnection()
+        uiHandler.postDelayed(ticker, 500L)
 
         dialog.setContentView(scroll)
         val dm = activity.resources.displayMetrics

@@ -2,7 +2,7 @@ import {
   mountWebHoloStage,
   createCursorTrailOverlay,
   installGlobalTactileButtons,
-} from '/holo-bundle/web-holo-stage.js?v=5.1';
+} from '/holo-bundle/web-holo-stage.js?v=5.3';
 
 const PIN_STORAGE_KEY = 'agy_mobile_remote_pin';
 const PREFS_STORAGE_KEY = 'agy_holo_web_prefs_v1';
@@ -89,6 +89,7 @@ const DEFAULT_PREFS = {
   selectedModelSlug: 'firefly-3-0',
   hiddenModelSlugs: [],
   characterVisible: true,
+  pedestalVisible: true,
   spectrumEnabled: true,
   dioramaEnabled: true,
   lightingPreset: 'hsr-figurine',
@@ -197,6 +198,8 @@ const els = {
   ctxQuotaSessionsBtn: document.getElementById('ctxQuotaSessionsBtn'),
   ctxToggleCharBtn: document.getElementById('ctxToggleCharBtn'),
   ctxToggleCharLabel: document.getElementById('ctxToggleCharLabel'),
+  ctxTogglePedestalBtn: document.getElementById('ctxTogglePedestalBtn'),
+  ctxTogglePedestalLabel: document.getElementById('ctxTogglePedestalLabel'),
   ctxToggleSpecBtn: document.getElementById('ctxToggleSpecBtn'),
   ctxToggleSpecLabel: document.getElementById('ctxToggleSpecLabel'),
   quickAskWindow: document.getElementById('quickAskWindow'),
@@ -252,6 +255,7 @@ const els = {
   uploadModelFileInput: document.getElementById('uploadModelFileInput'),
   modelCardsGrid: document.getElementById('modelCardsGrid'),
   prefCharVisible: document.getElementById('prefCharVisible'),
+  prefPedestalVisible: document.getElementById('prefPedestalVisible'),
   prefSpectrumEnabled: document.getElementById('prefSpectrumEnabled'),
   prefDioramaEnabled: document.getElementById('prefDioramaEnabled'),
   prefWalkAway: document.getElementById('prefWalkAway'),
@@ -357,6 +361,7 @@ const holoStage = mountWebHoloStage(els.holoStageContainer, {
   modelUrl: initialModel.pmxUrl,
   modelSlug: initialModel.slug,
   characterVisible: state.prefs.characterVisible !== false,
+  pedestalVisible: state.prefs.pedestalVisible !== false,
   spectrumEnabled: state.prefs.spectrumEnabled !== false,
   dioramaEnabled: state.prefs.dioramaEnabled !== false,
   lightingPreset: state.prefs.lightingPreset || 'hsr-figurine',
@@ -471,6 +476,9 @@ function syncAllPreferenceControlsUI() {
   els.activeModelBadge.textContent = `✨ ${charMeta.name}`;
 
   els.prefCharVisible.checked = state.prefs.characterVisible !== false;
+  if (els.prefPedestalVisible) {
+    els.prefPedestalVisible.checked = state.prefs.pedestalVisible !== false;
+  }
   els.prefSpectrumEnabled.checked = state.prefs.spectrumEnabled !== false;
   els.prefDioramaEnabled.checked = state.prefs.dioramaEnabled !== false;
   els.prefWalkAway.checked = state.prefs.hudClickAction !== 'none';
@@ -504,6 +512,10 @@ function syncAllPreferenceControlsUI() {
 
   els.ctxToggleCharLabel.textContent =
     state.prefs.characterVisible !== false ? '👤 隐藏 3D 角色模型' : '👤 显示 3D 角色模型';
+  if (els.ctxTogglePedestalLabel) {
+    els.ctxTogglePedestalLabel.textContent =
+      state.prefs.pedestalVisible !== false ? '💿 隐藏角色脚下底座' : '💿 显示角色脚下底座';
+  }
   els.ctxToggleSpecLabel.textContent =
     state.prefs.spectrumEnabled !== false ? '📊 关闭背景频谱特效' : '📊 开启背景频谱特效';
 
@@ -513,6 +525,7 @@ function syncAllPreferenceControlsUI() {
 
   holoStage.applyConfig({
     characterVisible: state.prefs.characterVisible !== false,
+    pedestalVisible: state.prefs.pedestalVisible !== false,
     spectrumEnabled: state.prefs.spectrumEnabled !== false,
     dioramaEnabled: state.prefs.dioramaEnabled !== false,
     lightingPreset: state.prefs.lightingPreset || 'hsr-figurine',
@@ -2273,6 +2286,12 @@ els.ctxToggleCharBtn.addEventListener('click', () => {
   void updatePreferences({ characterVisible: next }, true);
   showToast(next ? '👤 已显示 3D 角色模型' : '👤 已隐藏 3D 角色模型');
 });
+els.ctxTogglePedestalBtn?.addEventListener('click', () => {
+  closeContextMenu();
+  const next = !(state.prefs.pedestalVisible !== false);
+  void updatePreferences({ pedestalVisible: next }, true);
+  showToast(next ? '💿 已显示角色脚下底座' : '💿 已隐藏角色脚下底座');
+});
 els.ctxToggleSpecBtn.addEventListener('click', () => {
   closeContextMenu();
   const next = !(state.prefs.spectrumEnabled !== false);
@@ -2572,6 +2591,11 @@ els.restoreHiddenModelsBtn.addEventListener('click', () => {
 els.prefCharVisible.addEventListener('change', () => {
   void updatePreferences({ characterVisible: els.prefCharVisible.checked }, true);
 });
+els.prefPedestalVisible?.addEventListener('change', () => {
+  const checked = Boolean(els.prefPedestalVisible.checked);
+  void updatePreferences({ pedestalVisible: checked }, true);
+  showToast(checked ? '💿 已显示角色脚下底座' : '💿 已隐藏角色脚下底座');
+});
 els.prefSpectrumEnabled.addEventListener('change', () => {
   void updatePreferences({ spectrumEnabled: els.prefSpectrumEnabled.checked }, true);
 });
@@ -2815,7 +2839,7 @@ window.__agyWebApp = {
 };
 
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js?v=5.2').catch(() => {});
+  navigator.serviceWorker.register('/sw.js?v=5.3').catch(() => {});
 }
 
 // Boot sequence

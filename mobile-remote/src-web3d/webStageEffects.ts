@@ -887,6 +887,7 @@ export function createWebHoloStageEffects(): WebHoloStageEffects {
   let stageBrightnessFactor = 1.0;
   let dioramaSettingEnabled = true;
   let characterStageVisible = true;
+  let pedestalSettingEnabled = true;
   let characterPropsSuppressed = false;
   let customBgActive = false;
 
@@ -1464,7 +1465,8 @@ export function createWebHoloStageEffects(): WebHoloStageEffects {
   }
 
   function syncStageElementVisibilities(): void {
-    plinth.plinthGroup.visible = characterStageVisible && dissolveAlpha > 0.01;
+    plinth.plinthGroup.visible =
+      characterStageVisible && pedestalSettingEnabled && dissolveAlpha > 0.01;
     fireflyParticles.visible = characterStageVisible;
     backdropAura.visible = characterStageVisible && !customBgActive;
     stageBox.backWall.visible = !customBgActive;
@@ -1702,6 +1704,7 @@ export function createWebHoloStageEffects(): WebHoloStageEffects {
     root,
     stageBoxGroup,
     spectrumGroup,
+    plinthGroup: plinth.plinthGroup,
     pedestalRing,
     auraRing,
     magicCircle,
@@ -1730,6 +1733,10 @@ export function createWebHoloStageEffects(): WebHoloStageEffects {
       characterStageVisible = Boolean(visible);
       syncStageElementVisibilities();
       if (!characterStageVisible) hideAllCharacterBadgesAndProps();
+    },
+    setPedestalVisible: (visible: boolean) => {
+      pedestalSettingEnabled = Boolean(visible);
+      syncStageElementVisibilities();
     },
     setCharacterPropsSuppressed: (suppressed: boolean) => {
       characterPropsSuppressed = Boolean(suppressed);

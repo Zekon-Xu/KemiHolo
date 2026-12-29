@@ -36,6 +36,9 @@ import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -43,6 +46,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Xiaomi Vela `@system.interconnect` Companion Gateway (`com.kemiholo.companion`)
@@ -98,10 +102,49 @@ class VelaInterconnectGateway(
     private var xmsServiceBound: Boolean = false
 
     @Volatile
+    private var xmsApiLevel: Int = -1
+
+    @Volatile
     private var xmsPermissionGranted: Boolean = false
 
     @Volatile
-    private var lastAddListenerStatus: Int = 0
+    private var xmsDeviceManagerGranted: Boolean = false
+
+    @Volatile
+    private var xmsNotifyGranted: Boolean = false
+
+    @Volatile
+    private var xmsWearAppInstalled: Boolean? = null
+
+    @Volatile
+    private var lastInstallCheckStatus: Int = 0
+
+    @Volatile
+    private var lastPermissionStatus: Int = 0
+
+    @Volatile
+    private var lastAddListenerStatus: Int = -99
+
+    @Volatile
+    private var lastSendStatus: Int = -99
+
+    @Volatile
+    private var lastLaunchStatus: Int = -99
+
+    @Volatile
+    private var lastAutoPermRequestElapsedMs: Long = 0L
+
+    private val listenerRegisteringNodes = ConcurrentHashMap.newKeySet<String>()
+    private val rxPacketCount = AtomicInteger(0)
+    private val txPacketCount = AtomicInteger(0)
+
+    @Volatile
+    private var lastRxAtWallMs: Long = 0L
+
+    @Volatile
+    private var lastTxAtWallMs: Long = 0L
+
+    private val postOtaSweepRunnables = CopyOnWriteArrayList<Runnable>()
 
     @Volatile
     private var foregroundUiBridge: ForegroundUiBridge? = null
@@ -155,37 +198,70 @@ class VelaInterconnectGateway(
                     ""
                 }
                 val parsed = parseIncomingBandJson(rawStr) ?: return
+                rxPacketCount.incrementAndGet()
+                lastRxAtWallMs = System.currentTimeMillis()
                 ioExecutor.execute {
                     handleBandCommand(parsed) { replyJson ->
-                        directClient.sendDirectInterconnectJson(replyJson.toString())
+                        if (directClient.sendDirectInterconnectJson(replyJson.toString())) {
+                            txPacketCount.incrementAndGet()
+                            lastTxAtWallMs = System.currentTimeMillis()
+                        }
                     }
                 }
             }
 
             override fun onDirectDisconnected(reason: String) {
-                // Bluetooth released back to Xiaomi Mi Fitness (com.mi.health) — re-verify XMS nodes
+                // Bluetooth released back to Xiaomi Mi Fitness (com.mi.health) — schedule rapid post-OTA XMS sweeps!
+                schedulePostOtaXmsRecoverySweeps()
+            }
+        }
+    }
+
+    private fun clearPostOtaSweeps() {
+        for (r in postOtaSweepRunnables) {
+            mainHandler.removeCallbacks(r)
+        }
+        postOtaSweepRunnables.clear()
+    }
+
+    private fun schedulePostOtaXmsRecoverySweeps() {
+        clearPostOtaSweeps()
+        val delaysMs = longArrayOf(1200L, 3800L, 7500L, 12500L, 19000L, 28000L)
+        for (delay in delaysMs) {
+            val task = Runnable {
+                if (!running.get()) return@Runnable
                 ioExecutor.execute {
-                    bindXiaomiWearableSdk(forceRebind = false)
+                    val apiClient = ApiClient.getInstance(context)
+                    bindXiaomiWearableSdk(forceRebind = !apiClient.isServiceConnected)
                     discoverAndRegisterBandNodes(
-                        allowPermissionPrompt = foregroundUiBridge?.isActivityResumed() == true
+                        allowPermissionPrompt = true,
+                        forceReregister = false
                     )
                 }
             }
+            postOtaSweepRunnables.add(task)
+            mainHandler.postDelayed(task, delay)
         }
     }
 
     private val serviceListener = object : OnServiceConnectionListener {
         override fun onServiceConnected() {
             xmsServiceBound = true
-            discoverAndRegisterBandNodes(
-                allowPermissionPrompt = foregroundUiBridge?.isActivityResumed() == true
-            )
+            ioExecutor.execute {
+                refreshXmsServiceApiLevel()
+                discoverAndRegisterBandNodes(
+                    allowPermissionPrompt = true,
+                    forceReregister = false
+                )
+            }
         }
 
         override fun onServiceDisconnected() {
             xmsServiceBound = false
+            xmsApiLevel = -1
             connectedBandNodes.clear()
             listenerConfirmedNodes.clear()
+            listenerRegisteringNodes.clear()
         }
     }
 
@@ -196,8 +272,10 @@ class VelaInterconnectGateway(
             ""
         }
         val parsed = parseIncomingBandJson(rawStr) ?: return@OnMessageReceivedListener
+        rxPacketCount.incrementAndGet()
+        lastRxAtWallMs = System.currentTimeMillis()
         if (nodeId != null && nodeId.isNotBlank()) {
-            connectedBandNodes.putIfAbsent(nodeId, "Xiaomi Band 9 Pro")
+            connectedBandNodes.putIfAbsent(nodeId, "Xiaomi Smart Band 9 Pro")
             listenerConfirmedNodes.add(nodeId)
         }
         ioExecutor.execute {
@@ -242,6 +320,7 @@ class VelaInterconnectGateway(
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        clearPostOtaSweeps()
         mainHandler.removeCallbacks(pushPhoneMirrorRunnable)
         xmsWatchdog?.shutdownNow()
         xmsWatchdog = null
@@ -267,6 +346,7 @@ class VelaInterconnectGateway(
         }
         connectedBandNodes.clear()
         listenerConfirmedNodes.clear()
+        listenerRegisteringNodes.clear()
     }
 
     private fun startXmsKeepaliveWatchdog() {
@@ -283,6 +363,7 @@ class VelaInterconnectGateway(
                 xmsServiceBound = connected
                 val needsRediscover = !connected ||
                     connectedBandNodes.isEmpty() ||
+                    !xmsDeviceManagerGranted ||
                     !listenerConfirmedNodes.containsAll(connectedBandNodes.keys)
                 if (needsRediscover) {
                     bindXiaomiWearableSdk(forceRebind = !connected)
@@ -292,7 +373,7 @@ class VelaInterconnectGateway(
                 }
             } catch (_: Throwable) {
             }
-        }, 8, 10, TimeUnit.SECONDS)
+        }, 6, 8, TimeUnit.SECONDS)
     }
 
     fun refreshBandConnection() {
@@ -300,17 +381,29 @@ class VelaInterconnectGateway(
             val apiClient = ApiClient.getInstance(context)
             bindXiaomiWearableSdk(forceRebind = !apiClient.isServiceConnected)
             discoverAndRegisterBandNodes(
-                allowPermissionPrompt = foregroundUiBridge?.isActivityResumed() == true
+                allowPermissionPrompt = true
             )
             maybeAutoConnectDirectProtobuf()
         }
     }
 
+    private fun refreshXmsServiceApiLevel() {
+        try {
+            if (ApiClient.getInstance(context).isServiceConnected) {
+                val lvl = Wearable.getServiceApi(context).serviceApiLevel
+                if (lvl >= 0) {
+                    xmsApiLevel = lvl
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     /**
      * Explicit 1-tap foreground action (`🔗 授权并重连小米运动健康`):
-     * Releases any temporary direct RFCOMM link, rebinds `XMS_WEARABLE_SERVICE`, discovers connected
-     * Mi Fitness nodes, requests `Permission.DEVICE_MANAGER` + `Permission.NOTIFY` authorization popup,
-     * registers `MessageApi.addListener`, and pushes an immediate `< 180B` QUOTA sync!
+     * Releases any temporary direct RFCOMM link, force-reconnects `XMS_WEARABLE_SERVICE`, discovers connected
+     * Mi Fitness nodes, requests `Permission.DEVICE_MANAGER` (+ `Permission.NOTIFY`), checks `isWearAppInstalled`,
+     * registers `MessageApi.addListener`, and pushes an immediate `< 240B` QUOTA sync!
      */
     fun requestMiFitnessAuthorization(onResult: (Boolean, String) -> Unit) {
         ioExecutor.execute {
@@ -323,8 +416,8 @@ class VelaInterconnectGateway(
             if (!apiClient.onServiceConnectionListener.contains(serviceListener)) {
                 apiClient.onServiceConnectionListener.add(serviceListener)
             }
-            val bindOk = apiClient.forceRebindService()
-            for (waitStep in 0 until 15) {
+            val bindOk = if (apiClient.isServiceConnected) true else apiClient.forceReconnectService()
+            for (waitStep in 0 until 18) {
                 if (apiClient.isServiceConnected) break
                 try {
                     Thread.sleep(120)
@@ -337,19 +430,23 @@ class VelaInterconnectGateway(
                 val msg = if (!bindOk) {
                     "⚠️ 未检测到《小米运动健康》穿戴互联服务，请确认手机已安装并打开《小米运动健康》。"
                 } else {
-                    "🟡 正在唤醒《小米运动健康》后台服务，请先打开一次《小米运动健康》确认手环已连接后再点重连。"
+                    "🟡 《小米运动健康》后台服务尚未唤醒（若刚才点过强行停止，请先点右侧「打开小米运动健康」启动一次再点重连）。"
                 }
                 mainHandler.post { onResult(false, msg) }
                 return@execute
             }
 
+            refreshXmsServiceApiLevel()
+
             Wearable.getNodeApi(context).getConnectedNodes(object : BaseApi.Callback<MutableList<Node>> {
                 override fun onSuccess(nodes: MutableList<Node>?) {
                     if (nodes.isNullOrEmpty()) {
+                        connectedBandNodes.clear()
+                        listenerConfirmedNodes.clear()
                         mainHandler.post {
                             onResult(
                                 false,
-                                "🟡 《小米运动健康》服务已连通，但暂未发现已连接的手环 — 请打开《小米运动健康》确认手环显示「已连接」后再点一次。"
+                                "🟡 《小米运动健康》服务已连通 (apiLevel=$xmsApiLevel)，但暂未发现已连接的手环 — 请打开《小米运动健康》确认手环显示「已连接」后再点一次。"
                             )
                         }
                         return
@@ -357,76 +454,15 @@ class VelaInterconnectGateway(
                     val first = nodes[0]
                     val firstId = first.id.orEmpty()
                     val firstName = first.name?.ifBlank { "Xiaomi Smart Band 9 Pro" } ?: "Xiaomi Smart Band 9 Pro"
+                    connectedBandNodes[firstId] = firstName
 
-                    for (n in nodes) {
-                        val nid = n.id ?: continue
-                        val nname = n.name?.ifBlank { "Xiaomi Smart Band 9 Pro" } ?: "Xiaomi Smart Band 9 Pro"
-                        connectedBandNodes[nid] = nname
-                        registerMessageListenerImmediate(nid)
-                        subscribeConnectionDataItemSafe(nid, nname)
+                    requestDeviceManagerPermissionThenBind(
+                        nodeId = firstId,
+                        nodeName = firstName,
+                        forceReregister = true
+                    ) { ok, detail ->
+                        mainHandler.post { onResult(ok, detail) }
                     }
-
-                    val authApi = Wearable.getAuthApi(context)
-                    val perms = arrayOf(Permission.DEVICE_MANAGER, Permission.NOTIFY)
-                    authApi.requestPermission(firstId, perms, object : BaseApi.Callback<Array<Permission>> {
-                        override fun onSuccess(granted: Array<Permission>?) {
-                            xmsPermissionGranted = true
-                            registerMessageListenerImmediate(firstId)
-                            subscribeConnectionDataItemSafe(firstId, firstName)
-                            ioExecutor.execute {
-                                refreshBandBatteryIfStale(firstId, waitIfUnknown = true)
-                                val quota = prepareQuotaPacketForBroadcast(hubClient.fetchBandQuotaFast(), firstId)
-                                sendToSingleBandNode(firstId, quota.toString())
-                            }
-                            mainHandler.post {
-                                onResult(
-                                    true,
-                                    "🟢 已与《小米运动健康》建立共存互联通道 ($firstName)！权限与双向监听已就绪，手环端点击 [刷新状态与额度] 即可秒同步。"
-                                )
-                            }
-                        }
-
-                        override fun onFailure(status: Status?) {
-                            // Try requesting DEVICE_MANAGER alone in case only NOTIFY was declined
-                            authApi.requestPermission(
-                                firstId,
-                                arrayOf(Permission.DEVICE_MANAGER),
-                                object : BaseApi.Callback<Array<Permission>> {
-                                    override fun onSuccess(g2: Array<Permission>?) {
-                                        xmsPermissionGranted = true
-                                        registerMessageListenerImmediate(firstId)
-                                        ioExecutor.execute {
-                                            refreshBandBatteryIfStale(firstId, waitIfUnknown = true)
-                                            val quota = prepareQuotaPacketForBroadcast(hubClient.fetchBandQuotaFast(), firstId)
-                                            sendToSingleBandNode(firstId, quota.toString())
-                                        }
-                                        mainHandler.post {
-                                            onResult(
-                                                true,
-                                                "🟢 已连接《小米运动健康》节点 ($firstName) 并完成穿戴数据通信授权！"
-                                            )
-                                        }
-                                    }
-
-                                    override fun onFailure(st2: Status?) {
-                                        registerMessageListenerImmediate(firstId)
-                                        val code = st2?.code ?: status?.code ?: -1
-                                        val hint = describeXmsStatus(code)
-                                        mainHandler.post {
-                                            onResult(
-                                                listenerConfirmedNodes.contains(firstId),
-                                                if (listenerConfirmedNodes.contains(firstId)) {
-                                                    "🟢 已注册《小米运动健康》双向消息监听 ($firstName)！"
-                                                } else {
-                                                    "⚠️ 小米运动健康返回状态 ($code: $hint) — 请确认《小米运动健康》在前台允许设备管理权限。"
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                            )
-                        }
-                    })
                 }
 
                 override fun onFailure(status: Status?) {
@@ -439,16 +475,210 @@ class VelaInterconnectGateway(
         }
     }
 
+    /**
+     * 1-Tap Diagnostic & Wake Action (`📡 通过小米运动健康测试同步并唤醒手环应用`):
+     * Verifies XMS connection + `Permission.DEVICE_MANAGER` + `isWearAppInstalled` + `addListener`,
+     * calls `NodeApi.launchWearApp(nodeId, "/pages/index")` to open KemiHolo right on the wrist,
+     * and pushes live `QUOTA` packets at `0ms` and `950ms`!
+     */
+    fun testSyncAndLaunchWearApp(onResult: (Boolean, String) -> Unit) {
+        ioExecutor.execute {
+            XiaomiAuthKeyFetcher.setDirectInterconnectEnabled(context, false)
+            if (directClient.isAuthenticatedReady) {
+                directClient.disconnect("release_for_xms_launch_test")
+            }
+
+            val apiClient = ApiClient.getInstance(context)
+            if (!apiClient.onServiceConnectionListener.contains(serviceListener)) {
+                apiClient.onServiceConnectionListener.add(serviceListener)
+            }
+            if (!apiClient.isServiceConnected) {
+                apiClient.forceReconnectService()
+                for (waitStep in 0 until 18) {
+                    if (apiClient.isServiceConnected) break
+                    try {
+                        Thread.sleep(120)
+                    } catch (_: Throwable) {
+                        break
+                    }
+                }
+            }
+            xmsServiceBound = apiClient.isServiceConnected
+            if (!apiClient.isServiceConnected) {
+                mainHandler.post {
+                    onResult(
+                        false,
+                        "⚠️ 《小米运动健康》XMS 服务未运行 — 请先点击「打开小米运动健康」确认手环处于已连接状态，再回本页点测试。"
+                    )
+                }
+                return@execute
+            }
+
+            refreshXmsServiceApiLevel()
+            val nodeApi = Wearable.getNodeApi(context)
+            nodeApi.getConnectedNodes(object : BaseApi.Callback<MutableList<Node>> {
+                override fun onSuccess(nodes: MutableList<Node>?) {
+                    if (nodes.isNullOrEmpty()) {
+                        connectedBandNodes.clear()
+                        listenerConfirmedNodes.clear()
+                        mainHandler.post {
+                            onResult(
+                                false,
+                                "🟡 《小米运动健康》当前未连接任何穿戴设备 — 请在《小米运动健康》设备页等待手环重连成功。"
+                            )
+                        }
+                        return
+                    }
+                    val node = nodes[0]
+                    val nodeId = node.id.orEmpty()
+                    val nodeName = node.name?.ifBlank { "Xiaomi Smart Band 9 Pro" } ?: "Xiaomi Smart Band 9 Pro"
+                    connectedBandNodes[nodeId] = nodeName
+
+                    requestDeviceManagerPermissionThenBind(
+                        nodeId = nodeId,
+                        nodeName = nodeName,
+                        forceReregister = !listenerConfirmedNodes.contains(nodeId)
+                    ) { permOk, permMsg ->
+                        if (!permOk && !xmsDeviceManagerGranted) {
+                            mainHandler.post { onResult(false, permMsg) }
+                            return@requestDeviceManagerPermissionThenBind
+                        }
+                        nodeApi.launchWearApp(nodeId, "/pages/index") { launchSt ->
+                            val lCode = launchSt?.code ?: -1
+                            lastLaunchStatus = lCode
+                            ioExecutor.execute {
+                                refreshBandBatteryIfStale(nodeId, waitIfUnknown = true)
+                                val quotaNow = prepareQuotaPacketForBroadcast(hubClient.fetchBandQuotaFast(), nodeId)
+                                sendToSingleBandNode(nodeId, quotaNow.toString()) { sendCode ->
+                                    // Follow-up push 950ms later right after Band `/pages/index` finishes `onReady()`!
+                                    mainHandler.postDelayed({
+                                        if (!running.get()) return@postDelayed
+                                        ioExecutor.execute {
+                                            val quotaFollow = prepareQuotaPacketForBroadcast(
+                                                hubClient.fetchBandQuotaFast(),
+                                                nodeId
+                                            )
+                                            sendToSingleBandNode(nodeId, quotaFollow.toString())
+                                        }
+                                    }, 950L)
+
+                                    val ok = lCode == 0 || sendCode == 0
+                                    val summary = buildString {
+                                        if (ok) {
+                                            append("🟢 XMS 唤醒与同步测试已发出 ($nodeName)！\n")
+                                        } else {
+                                            append("⚠️ XMS 测试返回异常 ($nodeName)：\n")
+                                        }
+                                        append("• launchWearApp(/pages/index): $lCode (${describeXmsStatus(lCode)})\n")
+                                        append("• sendMessage(QUOTA): $sendCode (${describeXmsStatus(sendCode)})\n")
+                                        append("• addListener: $lastAddListenerStatus (${describeXmsStatus(lastAddListenerStatus)})")
+                                        if (xmsWearAppInstalled == false) {
+                                            append("\n⚠️ 提示：小米运动健康报告 isWearAppInstalled=false，请确认手环已刷入同签名 RPK！")
+                                        }
+                                    }
+                                    mainHandler.post { onResult(ok, summary) }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                override fun onFailure(status: Status?) {
+                    val code = status?.code ?: -1
+                    mainHandler.post {
+                        onResult(false, "⚠️ 获取小米运动健康节点失败 ($code: ${describeXmsStatus(code)})")
+                    }
+                }
+            })
+        }
+    }
+
     private fun describeXmsStatus(code: Int): String = when (code) {
+        -99 -> "待调用"
         0 -> "成功"
         -1 -> "已取消授权"
-        -2 -> "连接超时"
+        -2 -> "通信超时(请点亮手环应用)"
+        -3 -> "通信被中断"
         -4 -> "手环蓝牙未连接"
-        -5 -> "未安装小米运动健康"
-        -6 -> "RPK 与手机 APK 签名证书不一致"
-        -7 -> "需在小米运动健康弹窗中允许权限"
-        -8 -> "手环端尚未安装或启动 KemiHolo 快应用"
+        -5 -> "快应用未安装(-5)"
+        -6 -> "RPK与手机APK签名不一致"
+        -7 -> "权限未授予(点授权重连)"
+        -8 -> "手环未安装快应用(-8)"
         else -> "状态码 $code"
+    }
+
+    private fun formatWallHms(wallMs: Long): String {
+        if (wallMs <= 0L) return "暂无"
+        return try {
+            SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(Date(wallMs))
+        } catch (_: Throwable) {
+            "暂无"
+        }
+    }
+
+    fun buildXmsDiagnosticsJson(): JSONObject {
+        val apiClient = runCatching { ApiClient.getInstance(context) }.getOrNull()
+        val bound = apiClient?.isServiceConnected == true
+        xmsServiceBound = bound
+        val hostPkg = apiClient?.boundHostPackage.orEmpty()
+        val firstEntry = connectedBandNodes.entries.firstOrNull()
+        return JSONObject()
+            .put("hostPackage", hostPkg.ifBlank { "未绑定" })
+            .put("serviceBound", bound)
+            .put("apiLevel", xmsApiLevel)
+            .put("nodeId", firstEntry?.key.orEmpty())
+            .put("nodeName", firstEntry?.value.orEmpty())
+            .put("wearAppInstalled", xmsWearAppInstalled ?: JSONObject.NULL)
+            .put("installCheckStatus", lastInstallCheckStatus)
+            .put("deviceManagerGranted", xmsDeviceManagerGranted)
+            .put("notifyGranted", xmsNotifyGranted)
+            .put("permissionStatus", lastPermissionStatus)
+            .put("addListenerStatus", lastAddListenerStatus)
+            .put("addListenerConfirmed", listenerConfirmedNodes.isNotEmpty())
+            .put("sendMessageStatus", lastSendStatus)
+            .put("launchWearAppStatus", lastLaunchStatus)
+            .put("txCount", txPacketCount.get())
+            .put("rxCount", rxPacketCount.get())
+            .put("lastTxHms", formatWallHms(lastTxAtWallMs))
+            .put("lastRxHms", formatWallHms(lastRxAtWallMs))
+            .put("lastCommand", lastCommandSummary)
+    }
+
+    fun getXmsDiagnosticsText(): String {
+        val apiClient = runCatching { ApiClient.getInstance(context) }.getOrNull()
+        val bound = apiClient?.isServiceConnected == true
+        xmsServiceBound = bound
+        val hostPkg = apiClient?.boundHostPackage?.ifBlank { "未绑定" } ?: "未绑定"
+        val firstEntry = connectedBandNodes.entries.firstOrNull()
+        val nodeLine = if (firstEntry != null) {
+            val shortId = if (firstEntry.key.length > 10) {
+                "${firstEntry.key.take(6)}…${firstEntry.key.takeLast(4)}"
+            } else {
+                firstEntry.key
+            }
+            val instStr = when (xmsWearAppInstalled) {
+                true -> "✅已安装"
+                false -> "❌未检出(${describeXmsStatus(lastInstallCheckStatus)})"
+                null -> "⏳待查"
+            }
+            "${firstEntry.value} ($shortId) · RPK: $instStr"
+        } else {
+            "暂无已连手环（请在《小米运动健康》确认手环已连接）"
+        }
+        val dmStr = if (xmsDeviceManagerGranted) "✅已授权" else "⚠️未授权(${describeXmsStatus(lastPermissionStatus)})"
+        val nfStr = if (xmsNotifyGranted) "✅已授权" else "可选"
+        val listenStr = if (listenerConfirmedNodes.isNotEmpty()) {
+            "✅已激活(0)"
+        } else {
+            "$lastAddListenerStatus(${describeXmsStatus(lastAddListenerStatus)})"
+        }
+        val sendStr = "$lastSendStatus(${describeXmsStatus(lastSendStatus)})"
+        val launchStr = if (lastLaunchStatus == -99) "未调用" else "$lastLaunchStatus(${describeXmsStatus(lastLaunchStatus)})"
+        return "🔬 XMS 实时诊断 · 宿主: $hostPkg (${if (bound) "已绑定" else "未绑定"} · apiLevel=${if (xmsApiLevel >= 0) xmsApiLevel else "?"})\n" +
+            "• 节点: $nodeLine\n" +
+            "• 权限: 数据互联=$dmStr · 通知=$nfStr\n" +
+            "• 状态: 监听=$listenStr · 发送=$sendStr · 唤醒=$launchStr\n" +
+            "• 流量: 发=${txPacketCount.get()}包(${formatWallHms(lastTxAtWallMs)}) · 收=${rxPacketCount.get()}包(${formatWallHms(lastRxAtWallMs)} · $lastCommandSummary)"
     }
 
     private fun maybeAutoConnectDirectProtobuf() {
@@ -613,6 +843,7 @@ class VelaInterconnectGateway(
             val opened = if (forceRebind) apiClient.forceRebindService() else apiClient.openService()
             xmsServiceBound = apiClient.isServiceConnected || opened
             if (apiClient.isServiceConnected) {
+                refreshXmsServiceApiLevel()
                 discoverAndRegisterBandNodes(
                     allowPermissionPrompt = foregroundUiBridge?.isActivityResumed() == true
                 )
@@ -622,20 +853,50 @@ class VelaInterconnectGateway(
         }
     }
 
-    private fun discoverAndRegisterBandNodes(allowPermissionPrompt: Boolean) {
+    /**
+     * Proven `Gu-Mie/wrist-navigation` (`WearBridge.java`) + Xiaomi Official XMS 1.4 Handshake Sequence:
+     * `getConnectedNodes` -> `checkPermission(DEVICE_MANAGER)` / `requestPermission` ->
+     * `isWearAppInstalled(nodeId)` -> `addListener(nodeId)` (reusing active listener!) -> push `QUOTA`!
+     */
+    private fun discoverAndRegisterBandNodes(
+        allowPermissionPrompt: Boolean,
+        forceReregister: Boolean = false
+    ) {
         try {
+            val apiClient = ApiClient.getInstance(context)
+            if (!apiClient.isServiceConnected) {
+                apiClient.openService()
+                return
+            }
+            refreshXmsServiceApiLevel()
             val nodeApi = Wearable.getNodeApi(context)
             nodeApi.getConnectedNodes(object : BaseApi.Callback<MutableList<Node>> {
                 override fun onSuccess(nodes: MutableList<Node>?) {
-                    if (nodes.isNullOrEmpty()) return
+                    if (nodes.isNullOrEmpty()) {
+                        connectedBandNodes.clear()
+                        listenerConfirmedNodes.clear()
+                        listenerRegisteringNodes.clear()
+                        return
+                    }
+                    val activeIds = HashSet<String>()
                     for (node in nodes) {
                         val nodeId = node.id ?: continue
+                        if (nodeId.isBlank()) continue
+                        activeIds.add(nodeId)
                         val nodeName = node.name?.ifBlank { "Xiaomi Smart Band 9 Pro" } ?: "Xiaomi Smart Band 9 Pro"
-                        // 1. Register MessageApi listener IMMEDIATELY and UNCONDITIONALLY!
                         connectedBandNodes[nodeId] = nodeName
-                        registerMessageListenerImmediate(nodeId)
-                        // 2. Check / request XMS permissions and subscribe connection state in parallel
-                        ensurePermissionsAndSubscribeNode(nodeId, nodeName, allowPermissionPrompt)
+                        ensureNodeAuthorizedAndReady(
+                            nodeId = nodeId,
+                            nodeName = nodeName,
+                            allowPermissionPrompt = allowPermissionPrompt,
+                            forceReregister = forceReregister
+                        )
+                    }
+                    val staleIds = connectedBandNodes.keys.filter { it !in activeIds }
+                    for (stale in staleIds) {
+                        connectedBandNodes.remove(stale)
+                        listenerConfirmedNodes.remove(stale)
+                        listenerRegisteringNodes.remove(stale)
                     }
                 }
 
@@ -645,21 +906,229 @@ class VelaInterconnectGateway(
         }
     }
 
-    private fun registerMessageListenerImmediate(nodeId: String) {
-        try {
-            Wearable.getMessageApi(context).addListener(nodeId, messageReceiver) { status ->
-                val code = status?.code ?: -1
-                lastAddListenerStatus = code
-                if (status != null && status.isSuccess) {
-                    listenerConfirmedNodes.add(nodeId)
-                    ioExecutor.execute {
-                        refreshBandBatteryIfStale(nodeId, waitIfUnknown = latestBandBatteryPct !in 1..100)
-                        val quota = prepareQuotaPacketForBroadcast(hubClient.fetchBandQuotaFast(), nodeId)
-                        sendToSingleBandNode(nodeId, quota.toString())
+    private fun ensureNodeAuthorizedAndReady(
+        nodeId: String,
+        nodeName: String,
+        allowPermissionPrompt: Boolean,
+        forceReregister: Boolean
+    ) {
+        val authApi = Wearable.getAuthApi(context)
+        // Check optional NOTIFY permission non-blockingly for diagnostics
+        authApi.checkPermission(nodeId, Permission.NOTIFY, object : BaseApi.Callback<Boolean> {
+            override fun onSuccess(granted: Boolean?) {
+                xmsNotifyGranted = granted == true
+            }
+
+            override fun onFailure(status: Status?) {}
+        })
+
+        // Primary gate: check DEVICE_MANAGER (data_manager) individually, just like Gu-Mie/wrist-navigation!
+        authApi.checkPermission(nodeId, Permission.DEVICE_MANAGER, object : BaseApi.Callback<Boolean> {
+            override fun onSuccess(granted: Boolean?) {
+                if (granted == true) {
+                    xmsDeviceManagerGranted = true
+                    xmsPermissionGranted = true
+                    lastPermissionStatus = 0
+                    verifyWearAppAndRegisterListener(nodeId, nodeName, forceReregister)
+                } else {
+                    xmsDeviceManagerGranted = false
+                    val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                    val backgroundAutoDue = (nowElapsed - lastAutoPermRequestElapsedMs) >= 15_000L
+                    if (allowPermissionPrompt || backgroundAutoDue) {
+                        lastAutoPermRequestElapsedMs = nowElapsed
+                        requestDeviceManagerPermissionThenBind(
+                            nodeId = nodeId,
+                            nodeName = nodeName,
+                            forceReregister = true
+                        ) { _, _ -> }
                     }
                 }
             }
+
+            override fun onFailure(status: Status?) {
+                lastPermissionStatus = status?.code ?: -1
+                val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                val backgroundAutoDue = (nowElapsed - lastAutoPermRequestElapsedMs) >= 15_000L
+                if (allowPermissionPrompt || backgroundAutoDue) {
+                    lastAutoPermRequestElapsedMs = nowElapsed
+                    requestDeviceManagerPermissionThenBind(
+                        nodeId = nodeId,
+                        nodeName = nodeName,
+                        forceReregister = true
+                    ) { _, _ -> }
+                }
+            }
+        })
+    }
+
+    private fun requestDeviceManagerPermissionThenBind(
+        nodeId: String,
+        nodeName: String,
+        forceReregister: Boolean,
+        onDone: (Boolean, String) -> Unit
+    ) {
+        val authApi = Wearable.getAuthApi(context)
+        val bothPerms = arrayOf(Permission.DEVICE_MANAGER, Permission.NOTIFY)
+        authApi.requestPermission(nodeId, bothPerms, object : BaseApi.Callback<Array<Permission>> {
+            override fun onSuccess(granted: Array<Permission>?) {
+                val names = granted?.mapNotNull { it.name }?.toSet().orEmpty()
+                val hasDm = names.isEmpty() || "data_manager" in names
+                if ("notify" in names) xmsNotifyGranted = true
+                if (hasDm) {
+                    xmsDeviceManagerGranted = true
+                    xmsPermissionGranted = true
+                    lastPermissionStatus = 0
+                    verifyWearAppAndRegisterListener(nodeId, nodeName, forceReregister) { ok, msg ->
+                        onDone(ok, msg)
+                    }
+                } else {
+                    requestDeviceManagerOnlyFallback(nodeId, nodeName, forceReregister, onDone)
+                }
+            }
+
+            override fun onFailure(status: Status?) {
+                lastPermissionStatus = status?.code ?: -1
+                requestDeviceManagerOnlyFallback(nodeId, nodeName, forceReregister, onDone)
+            }
+        })
+    }
+
+    private fun requestDeviceManagerOnlyFallback(
+        nodeId: String,
+        nodeName: String,
+        forceReregister: Boolean,
+        onDone: (Boolean, String) -> Unit
+    ) {
+        val authApi = Wearable.getAuthApi(context)
+        authApi.requestPermission(
+            nodeId,
+            arrayOf(Permission.DEVICE_MANAGER),
+            object : BaseApi.Callback<Array<Permission>> {
+                override fun onSuccess(granted: Array<Permission>?) {
+                    xmsDeviceManagerGranted = true
+                    xmsPermissionGranted = true
+                    lastPermissionStatus = 0
+                    verifyWearAppAndRegisterListener(nodeId, nodeName, forceReregister) { ok, msg ->
+                        onDone(ok, msg)
+                    }
+                }
+
+                override fun onFailure(status: Status?) {
+                    val code = status?.code ?: -1
+                    lastPermissionStatus = code
+                    // Still attempt listener registration in case permission was already cached by Mi Fitness
+                    verifyWearAppAndRegisterListener(nodeId, nodeName, forceReregister) { listenOk, _ ->
+                        if (listenOk) {
+                            xmsDeviceManagerGranted = true
+                            xmsPermissionGranted = true
+                            onDone(true, "🟢 已建立《小米运动健康》双向互联监听 ($nodeName)！")
+                        } else {
+                            onDone(
+                                false,
+                                "⚠️ 小米运动健康权限未就绪 ($code: ${describeXmsStatus(code)}) — 请先打开《小米运动健康》并允许穿戴设备管理授权。"
+                            )
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    private fun verifyWearAppAndRegisterListener(
+        nodeId: String,
+        nodeName: String,
+        forceReregister: Boolean,
+        onComplete: ((Boolean, String) -> Unit)? = null
+    ) {
+        subscribeConnectionDataItemSafe(nodeId, nodeName)
+        try {
+            Wearable.getNodeApi(context).isWearAppInstalled(nodeId, object : BaseApi.Callback<Boolean> {
+                override fun onSuccess(installed: Boolean?) {
+                    xmsWearAppInstalled = installed == true
+                    lastInstallCheckStatus = if (installed == true) 0 else -8
+                    registerMessageListenerOnce(nodeId, nodeName, forceReregister, onComplete)
+                }
+
+                override fun onFailure(status: Status?) {
+                    lastInstallCheckStatus = status?.code ?: -1
+                    if (lastInstallCheckStatus == -6 || lastInstallCheckStatus == -8 || lastInstallCheckStatus == -5) {
+                        xmsWearAppInstalled = false
+                    }
+                    registerMessageListenerOnce(nodeId, nodeName, forceReregister, onComplete)
+                }
+            })
         } catch (_: Throwable) {
+            registerMessageListenerOnce(nodeId, nodeName, forceReregister, onComplete)
+        }
+    }
+
+    private fun registerMessageListenerOnce(
+        nodeId: String,
+        nodeName: String,
+        forceReregister: Boolean,
+        onComplete: ((Boolean, String) -> Unit)? = null
+    ) {
+        // Reuse already-confirmed listener for the same connected node (proven Gu-Mie/wrist-navigation rule!)
+        if (!forceReregister && listenerConfirmedNodes.contains(nodeId)) {
+            onComplete?.invoke(
+                true,
+                "🟢 已与《小米运动健康》保持双向共存互联 ($nodeName)！手环亮屏或点刷新即可秒同步。"
+            )
+            return
+        }
+        if (!listenerRegisteringNodes.add(nodeId)) {
+            return
+        }
+
+        val doAdd = {
+            try {
+                Wearable.getMessageApi(context).addListener(nodeId, messageReceiver) { status ->
+                    listenerRegisteringNodes.remove(nodeId)
+                    val code = status?.code ?: -1
+                    lastAddListenerStatus = code
+                    if (status != null && status.isSuccess) {
+                        listenerConfirmedNodes.add(nodeId)
+                        ioExecutor.execute {
+                            refreshBandBatteryIfStale(nodeId, waitIfUnknown = latestBandBatteryPct !in 1..100)
+                            val quota = prepareQuotaPacketForBroadcast(hubClient.fetchBandQuotaFast(), nodeId)
+                            sendToSingleBandNode(nodeId, quota.toString())
+                        }
+                        onComplete?.invoke(
+                            true,
+                            "🟢 已与《小米运动健康》建立共存互联通道 ($nodeName)！权限与双向监听已激活。"
+                        )
+                    } else {
+                        listenerConfirmedNodes.remove(nodeId)
+                        if (code == -7) {
+                            xmsDeviceManagerGranted = false
+                        }
+                        val extra = if (xmsWearAppInstalled == false) {
+                            "（手环尚未检出同签名 KemiHolo 快应用，请先刷入 RPK）"
+                        } else {
+                            ""
+                        }
+                        onComplete?.invoke(
+                            false,
+                            "⚠️ 注册小米运动健康消息监听返回 ($code: ${describeXmsStatus(code)})$extra"
+                        )
+                    }
+                }
+            } catch (_: Throwable) {
+                listenerRegisteringNodes.remove(nodeId)
+                onComplete?.invoke(false, "⚠️ 注册小米运动健康消息监听异常")
+            }
+        }
+
+        if (forceReregister && listenerConfirmedNodes.remove(nodeId)) {
+            try {
+                Wearable.getMessageApi(context).removeListener(nodeId) {
+                    doAdd()
+                }
+            } catch (_: Throwable) {
+                doAdd()
+            }
+        } else {
+            doAdd()
         }
     }
 
@@ -677,13 +1146,21 @@ class VelaInterconnectGateway(
             })
             refreshBandBatteryIfStale(nodeId, waitIfUnknown = false)
             nodeApi.subscribe(nodeId, DataItem.ITEM_CONNECTION) { _, _, subResult ->
-                if (subResult != null && subResult.connectedStatus == 0) {
+                if (subResult != null &&
+                    subResult.connectedStatus != DataSubscribeResult.RESULT_CONNECTION_CONNECTED
+                ) {
                     connectedBandNodes.remove(nodeId)
                     listenerConfirmedNodes.remove(nodeId)
+                    listenerRegisteringNodes.remove(nodeId)
                 } else {
                     connectedBandNodes[nodeId] = nodeName
                     if (!listenerConfirmedNodes.contains(nodeId)) {
-                        registerMessageListenerImmediate(nodeId)
+                        ensureNodeAuthorizedAndReady(
+                            nodeId = nodeId,
+                            nodeName = nodeName,
+                            allowPermissionPrompt = foregroundUiBridge?.isActivityResumed() == true,
+                            forceReregister = true
+                        )
                     }
                     refreshBandBatteryIfStale(nodeId, waitIfUnknown = false)
                 }
@@ -757,62 +1234,39 @@ class VelaInterconnectGateway(
         return pkt
     }
 
-    private fun ensurePermissionsAndSubscribeNode(
+    private fun sendToSingleBandNode(
         nodeId: String,
-        nodeName: String,
-        allowPermissionPrompt: Boolean
+        jsonText: String,
+        onSent: ((Int) -> Unit)? = null
     ) {
-        val authApi = Wearable.getAuthApi(context)
-        val perms = arrayOf(Permission.DEVICE_MANAGER, Permission.NOTIFY)
-        authApi.checkPermissions(nodeId, perms, object : BaseApi.Callback<Array<Boolean>> {
-            override fun onSuccess(results: Array<Boolean>?) {
-                val allGranted = !results.isNullOrEmpty() && results.all { it == true }
-                if (allGranted) {
-                    xmsPermissionGranted = true
-                    subscribeConnectionDataItemSafe(nodeId, nodeName)
-                    if (!listenerConfirmedNodes.contains(nodeId)) {
-                        registerMessageListenerImmediate(nodeId)
-                    }
-                } else if (allowPermissionPrompt) {
-                    authApi.requestPermission(nodeId, perms, object : BaseApi.Callback<Array<Permission>> {
-                        override fun onSuccess(granted: Array<Permission>?) {
-                            xmsPermissionGranted = true
-                            registerMessageListenerImmediate(nodeId)
-                            subscribeConnectionDataItemSafe(nodeId, nodeName)
-                        }
-
-                        override fun onFailure(status: Status?) {
-                            registerMessageListenerImmediate(nodeId)
-                        }
-                    })
-                }
-            }
-
-            override fun onFailure(status: Status?) {
-                if (allowPermissionPrompt) {
-                    authApi.requestPermission(nodeId, perms, object : BaseApi.Callback<Array<Permission>> {
-                        override fun onSuccess(granted: Array<Permission>?) {
-                            xmsPermissionGranted = true
-                            registerMessageListenerImmediate(nodeId)
-                            subscribeConnectionDataItemSafe(nodeId, nodeName)
-                        }
-
-                        override fun onFailure(st2: Status?) {
-                            registerMessageListenerImmediate(nodeId)
-                        }
-                    })
-                }
-            }
-        })
-    }
-
-    private fun sendToSingleBandNode(nodeId: String, jsonText: String) {
         try {
             Wearable.getMessageApi(context).sendMessage(
                 nodeId,
                 jsonText.toByteArray(Charsets.UTF_8)
-            ) {}
+            ) { status ->
+                val code = status?.code ?: -1
+                lastSendStatus = code
+                if (status != null && status.isSuccess) {
+                    txPacketCount.incrementAndGet()
+                    lastTxAtWallMs = System.currentTimeMillis()
+                } else if (code == -7) {
+                    xmsDeviceManagerGranted = false
+                    listenerConfirmedNodes.remove(nodeId)
+                    val nodeName = connectedBandNodes[nodeId] ?: "Xiaomi Smart Band 9 Pro"
+                    ensureNodeAuthorizedAndReady(
+                        nodeId = nodeId,
+                        nodeName = nodeName,
+                        allowPermissionPrompt = foregroundUiBridge?.isActivityResumed() == true,
+                        forceReregister = true
+                    )
+                } else if (code == -4) {
+                    listenerConfirmedNodes.remove(nodeId)
+                }
+                onSent?.invoke(code)
+            }
         } catch (_: Throwable) {
+            lastSendStatus = -4
+            onSent?.invoke(-4)
         }
     }
 
@@ -1269,6 +1723,7 @@ class VelaInterconnectGateway(
                     .put("connectedNodes", JSONArray(connectedBandNodes.values.toList()))
                     .put("hubConfigured", prefs.isHubConfigured)
                     .put("statusText", getStatusText())
+                    .put("xmsDiagnostics", buildXmsDiagnosticsJson())
             } else {
                 val cmdObj = parseIncomingBandJson(bodyStr)
                 if (cmdObj == null) {

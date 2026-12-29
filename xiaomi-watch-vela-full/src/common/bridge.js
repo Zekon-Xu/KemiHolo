@@ -636,16 +636,75 @@ function createBridgeInstance() {
     notify('HAPTIC_ALERT', msg)
   }
 
-  function handleIncoming(rawData) {
-    if (!rawData) return
-    let msg = rawData
-    if (typeof rawData === 'string') {
-      try {
-        msg = JSON.parse(rawData)
-      } catch (e) {
-        return
+  function decodeUtf8Bytes(bytes) {
+    if (!bytes || typeof bytes.length !== 'number') return ''
+    const len = bytes.length
+    if (len === 0 || len > 32768) return ''
+    try {
+      let escaped = ''
+      for (let i = 0; i < len; i++) {
+        const b = bytes[i] & 0xff
+        escaped += '%' + (b < 16 ? '0' : '') + b.toString(16)
+      }
+      return decodeURIComponent(escaped)
+    } catch (e) {
+      let out = ''
+      let i = 0
+      while (i < len) {
+        const c = bytes[i++] & 0xff
+        if (c < 0x80) {
+          out += String.fromCharCode(c)
+        } else if ((c & 0xe0) === 0xc0 && i < len) {
+          const c2 = bytes[i++] & 0x3f
+          out += String.fromCharCode(((c & 0x1f) << 6) | c2)
+        } else if ((c & 0xf0) === 0xe0 && i + 1 < len) {
+          const c2 = bytes[i++] & 0x3f
+          const c3 = bytes[i++] & 0x3f
+          out += String.fromCharCode(((c & 0x0f) << 12) | (c2 << 6) | c3)
+        } else if ((c & 0xf8) === 0xf0 && i + 2 < len) {
+          i += 3
+        }
+      }
+      return out
+    }
+  }
+
+  function decodeWatchPayload(rawData) {
+    if (rawData === null || rawData === undefined) return null
+    let input = rawData
+    if (typeof ArrayBuffer !== 'undefined') {
+      if (input instanceof ArrayBuffer) {
+        input = decodeUtf8Bytes(new Uint8Array(input))
+      } else if (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(input)) {
+        input = decodeUtf8Bytes(new Uint8Array(input.buffer, input.byteOffset, input.byteLength))
+      } else if (input && typeof input === 'object' && input.buffer instanceof ArrayBuffer) {
+        const off = Number(input.byteOffset) || 0
+        const len = Number(input.byteLength) || input.buffer.byteLength
+        input = decodeUtf8Bytes(new Uint8Array(input.buffer, off, len))
       }
     }
+    if (Array.isArray(input)) {
+      input = decodeUtf8Bytes(input)
+    }
+    if (typeof input === 'string') {
+      const trimmed = input.trim()
+      if (!trimmed) return null
+      try {
+        const parsed = JSON.parse(trimmed)
+        return typeof parsed === 'string' ? JSON.parse(parsed.trim()) : parsed
+      } catch (e) {
+        return null
+      }
+    }
+    if (typeof input === 'object') {
+      if (input.type !== undefined || input.cmd !== undefined) return input
+      if (input.data !== undefined && input.data !== input) return decodeWatchPayload(input.data)
+    }
+    return null
+  }
+
+  function handleIncoming(rawData) {
+    const msg = decodeWatchPayload(rawData)
     if (!msg || typeof msg !== 'object') return
 
     const msgType = String(msg.type || '').toUpperCase()
@@ -724,7 +783,37 @@ function createBridgeInstance() {
     }
   }
 
+  function wakeInterconnect() {
+    if (!conn) init()
+    if (!conn) return
+    try {
+      if (typeof conn.getReadyState === 'function') {
+        conn.getReadyState({
+          success(res) {
+            if (res && (Number(res.status) === 1 || Number(res) === 1)) {
+              markBleAlive()
+              requestSnapshot(true)
+            }
+          },
+          fail() {}
+        })
+      }
+      if (typeof conn.diagnosis === 'function') {
+        conn.diagnosis({
+          timeout: 3500,
+          success() {
+            requestSnapshot(true)
+          },
+          fail() {}
+        })
+      }
+    } catch (e) {
+      // ignore
+    }
+  }
+
   function ping() {
+    wakeInterconnect()
     return sendRaw({ cmd: 'PING', ts: Date.now() }, { silent: true })
   }
 

@@ -27,6 +27,7 @@ export interface WebHoloStageConfig {
   modelUrl?: string;
   modelSlug?: string;
   characterVisible?: boolean;
+  pedestalVisible?: boolean;
   spectrumEnabled?: boolean;
   dioramaEnabled?: boolean;
   lightingPreset?: Exclude<StudioLightingPresetId, 'custom'>;
@@ -69,6 +70,7 @@ export interface WebHoloStageController {
     { pos: [number, number, number]; rotDeg: [number, number, number]; worldPos: [number, number, number] }
   > | null;
   setOverlayOpen: (open: boolean) => void;
+  setPedestalVisible: (visible: boolean) => void;
   applyConfig: (patch: Partial<WebHoloStageConfig>) => void;
   getAudioEngine: () => WebAudioSpectrumEngine;
   ingestDesktopAudioRelay: (bands32: number[] | null | undefined, active: boolean) => void;
@@ -96,6 +98,7 @@ export function mountWebHoloStage(
     modelUrl: initial.modelUrl || DEFAULT_WEB_PMX_URL,
     modelSlug: initial.modelSlug || 'firefly-3-0',
     characterVisible: initial.characterVisible !== false,
+    pedestalVisible: initial.pedestalVisible !== false,
     spectrumEnabled: initial.spectrumEnabled !== false,
     dioramaEnabled: initial.dioramaEnabled !== false,
     lightingPreset: initial.lightingPreset || 'hsr-figurine',
@@ -189,6 +192,7 @@ export function mountWebHoloStage(
   const stageEffects = createWebHoloStageEffects();
   stageEffects.setDioramaEnabled(cfg.dioramaEnabled);
   stageEffects.setCharacterVisible(cfg.characterVisible);
+  stageEffects.setPedestalVisible(cfg.pedestalVisible);
   stageEffects.setSpectrumEnabled(cfg.spectrumEnabled);
   stageEffects.setSceneBrightness(cfg.sceneBrightness);
   stageEffects.setCustomBackgroundActive(cfg.customBackgroundActive);
@@ -608,6 +612,10 @@ export function mountWebHoloStage(
         syncWalkPresence();
       }
     },
+    setPedestalVisible: (visible: boolean) => {
+      cfg.pedestalVisible = Boolean(visible);
+      stageEffects.setPedestalVisible(cfg.pedestalVisible);
+    },
     applyConfig: (patch: Partial<WebHoloStageConfig>) => {
       const onlySafeInsets =
         Object.keys(patch).length > 0 &&
@@ -622,7 +630,14 @@ export function mountWebHoloStage(
         syncCameraAndResize();
         return;
       }
+      if (typeof patch.characterVisible === 'boolean') {
+        cfg.characterVisible = patch.characterVisible;
+      }
+      if (typeof patch.pedestalVisible === 'boolean') {
+        cfg.pedestalVisible = patch.pedestalVisible;
+      }
       stageEffects.setCharacterVisible(cfg.characterVisible);
+      stageEffects.setPedestalVisible(cfg.pedestalVisible);
       stageEffects.setSpectrumEnabled(cfg.spectrumEnabled);
       stageEffects.setDioramaEnabled(cfg.dioramaEnabled);
       stageEffects.setSceneBrightness(cfg.sceneBrightness);
@@ -679,6 +694,8 @@ export function mountWebHoloStage(
         faceSmoothingInfo: activeAvatar?.faceSmoothingInfo ?? null,
         petState: currentPetState,
         characterVisible: cfg.characterVisible,
+        pedestalVisible: cfg.pedestalVisible,
+        pedestalMeshVisible: Boolean(stageEffects.plinthGroup.visible),
         avatarMeshVisible: Boolean(activeAvatar?.group.visible),
         dioramaEnabled: cfg.dioramaEnabled,
         lightingPreset: cfg.lightingPreset,
