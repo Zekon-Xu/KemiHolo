@@ -1749,7 +1749,21 @@ async function getLocalSessions() {
     enriched.sort((a, b) => (Date.parse(b.updateTime || '') || 0) - (Date.parse(a.updateTime || '') || 0));
     const attached = attachLiveHookActivities(enriched);
     for (const s of attached) {
-      if (s.liveActivity) {
+      if (s.subagentCount > 0) {
+        const curSt = s.liveActivity?.state;
+        if (!curSt || curSt === 'idle' || curSt === 'celebrate') {
+          s.liveActivity = {
+            ...(s.liveActivity || {}),
+            state: 'subagents',
+            icon: '🐝',
+            label: `${s.subagentCount} 个子代理协作`,
+            subagentCount: s.subagentCount,
+            updatedAt: new Date().toISOString(),
+          };
+        } else if (s.liveActivity) {
+          s.liveActivity.subagentCount = s.subagentCount;
+        }
+      } else if (s.liveActivity) {
         const freshHandoff =
           s.subagentCount === 0 &&
           s.liveActivity.state === 'subagents' &&
@@ -3885,6 +3899,15 @@ async function handleApi(req, res, urlObj) {
     const rawTool = String(body.toolName || '').trim();
     if (rawTool === 'update_focus' || rawTool === 'update_steps') {
       return sendJson(res, 200, { ok: true, ignored: 'metadata_tool' });
+    }
+    const actorRole = body.actorRole === 'subagent' ? 'subagent' : 'main';
+    const rawState = String(body.state || '').trim().toLowerCase();
+    if (actorRole === 'main' && rawState === 'celebrate' && rawConvId) {
+      const liveSubs = await countRunningChildSubagents(rawConvId);
+      if (liveSubs > 0) {
+        body.handoffToSubagents = true;
+        body.subagentCount = Math.max(Number(body.subagentCount) || 0, liveSubs);
+      }
     }
     const entry = recordHookActivity(body);
     scheduleImmediateHeartbeat();

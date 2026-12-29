@@ -12,13 +12,19 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.provider.DocumentsContract
 import android.text.InputType
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.WindowManager
 import android.webkit.WebView
 import android.widget.Button
 import android.widget.CheckBox
@@ -38,6 +44,9 @@ import com.kemiholo.core.HoloPrefsStore
 import com.kemiholo.core.HoloWebStageHost
 import com.kemiholo.core.HubApiClient
 import com.kemiholo.core.NativeSpeechHelper
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 
 class MobileMainActivity : AppCompatActivity(),
@@ -49,11 +58,28 @@ class MobileMainActivity : AppCompatActivity(),
     private lateinit var stageHost: HoloWebStageHost
     private lateinit var speechHelper: NativeSpeechHelper
 
-    private val bgExecutor = Executors.newSingleThreadExecutor()
+    private val bgExecutor = Executors.newCachedThreadPool()
+    private val uiHandler = Handler(Looper.getMainLooper())
     private var pendingVoiceTarget: String = "qa"
     private var companionService: HoloCompanionService? = null
     private var serviceBound = false
     private var activeSetupDialog: Dialog? = null
+    private var bandInstallerDialog: BandInstallerDialog? = null
+    private var deskClockPill: TextView? = null
+    private var pendingBtConnectContinuation: (() -> Unit)? = null
+    private var pendingLogFileCallback: ((Uri) -> Unit)? = null
+    private var pendingLogFolderCallback: ((Uri) -> Unit)? = null
+
+    private val clockFormat = SimpleDateFormat("HH:mm · MM/dd EEE", Locale.CHINA)
+    private val deskClockTicker = object : Runnable {
+        override fun run() {
+            val pill = deskClockPill
+            if (pill != null && pill.visibility == View.VISIBLE) {
+                pill.text = "👁️ ${clockFormat.format(Date())}"
+                uiHandler.postDelayed(this, 1000L)
+            }
+        }
+    }
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -97,6 +123,46 @@ class MobileMainActivity : AppCompatActivity(),
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
+    private val btPermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val granted = results[Manifest.permission.BLUETOOTH_CONNECT] == true ||
+            XiaomiAuthKeyFetcher.hasBluetoothConnectPermission(this)
+        val next = pendingBtConnectContinuation
+        pendingBtConnectContinuation = null
+        if (granted) {
+            next?.invoke()
+        } else {
+            Toast.makeText(this, "需要授予「附近设备 / 蓝牙连接」权限才能直连小米手环", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val pickLogFileLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val cb = pendingLogFileCallback
+        pendingLogFileCallback = null
+        val uri = res.data?.data
+        if (res.resultCode == Activity.RESULT_OK && uri != null) {
+            cb?.invoke(uri)
+        }
+    }
+
+    private val pickLogFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val cb = pendingLogFolderCallback
+        pendingLogFolderCallback = null
+        val treeUri = res.data?.data
+        if (res.resultCode == Activity.RESULT_OK && treeUri != null) {
+            val takeFlags = (res.data?.flags ?: 0) and Intent.FLAG_GRANT_READ_URI_PERMISSION
+            if (takeFlags != 0) {
+                runCatching { contentResolver.takePersistableUriPermission(treeUri, takeFlags) }
+            }
+            cb?.invoke(treeUri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, true)
@@ -116,6 +182,36 @@ class MobileMainActivity : AppCompatActivity(),
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
+
+        // Sleek Top-Center Desk-Stand Keep-Screen-On Digital Clock Pill (`👁️ 常亮时钟模式`)
+        val clockPill = TextView(this).apply {
+            setTextColor(Color.parseColor("#E0F2FE"))
+            textSize = 13.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(14), dp(5), dp(14), dp(5))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#CC081526"))
+                cornerRadius = dp(999).toFloat()
+                setStroke(dp(1), Color.parseColor("#7738BDF8"))
+            }
+            visibility = View.GONE
+            setOnClickListener {
+                toggleKeepScreenOnClockMode()
+            }
+        }
+        deskClockPill = clockPill
+        root.addView(
+            clockPill,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply {
+                bottomMargin = dp(42)
+                marginEnd = dp(14)
+            }
+        )
+
         setContentView(root)
 
         stageHost = HoloWebStageHost(
@@ -127,6 +223,7 @@ class MobileMainActivity : AppCompatActivity(),
             callbacks = this
         )
         stageHost.loadStage()
+        applyKeepScreenOnClockState(prefs.mobileKeepScreenOnClock, showToast = false)
 
         HoloAudioCaptureBus.addListener(this)
         startAndBindCompanionService()
@@ -150,6 +247,9 @@ class MobileMainActivity : AppCompatActivity(),
     }
 
     override fun onDestroy() {
+        uiHandler.removeCallbacksAndMessages(null)
+        bandInstallerDialog?.dismiss()
+        bandInstallerDialog = null
         activeSetupDialog?.dismiss()
         activeSetupDialog = null
         HoloAudioCaptureBus.removeListener(this)
@@ -168,6 +268,95 @@ class MobileMainActivity : AppCompatActivity(),
 
     override fun onRequestOpenSetupDialog() {
         showServerSetupDialog()
+    }
+
+    override fun onRequestOpenBandInstaller() {
+        openBandInstallerSheet()
+    }
+
+    override fun onRequestToggleKeepScreenOnClock() {
+        toggleKeepScreenOnClockMode()
+    }
+
+    private fun toggleKeepScreenOnClockMode() {
+        val next = !prefs.mobileKeepScreenOnClock
+        prefs.mobileKeepScreenOnClock = next
+        applyKeepScreenOnClockState(next, showToast = true)
+        stageHost.syncConnectionConfigToJs()
+    }
+
+    private fun applyKeepScreenOnClockState(enabled: Boolean, showToast: Boolean) {
+        uiHandler.removeCallbacks(deskClockTicker)
+        if (enabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            deskClockPill?.apply {
+                text = "👁️ ${clockFormat.format(Date())}"
+                visibility = View.VISIBLE
+            }
+            uiHandler.postDelayed(deskClockTicker, 1000L)
+            if (showToast) {
+                Toast.makeText(this, "👁️ 已开启桌面支架常亮时钟模式（轻触右下角时钟胶囊可关闭）", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            deskClockPill?.visibility = View.GONE
+            if (showToast) {
+                Toast.makeText(this, "🌙 已关闭常亮时钟模式（恢复系统自动息屏）", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun openBandInstallerSheet() {
+        if (bandInstallerDialog == null) {
+            bandInstallerDialog = BandInstallerDialog(
+                activity = this,
+                bgExecutor = bgExecutor,
+                gatewayProvider = { companionService?.velaGateway },
+                requestBtConnectPermission = { onGranted ->
+                    if (XiaomiAuthKeyFetcher.hasBluetoothConnectPermission(this)) {
+                        onGranted()
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        pendingBtConnectContinuation = onGranted
+                        btPermissionsLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.BLUETOOTH_CONNECT,
+                                Manifest.permission.BLUETOOTH_SCAN
+                            )
+                        )
+                    } else {
+                        onGranted()
+                    }
+                },
+                requestPickLogFile = { cb ->
+                    pendingLogFileCallback = cb
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                    }
+                    pickLogFileLauncher.launch(intent)
+                },
+                requestPickLogFolder = { cb ->
+                    pendingLogFolderCallback = cb
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                        addFlags(
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                        )
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            putExtra(
+                                DocumentsContract.EXTRA_INITIAL_URI,
+                                Uri.parse(
+                                    "content://com.android.externalstorage.documents/document/" +
+                                        "primary%3ADownload%2Fwearablelog"
+                                )
+                            )
+                        }
+                    }
+                    pickLogFolderLauncher.launch(intent)
+                }
+            )
+        }
+        bandInstallerDialog?.show()
     }
 
     override fun onRequestToggleSystemAudioCapture() {
@@ -349,6 +538,22 @@ class MobileMainActivity : AppCompatActivity(),
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(8) })
 
+        val keepAwakeCheck = CheckBox(this).apply {
+            text = "👁️ 开启桌面支架常亮时钟模式（屏幕常亮显示实时时间 + 3D 角色 + 额度监控）"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 12.5f
+            isChecked = prefs.mobileKeepScreenOnClock
+            setOnCheckedChangeListener { _, checked ->
+                prefs.mobileKeepScreenOnClock = checked
+                applyKeepScreenOnClockState(checked, showToast = false)
+                stageHost.syncConnectionConfigToJs()
+            }
+        }
+        box.addView(keepAwakeCheck, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(2) })
+
         val statusBox = TextView(this).apply {
             val host = prefs.configuredHubHost()
             val certFp = prefs.getTrustedCertSha256(host)
@@ -453,8 +658,8 @@ class MobileMainActivity : AppCompatActivity(),
             dp(42)
         ).apply { topMargin = dp(10) })
 
-        // Xiaomi Smart Band 9 Pro Interconnect Status Card
-        val bandTitle = makeFieldLabel("⌚ 小米手环 9 Pro 腕上互联网关 (com.kemiholo.companion)")
+        // Xiaomi Smart Band 9 Pro 1-Click Direct Installer & Interconnect Card
+        val bandTitle = makeFieldLabel("⌚ 小米手环 9 Pro 一键直装与互联网关 (com.kemiholo.companion)")
         bandTitle.setPadding(0, dp(12), 0, dp(4))
         box.addView(bandTitle)
 
@@ -470,6 +675,21 @@ class MobileMainActivity : AppCompatActivity(),
             }
         }
         box.addView(bandStatusView)
+
+        val openDirectInstallerBtn = makeActionBtn(
+            "⌚ 一键拉取手环 AuthKey & 蓝牙直装 KemiHolo (.rpk 内置免 AstroBox)",
+            "#0D9488",
+            "#F8FAFC"
+        ).apply {
+            setOnClickListener {
+                dialog.dismiss()
+                openBandInstallerSheet()
+            }
+        }
+        box.addView(openDirectInstallerBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(43)
+        ).apply { topMargin = dp(8) })
 
         val bottomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL

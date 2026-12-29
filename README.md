@@ -67,16 +67,16 @@ flowchart LR
 - **自定义高强度 PIN 一键双端热修改**：默认初始 PIN 为 **`123456`**，支持在桌面控制台或网页设置抽屉一键热修改为 4~64 位大小写字母+数字+符号强口令（`0600` 权限持久化于 `data/hub-auth.json`）。
 
 ### 4. 📱 Android 手机端满血版 (`KemiHolo-Mobile-1.0.0.apk` · [`android-clients/`](./android-clients/README.md))
-- **离线内置完整 WebGL2 3D 舞台 + 自签局域网 TLS TOFU 直连**：APK 内置流萤 3.0 `.pmx` 与 15 组 60FPS `.vrma` 资产（虚拟安全源 `https://kemiholo.local/`），无中枢时也可作为独立全屏 3D 手办运行；支持局域网自签 HTTPS 证书按主机指纹锁定（TOFU）。
-- **Android 10+ 48kHz 8192-FFT 128 段系统内录频谱**：基于 `AudioPlaybackCaptureConfiguration` 零分配纯 Kotlin Radix-2 8192 点 FFT，驱动 20Hz–20kHz 128 段真音频律动（静音严格归零）。
-- **小米手环 9 Pro 蓝牙互联网关 & 借麦语音中继**：后台常驻服务集成小米运动健康 `@system.interconnect` 通信网关，支持手环一键借用手机 `SpeechRecognizer` (`zh-CN`) 完成腕上语音转文字派单与状态震动推送。
+- **内置一键拉取手环 `AuthKey` + 免 AstroBox 蓝牙直装 `.rpk` & 双模直连网关**：APK 内直接打包同源签名的 `KemiHolo-Band9Pro-1.0.0.rpk`（`~54 KB`），顶栏点击 **`⌚ 手环直装`** 即可通过官方小米账号网页登录自动拉取（或扫描蓝牙+读取本地日志/粘贴）手环 MAC 与 32 位 `AuthKey`，3 秒蓝牙直装到手环并自动唤醒应用；同时支持 **Direct Protobuf `Command Type 20` 蓝牙直连** 与 **小米运动健康 `XMS_WEARABLE_SERVICE`** 双模 `@system.interconnect` 互联（无需 Root、无需 AstroBox）。
+- **离线内置完整 WebGL2 3D 舞台 + 桌面支架 `👁️ 常亮` 时钟模式 + 自签局域网 TLS TOFU 直连**：APK 内置流萤 3.0 `.pmx` 与 15 组 60FPS `.vrma` 资产（虚拟安全源 `https://kemiholo.local/`），支持桌面支架屏幕常亮数字时钟监控与自签 HTTPS 证书按主机指纹锁定（TOFU）。
+- **Android 10+ 48kHz 8192-FFT 128 段系统内录频谱 & 借麦语音中继**：基于 `AudioPlaybackCaptureConfiguration` 零分配纯 Kotlin Radix-2 8192 点 FFT 驱动 20Hz–20kHz 128 段真音频律动；集成手环借麦 `SpeechRecognizer` (`zh-CN`) 语音转文字与经严格验证的主会话完成/报错震动提醒。
 
 ### 5. 📺 REDMI TV / Android TV 4K 大屏版 (`KemiHolo-TV-1.0.0.apk` · [`android-clients/`](./android-clients/README.md))
 - **32/64 位全架构通用兼容 (`minSdk 26`)**：纯通用 DEX 零 ABI 壁垒，完美适配 **REDMI TV X 65 2026**（32 位澎湃 OS TV `armeabi-v7a`）及各类 64 位 Android TV / 电视盒子，内置 `LEANBACK_LAUNCHER` 高清横幅。
 - **零 Root 蓝牙语音遥控器近场语音直输 + 3 米高对比 D-Pad 分屏 HUD**：底部原生输入框自动获焦承接电视遥控器语音键输入法听写，按一次遥控器 **`OK` 键**即刻发送（可选 `1.5s` 自动发送）+ `/` 快捷指令胶囊；右侧 3 米视距青色焦点光晕卡片支持多设备会话切换、`5h/周` 额度监控、归档恢复与两步防误触删除。
 
 ### 6. ⌚ 小米手环 9 Pro 极轻 Vela 快应用 (`KemiHolo-Band9Pro-1.0.0.rpk` · [`xiaomi-band-vela/`](./xiaomi-band-vela/README.md))
-- **`~52 KB` 极致轻量 · `336×480` 60fps 纯黑 AMOLED 腕上中枢**：与 `KemiHolo-Mobile-1.0.0.apk` 采用**同一组 RSA-2048 签名证书**（包名同为 `com.kemiholo.companion`），满足小米运动健康 BLE 跨端通信校验。
+- **`~54 KB` 赛博表盘常亮看板 · `336×480` 60fps 纯黑 AMOLED 腕上中枢**：与 `KemiHolo-Mobile-1.0.0.apk` 采用**同一组 RSA-2048 签名证书**（包名同为 `com.kemiholo.companion`），首页集成实时大号数字时钟 `HH:MM`、日期星期、手环电量、`👁️ 常亮:开/关` 表盘常亮监控开关，以及 **`🖥️ 设备` 一键单机/全局状态切换器**。
 - **秒开离线缓存与全功能腕上操控**：`< 50ms` 本地缓存首屏秒开，支持实时 `🪐 多代理 ×N` 状态徽章、`Gemini / Claude` 双进度额度条、按设备筛选活跃/已归档会话、查看最新对话气泡、一键快捷胶囊（`继续` / `批准执行` / `/compact` / `/上线` / `/plan`）、借麦腕上语音派单/追问，以及 `5s` 冷却防重震动提醒。
 
 ---
@@ -90,15 +90,15 @@ flowchart LR
 | **`KemiHolo-1.0.0-portable.exe`** | Windows 10/11 x64 | 免安装单文件便携版裸眼 3D / 2D 全息桌宠与控制台（双击即运行，托盘常驻） |
 | **`AGY-Holo-Hub-Plugin.zip`** | Windows / macOS / Linux | Antigravity 纯中文桥接插件包（含生命周期 Hooks、MCP 服务与 `/上线` 斜杠技能） |
 | **`KemiHolo-Web-Hub-v1.0.0.zip`** | Linux / Windows / Docker | 24/7 WebGL2 3D 全息语音中枢独立部署包（内置流萤 3.0 PMX + 15 组 60FPS VRMA + 一键脚本，零 npm 依赖） |
-| **`KemiHolo-Mobile-1.0.0.apk`** | Android 10+ (`API 29+`) | 手机端满血版（离线 3D 舞台 + 128 段内录频谱 + 自签 HTTPS 直连 + 小米手环 9 Pro 互联网关） |
+| **`KemiHolo-Mobile-1.0.0.apk`** | Android 10+ (`API 29+`) | 手机端满血版（内置 `.rpk` 一键取 Key 蓝牙直装 + 离线 3D 舞台 + 128 段内录频谱 + 常亮时钟 + 手环双模网关） |
 | **`KemiHolo-TV-1.0.0.apk`** | Android TV 8.0+ (`API 26+`) | REDMI TV X 65 2026 / Android TV 4K 大屏版（蓝牙语音遥控器直输 + D-Pad 分屏 HUD，32/64 位通用） |
-| **`KemiHolo-Band9Pro-1.0.0.rpk`** | 小米手环 9 Pro (Xiaomi Vela) | `~52 KB` 腕上中枢快应用（通过 AstroBox 侧载安装，与 `KemiHolo-Mobile-1.0.0.apk` 配对联动） |
+| **`KemiHolo-Band9Pro-1.0.0.rpk`** | 小米手环 9 Pro (Xiaomi Vela) | `~54 KB` 赛博表盘常亮腕上中枢（已内置于 `KemiHolo-Mobile.apk` 支持手机一键蓝牙直装，亦可独立导出侧载） |
 
 ### 快速接入指南
 - **安装 AGY 插件（二选一）**：
   1. 打开 `KemiHolo-1.0.0-portable.exe` 控制台 -> 点击 **「🚀 一键安装 AGY 插件」**；
   2. 或解压 `AGY-Holo-Hub-Plugin.zip` 后运行 `powershell -ExecutionPolicy Bypass -File .\install-plugin.ps1`（macOS/Linux 运行 `bash ./install-plugin.sh`）。
-- **Android 手机 + 小米手环 9 Pro 配对**：详见 [`android-clients/README.md`](./android-clients/README.md) 与 [`xiaomi-band-vela/README.md`](./xiaomi-band-vela/README.md)（手机安装 `KemiHolo-Mobile-1.0.0.apk` 填入中枢地址与 PIN，手环通过 AstroBox 安装 `KemiHolo-Band9Pro-1.0.0.rpk` 并在小米运动健康开启第三方应用通信即可秒连）。
+- **Android 手机 + 小米手环 9 Pro 一键直装与配对**：详见 [`android-clients/README.md`](./android-clients/README.md) 与 [`xiaomi-band-vela/README.md`](./xiaomi-band-vela/README.md)（手机安装 `KemiHolo-Mobile-1.0.0.apk` 后，直接点击顶栏 **`⌚ 手环直装`** 即可在应用内一键拉取手环 `AuthKey` 并蓝牙直装内置的 `KemiHolo-Band9Pro-1.0.0.rpk`，无需电脑、无需 Root、无需 AstroBox！）。
 - **REDMI TV X 65 / Android TV 安装**：U 盘或 `adb install -r KemiHolo-TV-1.0.0.apk` 安装后打开，按遥控器菜单键/`⚙ 中枢配置` 填入 `https://<中枢IP>:19541` 与 PIN；日常按住蓝牙遥控器**语音键**说话松手、再按 **`OK` 键**即可在客厅 4K 大屏直接向开发机派单。
 
 ---

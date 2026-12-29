@@ -2798,6 +2798,22 @@ if ('serviceWorker' in navigator) {
 }
 
 // Boot sequence
+if (window.KemiAndroidBridge && typeof window.KemiAndroidBridge.openBandInstaller === 'function') {
+  const quickActions = document.querySelector('.stage-quick-actions');
+  if (quickActions && !document.getElementById('kemiTopBandInstallBtn')) {
+    const bandBtn = document.createElement('button');
+    bandBtn.id = 'kemiTopBandInstallBtn';
+    bandBtn.type = 'button';
+    bandBtn.className = 'quick-glass-btn accent';
+    bandBtn.title = '小米手环 9 Pro 一键拉取 AuthKey 与蓝牙直装 .rpk';
+    bandBtn.innerHTML = '<span>⌚ 手环直装</span>';
+    bandBtn.addEventListener('click', () => {
+      window.KemiAndroidBridge.openBandInstaller();
+    });
+    quickActions.appendChild(bandBtn);
+  }
+}
+
 void initModelsAndPreferences();
 void loadSessions(false);
 

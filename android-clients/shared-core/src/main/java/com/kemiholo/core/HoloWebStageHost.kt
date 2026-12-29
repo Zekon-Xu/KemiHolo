@@ -38,6 +38,8 @@ class HoloWebStageHost(
         fun onRequestOpenSetupDialog()
         fun onRequestToggleSystemAudioCapture()
         fun onRequestNativeVoiceDictation(target: String)
+        fun onRequestOpenBandInstaller() {}
+        fun onRequestToggleKeepScreenOnClock() {}
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -117,6 +119,7 @@ class HoloWebStageHost(
             .put("standaloneMode", !prefs.isHubConfigured)
             .put("audioCapturing", HoloAudioCaptureBus.isCapturing)
             .put("audioLabel", HoloAudioCaptureBus.activeLabel)
+            .put("keepScreenOnClock", prefs.mobileKeepScreenOnClock)
         evalJs("window.__kemiSyncNativeConfig && window.__kemiSyncNativeConfig($cfg);")
     }
 
@@ -328,6 +331,7 @@ class HoloWebStageHost(
             .put("standaloneMode", !prefs.isHubConfigured)
             .put("audioCapturing", HoloAudioCaptureBus.isCapturing)
             .put("audioLabel", HoloAudioCaptureBus.activeLabel)
+            .put("keepScreenOnClock", prefs.mobileKeepScreenOnClock)
 
         val offlineBannerText = if (clientFlavor == "tv") {
             "🎵 离线全息舞台模式（电视自身不运行 AGY · 配置中枢服务器即可大屏操控全设备会话）"
@@ -680,7 +684,18 @@ class HoloWebStageHost(
     Object.assign(nativeState, nextCfg || {});
     updateOfflineBannerUI();
     syncNativeAudioDOM();
+    syncKeepAwakeBtnDOM();
   };
+
+  function syncKeepAwakeBtnDOM() {
+    const awakeBtn = document.getElementById('kemiTopKeepAwakeBtn');
+    if (awakeBtn) {
+      awakeBtn.classList.toggle('accent', Boolean(nativeState.keepScreenOnClock));
+      awakeBtn.innerHTML = nativeState.keepScreenOnClock
+        ? '<span>👁️ 常亮:开</span>'
+        : '<span>👁️ 常亮</span>';
+    }
+  }
 
   function installDomEnhancements() {
     ensureAudioEnginePatched();
@@ -695,8 +710,32 @@ class HoloWebStageHost(
       return;
     }
 
-    // Add ⚙️ 服务器 Setup button to Mobile Top HUD
+    // Add ⌚ 手环直装, 👁️ 常亮, and ⚙️ 服务器 buttons to Mobile Top HUD
     const quickActions = document.querySelector('.stage-quick-actions');
+    if (quickActions && !document.getElementById('kemiTopBandInstallBtn')) {
+      const bandBtn = document.createElement('button');
+      bandBtn.id = 'kemiTopBandInstallBtn';
+      bandBtn.type = 'button';
+      bandBtn.className = 'quick-glass-btn accent';
+      bandBtn.title = '小米手环 9 Pro 一键拉取 AuthKey 与蓝牙直装 .rpk';
+      bandBtn.innerHTML = '<span>⌚ 手环直装</span>';
+      bandBtn.addEventListener('click', function() {
+        window.KemiAndroidBridge && window.KemiAndroidBridge.openBandInstaller();
+      });
+      quickActions.appendChild(bandBtn);
+    }
+    if (quickActions && !document.getElementById('kemiTopKeepAwakeBtn')) {
+      const awakeBtn = document.createElement('button');
+      awakeBtn.id = 'kemiTopKeepAwakeBtn';
+      awakeBtn.type = 'button';
+      awakeBtn.className = 'quick-glass-btn';
+      awakeBtn.title = '桌面支架常亮时钟监控模式';
+      awakeBtn.addEventListener('click', function() {
+        window.KemiAndroidBridge && window.KemiAndroidBridge.toggleKeepScreenOnClock();
+      });
+      quickActions.appendChild(awakeBtn);
+      syncKeepAwakeBtnDOM();
+    }
     if (quickActions && !document.getElementById('kemiTopSetupBtn')) {
       const btn = document.createElement('button');
       btn.id = 'kemiTopSetupBtn';
@@ -708,6 +747,22 @@ class HoloWebStageHost(
         window.KemiAndroidBridge && window.KemiAndroidBridge.openSetupDialog();
       });
       quickActions.appendChild(btn);
+    }
+
+    // Also add ⌚ 手环一键直装与直连 item to #stageContextMenu
+    const ctxMenu = document.getElementById('stageContextMenu');
+    if (ctxMenu && !document.getElementById('kemiCtxBandInstallBtn')) {
+      const ctxBand = document.createElement('button');
+      ctxBand.id = 'kemiCtxBandInstallBtn';
+      ctxBand.type = 'button';
+      ctxBand.className = 'ctx-item';
+      ctxBand.setAttribute('role', 'menuitem');
+      ctxBand.innerHTML = '<span>⌚ 手环一键取 Key 与蓝牙直装 (.rpk)</span>';
+      ctxBand.addEventListener('click', function() {
+        ctxMenu.classList.add('hidden');
+        window.KemiAndroidBridge && window.KemiAndroidBridge.openBandInstaller();
+      });
+      ctxMenu.appendChild(ctxBand);
     }
 
     // Add 📱 手机音乐真内录 button at top of #audioPopover
@@ -766,6 +821,16 @@ class HoloWebStageHost(
         @JavascriptInterface
         fun openSetupDialog() {
             mainHandler.post { callbacks.onRequestOpenSetupDialog() }
+        }
+
+        @JavascriptInterface
+        fun openBandInstaller() {
+            mainHandler.post { callbacks.onRequestOpenBandInstaller() }
+        }
+
+        @JavascriptInterface
+        fun toggleKeepScreenOnClock() {
+            mainHandler.post { callbacks.onRequestToggleKeepScreenOnClock() }
         }
 
         @JavascriptInterface

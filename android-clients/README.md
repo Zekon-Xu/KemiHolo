@@ -2,7 +2,7 @@
 
 Native Kotlin Android companion and 4K living-room TV command center for the **KemiHolo 3D Holographic Figurine & Multi-Device Antigravity (AGY) Hub** ecosystem:
 
-- **`KemiHolo-Mobile-1.0.0.apk` (`:mobile`, `com.kemiholo.companion`)** — Android 10+ (`minSdk = 29`) phone companion featuring an offline-bundled 60fps WebGL2 3D PMX/VRM stage, real 48kHz 8192-point Radix-2 FFT **Mobile Internal Music Loopback** (`AudioPlaybackCapture`), native Chinese `SpeechRecognizer` dictation, background session completion/error push notifications, and the **Xiaomi Vela `@system.interconnect` BLE Companion Gateway** for **Xiaomi Smart Band 9 Pro**.
+- **`KemiHolo-Mobile-1.0.0.apk` (`:mobile`, `com.kemiholo.companion`)** — Android 10+ (`minSdk = 29`) phone companion featuring an offline-bundled 60fps WebGL2 3D PMX/VRM stage, real 48kHz 8192-point Radix-2 FFT **Mobile Internal Music Loopback** (`AudioPlaybackCapture`), native Chinese `SpeechRecognizer` dictation, Desk-Stand Keep-Screen-On Clock Mode (`👁️ 常亮`), background session completion/error push notifications, **Built-in 1-Click Xiaomi Smart Band 9 Pro `AuthKey` Auto-Fetcher & Direct Bluetooth `.rpk` Push-Installer** (`54 KB` bundled `assets/wear/KemiHolo-Band9Pro-1.0.0.rpk` — zero AstroBox / zero Root required!), and dual-mode **Xiaomi Vela `@system.interconnect` Gateway** (Direct Protobuf `Command Type 20` + `XMS_WEARABLE_SERVICE`).
 - **`KemiHolo-TV-1.0.0.apk` (`:tv`, `com.kemiholo.tv`)** — Universal 32-bit (`armeabi-v7a`) & 64-bit (`arm64-v8a`) pure DEX Android TV client (`minSdk = 26`, optimized specifically for **REDMI TV X 65 2026 · Xiaomi HyperOS TV**) featuring a 4K 16:9 WebGL2 3D stage, **Zero-Root Bluetooth Voice Remote Near-Field Dictation Bar**, TV app internal audio loopback spectrum (B站TV / QQ音乐TV / 网易云TV), and a 3-meter D-Pad Split HUD.
 
 ---
@@ -11,7 +11,7 @@ Native Kotlin Android companion and 4K living-room TV command center for the **K
 
 | Module | Package / Namespace | Responsibility |
 | --- | --- | --- |
-| `:mobile` | `com.kemiholo.companion` | Android phone app, `HoloAudioCaptureService`, `HoloCompanionService`, `VelaInterconnectGateway` (`XMS_WEARABLE_SERVICE` + localhost `127.0.0.1:19549` E2E test bridge) |
+| `:mobile` | `com.kemiholo.companion` | Android phone app, `XiaomiAuthKeyFetcher` (Cloud WebView / Bonded BT + Mi Fitness Log SAF / Smart Paste), `XiaomiBandDirectClient` + `XiaomiWearProtoCodec` (Direct Bluetooth `.rpk` OTA & `THIRDPARTY_APP` Type 20 interconnect), `BandInstallerDialog`, `HoloAudioCaptureService`, `HoloCompanionService`, `VelaInterconnectGateway` (`XMS_WEARABLE_SERVICE` + Direct Protobuf + localhost `127.0.0.1:19549` E2E test bridge) |
 | `:tv` | `com.kemiholo.tv` | Android TV / Xiaomi HyperOS TV app (`LEANBACK_LAUNCHER` + `LAUNCHER`, `320×180` TV banner, resident auto-focused Bluetooth Voice Remote `<EditText>`, D-Pad Split HUD) |
 | `:shared-core` | `com.kemiholo.core` | Host-pinned TOFU self-signed LAN TLS `OkHttpClient` + `WebView` SSL verifier, zero-GC 8192-point Radix-2 FFT -> 128-band (`20 Hz – 20 kHz`) DSP engine, `AudioPlaybackCapture` engine (`ENCODING_PCM_16BIT`), `NativeSpeechHelper`, and virtual HTTPS WebGL2 asset host |
 | `:wearable-sdk` | `com.xiaomi.xms.wearable` | Xiaomi Mi Fitness `XMS_WEARABLE_SERVICE` AIDL & Java interoperability layer for `@system.interconnect` messaging and wearable notifications |
@@ -56,7 +56,9 @@ cd android-clients
 .\gradlew.bat assembleRelease
 ```
 
-During `preBuild`, the `syncWebHubAssets` Gradle task performs a read-only sync of `../mobile-remote/public/` into untracked `src/main/assets/webhub/`, bundling the Three.js WebGL2 engine, default Firefly 3.0 `.pmx` textures, and 60fps `.vrma` motion clips directly inside both APKs for `<50ms` offline loading.
+During `preBuild`:
+- `syncWebHubAssets` performs a read-only sync of `../mobile-remote/public/` into untracked `src/main/assets/webhub/`, bundling the Three.js WebGL2 engine, default Firefly 3.0 `.pmx` textures, and 60fps `.vrma` motion clips directly inside both APKs for `<50ms` offline loading.
+- `syncWearRpkAsset` copies the shared-cert signed `../release/KemiHolo-Band9Pro-1.0.0.rpk` into `:mobile`'s untracked `src/main/assets/wear/KemiHolo-Band9Pro-1.0.0.rpk` for 1-click offline Bluetooth push-installation.
 
 Signed outputs:
 - `mobile/build/outputs/apk/release/mobile-release.apk` -> copied to `../release/KemiHolo-Mobile-1.0.0.apk`
@@ -80,10 +82,15 @@ apksigner verify --print-certs ..\release\KemiHolo-TV-1.0.0.apk
 3. **Mobile Internal Music Loopback (`📱 手机音乐真内录`)**:
    - Tap **`🎵 律动`** -> **`📱 手机音乐真内录 (48kHz 8192-FFT)`** and grant Android's system audio capture prompt.
    - Play music in QQ音乐, 网易云音乐, Apple Music, or Spotify — the 128-band (`20 Hz – 20 kHz`) back-wall laser spectrum reacts at 60fps and drops strictly to `0.000` when paused.
-4. **Pairing with Xiaomi Smart Band 9 Pro**:
-   - Sideload `KemiHolo-Band9Pro-1.0.0.rpk` (signed with the shared certificate) onto your Band 9 Pro and ensure **小米运动健康 (Mi Fitness)** is connected to the band.
-   - Open `KemiHolo` on both phone and band, and grant third-party device management/notification permission in Mi Fitness if prompted.
-   - Tap **`🎙️ 语音快问`** or **`🎙️ 腕上语音输入追问`** on the band to wake the phone/Bluetooth-earbud microphone (`VOICE_PTT_START`) with live Chinese partial transcription streamed back to your wrist.
+4. **1-Click In-App Xiaomi Smart Band 9 Pro `AuthKey` Fetch & Direct Bluetooth `.rpk` Push-Install (`⌚ 手环直装` · No AstroBox / No Root Required)**:
+   - Tap **`⌚ 手环直装`** in the top HUD (or open **`⚙️ 服务器`** -> **`⌚ 一键拉取手环 AuthKey & 蓝牙直装 KemiHolo`**):
+     * **Way A (`🔐 登录小米账号一键拉取手环 Key`)**: Sign in via the isolated official Xiaomi `account.xiaomi.com` dialog `WebView` — `KemiHolo-Mobile` locally queries Xiaomi's official wearable cloud (`hlth.io.mi.com`) and automatically fills your Band 9 Pro's **Bluetooth MAC** and **32-hex `AuthKey`** (encrypted via Android Keystore AES-GCM).
+     * **Way B (`📡 扫描已配对蓝牙` / `📂 读取运动健康日志`)**: Scan bonded Bluetooth wearables or select an exported Mi Fitness `log.zip` / `Download/wearablelog` SAF folder to extract `MAC` + `encrypt_key`.
+     * **Way C (`📋 粘贴 Key`)**: Smart clipboard extraction (`0x...` stripped automatically).
+   - Tap **`🚀 一键蓝牙直装 KemiHolo 到手环 (~54KB · 约3秒)`**:
+     * Performs the real Xiaomi Wear Protobuf AuthKey handshake (`HMAC-SHA256` + `AES-128-CCM`), streams the bundled `KemiHolo-Band9Pro-1.0.0.rpk` via MASS chunked OTA (`0%..100%`), and automatically launches **KemiHolo 腕上中枢** on your wrist!
+     * *Single-Link Tip*: If **小米运动健康 (Mi Fitness)** is currently holding the band's single Classic BT RFCOMM socket during flashing, tap the inline **`⚙️ 打开「小米运动健康」应用设置`** helper to pause Mi Fitness for 3 seconds while flashing, then re-open Mi Fitness — OR leave **`🔗 刷入后保持蓝牙 Protobuf 直连网关`** checked to talk to `@system.interconnect` directly over Bluetooth without needing Mi Fitness or AstroBox at all!
+     * Includes **`📤 导出内置 .rpk / 其他工具打开`** (`FileProvider`) as an extra safety net, plus **`👁️ 常亮`** Desk-Stand Keep-Screen-On Clock Mode on the phone HUD.
 
 ---
 

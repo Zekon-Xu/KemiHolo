@@ -1,28 +1,38 @@
 <template>
   <div class="page">
-    <!-- Top BLE & Online AGY Devices Pill -->
-    <div class="top-pill">
-      <div class="ble-row" @click="onRefresh">
-        <text class="ble-label {{bleOnline ? 'txt-green' : 'txt-amber'}}">{{bleText}}</text>
-        <text class="sep-dot">·</text>
-        <text class="dev-count">{{onlineCountText}}</text>
+    <!-- Cyber Watchface Header: Real-Time HH:MM Clock + Date/Battery + Keep-Screen-On + BLE Refresh -->
+    <div class="watch-header">
+      <div class="clock-col" @click="onRefresh">
+        <text class="clock-hm">{{clockHm}}</text>
+        <text class="clock-meta">{{dateWeekText}}{{batteryText}}</text>
       </div>
-      <div class="refresh-btn" @click="onRefresh">
-        <text class="refresh-icon">↻</text>
+      <div class="header-right-col">
+        <div class="aod-pill {{keepScreenOn ? 'aod-on' : 'aod-off'}}" @click="toggleKeepScreenOn">
+          <text class="aod-txt {{keepScreenOn ? 'txt-cyan-bright' : 'txt-muted'}}">{{keepScreenOn ? '👁️ 常亮:开' : '👁️ 常亮:关'}}</text>
+        </div>
+        <div class="ble-mini-pill" @click="onRefresh">
+          <text class="ble-mini-txt {{bleOnline ? 'txt-green' : 'txt-amber'}}">{{bleShortText}}</text>
+          <text class="ble-refresh-txt">↻</text>
+        </div>
       </div>
     </div>
 
-    <!-- Hero Kemi Hologram Status Card -->
-    <div class="hero-card {{heroCardClass}}" @click="openActiveSessions">
+    <!-- Hero Per-Device / Aggregated Live Status Card -->
+    <div class="hero-card {{heroCardClass}}">
       <div class="hero-top-row">
-        <text class="hero-kicker">KEMIHOLO · 腕上中枢</text>
-        <text class="hero-sub-pill" if="{{subagents > 0}}">×{{subagents}} 协同</text>
+        <div class="dev-selector-pill" @click="cycleMonitoredDevice">
+          <text class="dev-selector-txt">🖥️ {{selectedDevLabel}} ▾</text>
+        </div>
+        <text class="hero-sub-pill" if="{{heroSubagents > 0}}">×{{heroSubagents}} 协同</text>
+        <text class="hero-cnt-pill" if="{{heroSubagents <= 0}}">{{heroActiveCount}} 活跃</text>
       </div>
-      <text class="hero-badge {{heroTextClass}}">{{petBadge}}</text>
-      <text class="hero-sub">{{petSub}}</text>
+      <div class="hero-body" @click="openActiveSessions">
+        <text class="hero-badge {{heroTextClass}}">{{petBadge}}</text>
+        <text class="hero-sub">{{petSub}}</text>
+      </div>
     </div>
 
-    <!-- Compact Gemini & Claude 5h / Weekly Quota Card -->
+    <!-- Prominent Gemini & Claude 5h / Weekly Quota Progress Bars -->
     <div class="quota-card">
       <!-- Gemini Row -->
       <div class="quota-block">
@@ -71,11 +81,11 @@
       </div>
       <div class="grid-row grid-row-bottom">
         <div class="tile tile-active" @click="openActiveSessions">
-          <text class="tile-title txt-emerald">💬 活跃会话 ({{activeCount}})</text>
-          <text class="tile-hint txt-muted">跨端实时操控</text>
+          <text class="tile-title txt-emerald">💬 会话列表 ({{heroActiveCount}})</text>
+          <text class="tile-hint txt-muted">{{selectedDevIndex === 0 ? '跨端实时操控' : selectedDevLabel}}</text>
         </div>
         <div class="tile tile-archived" @click="openArchivedSessions">
-          <text class="tile-title txt-amber">📦 已归档 ({{archivedCount}})</text>
+          <text class="tile-title txt-amber">📦 已归档 ({{heroArchivedCount}})</text>
           <text class="tile-hint txt-muted">历史恢复/清理</text>
         </div>
       </div>
@@ -85,9 +95,18 @@
 
 <script>
 import router from '@system.router'
-import { getBridge, resolvePetVisual } from '../../common/bridge'
+import storage from '@system.storage'
+import battery from '@system.battery'
+import { getBridge, resolvePetVisual, formatDeviceLabel } from '../../common/bridge'
 
 const BAR_MAX_PX = 136
+const KEEP_ON_STORAGE_KEY = 'kemiholo_watchface_keep_on_v1'
+const SELECTED_DEV_STORAGE_KEY = 'kemiholo_watchface_dev_v1'
+const WEEK_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+
+function pad2(n) {
+  return n < 10 ? `0${n}` : `${n}`
+}
 
 function quotaFillClass(pct, defaultClass) {
   if (pct <= 15) return 'fill-rose'
@@ -95,14 +114,43 @@ function quotaFillClass(pct, defaultClass) {
   return defaultClass
 }
 
+function statePriority(rawSt, sub) {
+  const s = String(rawSt || 'idle').toLowerCase()
+  const n = Number(sub) || 0
+  if (s === 'error') return 70
+  if (s === 'waiting_input' || s === 'waiting') return 60
+  if (s === 'subagents' || s === 'multi_agent' || n > 0) return 50
+  if (s === 'coding' || s === 'executing' || s === 'output' || s === 'running' || s === 'working') return 40
+  if (s === 'thinking') return 30
+  if (s === 'celebrate' || s === 'done') return 20
+  return 10
+}
+
+function normalizeStateForVisual(rawSt, sub) {
+  const s = String(rawSt || 'idle').toLowerCase()
+  const n = Number(sub) || 0
+  if (n > 0 && s !== 'error' && s !== 'waiting_input' && s !== 'waiting') return 'subagents'
+  if (s === 'working') return 'coding'
+  return s
+}
+
 export default {
   private: {
+    clockHm: '00:00',
+    dateWeekText: '01/01 周一',
+    batteryText: '',
+    keepScreenOn: false,
     bleOnline: false,
-    bleText: '🟡 等待手机网关',
-    onlineCountText: '0端在线',
+    bleShortText: '🟡 待连',
+    deviceOptions: ['全部聚合'],
+    selectedDevIndex: 0,
+    selectedDevLabel: '全部聚合',
+    savedDevName: '',
     petBadge: '✨ 待机中',
     petSub: '全端就绪 · 轻触即刻派单',
-    subagents: 0,
+    heroSubagents: 0,
+    heroActiveCount: 0,
+    heroArchivedCount: 0,
     heroCardClass: 'hero-cyan',
     heroTextClass: 'txt-cyan',
     geminiH5: 100,
@@ -117,12 +165,16 @@ export default {
     claudeWPx: BAR_MAX_PX,
     claudeH5Class: 'fill-violet',
     claudeWClass: 'fill-violet',
-    activeCount: 0,
-    archivedCount: 0,
+    clockTimer: null,
+    batteryTick: 0,
     unsub: null
   },
 
   onInit() {
+    this.updateClockNow()
+    this.refreshBattery()
+    this.restoreWatchPrefs()
+
     const bridge = getBridge(this)
     bridge.init()
     this.unsub = bridge.subscribe(st => {
@@ -131,30 +183,246 @@ export default {
   },
 
   onShow() {
+    this.updateClockNow()
+    this.refreshBattery()
+    this.startClockLoop()
+
     const bridge = getBridge(this)
+    bridge.setKeepScreenOn(this.keepScreenOn)
     this.syncState(bridge.state)
     bridge.requestSnapshot(true)
   },
 
+  onHide() {
+    this.stopClockLoop()
+  },
+
   onDestroy() {
+    this.stopClockLoop()
     if (typeof this.unsub === 'function') {
       this.unsub()
       this.unsub = null
     }
   },
 
+  startClockLoop() {
+    this.stopClockLoop()
+    this.clockTimer = setInterval(() => {
+      this.updateClockNow()
+      this.batteryTick = (this.batteryTick + 1) % 30
+      if (this.batteryTick === 0) {
+        this.refreshBattery()
+      }
+    }, 1000)
+  },
+
+  stopClockLoop() {
+    if (this.clockTimer) {
+      clearInterval(this.clockTimer)
+      this.clockTimer = null
+    }
+  },
+
+  updateClockNow() {
+    const now = new Date()
+    this.clockHm = `${pad2(now.getHours())}:${pad2(now.getMinutes())}`
+    const mm = pad2(now.getMonth() + 1)
+    const dd = pad2(now.getDate())
+    const wk = WEEK_NAMES[now.getDay()] || ''
+    this.dateWeekText = `${mm}/${dd} ${wk}`
+  },
+
+  refreshBattery() {
+    try {
+      if (battery && typeof battery.getStatus === 'function') {
+        const self = this
+        battery.getStatus({
+          success(data) {
+            if (data && data.level !== undefined) {
+              const raw = Number(data.level)
+              if (!isNaN(raw)) {
+                const pct = raw <= 1 ? Math.round(raw * 100) : Math.round(raw)
+                const icon = data.charging ? '⚡' : '🔋'
+                self.batteryText = ` · ${icon}${pct}%`
+              }
+            }
+          }
+        })
+      }
+    } catch (e) {
+      // ignore if unsupported in preview
+    }
+  },
+
+  restoreWatchPrefs() {
+    const self = this
+    try {
+      storage.get({
+        key: KEEP_ON_STORAGE_KEY,
+        success(val) {
+          self.keepScreenOn = val === '1' || val === 'true'
+          getBridge(self).setKeepScreenOn(self.keepScreenOn)
+        }
+      })
+      storage.get({
+        key: SELECTED_DEV_STORAGE_KEY,
+        success(val) {
+          if (val && typeof val === 'string') {
+            self.savedDevName = val.trim()
+            self.syncState(getBridge(self).state)
+          }
+        }
+      })
+    } catch (e) {
+      // ignore
+    }
+  },
+
+  toggleKeepScreenOn() {
+    const bridge = getBridge(this)
+    this.keepScreenOn = !this.keepScreenOn
+    bridge.setKeepScreenOn(this.keepScreenOn)
+    bridge.hapticTap('short')
+    try {
+      storage.set({
+        key: KEEP_ON_STORAGE_KEY,
+        value: this.keepScreenOn ? '1' : '0'
+      })
+    } catch (e) {
+      // ignore
+    }
+    bridge.toast(this.keepScreenOn ? '👁️ 已开启腕上表盘常亮监控' : '🌙 已恢复抬腕自动息屏')
+  },
+
+  cycleMonitoredDevice() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    if (!Array.isArray(this.deviceOptions) || this.deviceOptions.length <= 1) {
+      bridge.toast('当前仅全部聚合视图（连接多设备后可切换单机）')
+      return
+    }
+    this.selectedDevIndex = (this.selectedDevIndex + 1) % this.deviceOptions.length
+    this.selectedDevLabel = this.deviceOptions[this.selectedDevIndex] || '全部聚合'
+    this.savedDevName = this.selectedDevIndex === 0 ? '' : this.selectedDevLabel
+    try {
+      storage.set({
+        key: SELECTED_DEV_STORAGE_KEY,
+        value: this.savedDevName
+      })
+    } catch (e) {
+      // ignore
+    }
+    this.syncState(bridge.state)
+  },
+
   syncState(st) {
     const connected = !!(st.bleConnected && (st.online || st.hubConnected || st.lastSyncTs > 0))
     this.bleOnline = connected
-    this.bleText = connected ? '🟢 手机已联机' : '🟡 等待手机网关'
-    this.onlineCountText = `${Number(st.onlineDevicesCount) || 0}端在线`
-    this.subagents = Number(st.subagents) || 0
+    const devCnt = Number(st.onlineDevicesCount) || 0
+    this.bleShortText = connected ? `🟢 ${devCnt}端` : '🟡 待连'
 
-    const vis = resolvePetVisual(st.petState, this.subagents)
-    this.petBadge = vis.badge
-    this.petSub = vis.sub
-    this.heroCardClass = `hero-${vis.tone}`
-    this.heroTextClass = `txt-${vis.tone}`
+    const activeList = Array.isArray(st.active) ? st.active : []
+    const archivedList = Array.isArray(st.archived) ? st.archived : []
+
+    // Build dynamic monitored device list
+    const seen = { '全部聚合': true }
+    const opts = ['全部聚合']
+    const devArr = Array.isArray(st.devices) ? st.devices : []
+    for (let i = 0; i < devArr.length; i++) {
+      const nm = formatDeviceLabel(typeof devArr[i] === 'string' ? devArr[i] : devArr[i] && devArr[i].name)
+      if (nm && !seen[nm.toLowerCase()]) {
+        seen[nm.toLowerCase()] = true
+        opts.push(nm)
+      }
+    }
+    const combined = activeList.concat(archivedList)
+    for (let i = 0; i < combined.length; i++) {
+      const nm = formatDeviceLabel(combined[i] && combined[i].dev)
+      if (nm && !seen[nm.toLowerCase()]) {
+        seen[nm.toLowerCase()] = true
+        opts.push(nm)
+      }
+    }
+    this.deviceOptions = opts
+
+    if (this.savedDevName) {
+      let matchedIdx = -1
+      const target = this.savedDevName.toLowerCase()
+      for (let i = 1; i < opts.length; i++) {
+        if (opts[i].toLowerCase() === target) {
+          matchedIdx = i
+          break
+        }
+      }
+      if (matchedIdx > 0) {
+        this.selectedDevIndex = matchedIdx
+      }
+    }
+    if (this.selectedDevIndex >= opts.length) {
+      this.selectedDevIndex = 0
+    }
+    this.selectedDevLabel = opts[this.selectedDevIndex] || '全部聚合'
+
+    // Per-device or global aggregated status calculation
+    if (this.selectedDevIndex === 0) {
+      const totalSubs = Number(st.subagents) || 0
+      this.heroSubagents = totalSubs
+      this.heroActiveCount = typeof st.activeCount === 'number' ? Math.max(st.activeCount, activeList.length) : activeList.length
+      this.heroArchivedCount = typeof st.archivedCount === 'number' ? Math.max(st.archivedCount, archivedList.length) : archivedList.length
+
+      const vis = resolvePetVisual(st.petState, totalSubs)
+      this.petBadge = vis.badge
+      const topItem = activeList.length > 0 ? activeList[0] : null
+      if (topItem && topItem.title) {
+        const dLbl = formatDeviceLabel(topItem.dev)
+        this.petSub = `[${dLbl}] ${topItem.title}`
+      } else {
+        this.petSub = vis.sub
+      }
+      this.heroCardClass = `hero-${vis.tone}`
+      this.heroTextClass = `txt-${vis.tone}`
+    } else {
+      const wantedKey = this.selectedDevLabel.toLowerCase()
+      const devActive = []
+      let devSubs = 0
+      let bestItem = null
+      let bestPrio = -1
+      for (let i = 0; i < activeList.length; i++) {
+        const it = activeList[i] || {}
+        if (formatDeviceLabel(it.dev).toLowerCase() !== wantedKey) continue
+        devActive.push(it)
+        const sLow = String(it.st || 'idle').toLowerCase()
+        const subN = Number(it.sub) || 0
+        if (subN > 0 && sLow !== 'idle' && sLow !== 'celebrate' && sLow !== 'done') {
+          devSubs += subN
+        }
+        const pr = statePriority(sLow, subN)
+        if (pr > bestPrio) {
+          bestPrio = pr
+          bestItem = it
+        }
+      }
+      let devArchivedCnt = 0
+      for (let i = 0; i < archivedList.length; i++) {
+        const it = archivedList[i] || {}
+        if (formatDeviceLabel(it.dev).toLowerCase() === wantedKey) {
+          devArchivedCnt++
+        }
+      }
+
+      this.heroSubagents = devSubs
+      this.heroActiveCount = devActive.length
+      this.heroArchivedCount = devArchivedCnt
+
+      const effState = bestItem ? normalizeStateForVisual(bestItem.st, devSubs) : 'idle'
+      const vis = resolvePetVisual(effState, devSubs)
+      this.petBadge = vis.badge
+      this.petSub = bestItem && bestItem.title
+        ? bestItem.title
+        : `「${this.selectedDevLabel}」当前空闲待命`
+      this.heroCardClass = `hero-${vis.tone}`
+      this.heroTextClass = `txt-${vis.tone}`
+    }
 
     const qList = Array.isArray(st.quotas) ? st.quotas : []
     const g = qList[0] || { h5: 100, w: 100 }
@@ -173,20 +441,17 @@ export default {
     this.claudeWPx = Math.max(6, Math.round((this.claudeW / 100) * BAR_MAX_PX))
     this.claudeH5Class = quotaFillClass(this.claudeH5, 'fill-violet')
     this.claudeWClass = quotaFillClass(this.claudeW, 'fill-violet')
-
-    const actLen = Array.isArray(st.active) ? st.active.length : 0
-    const archLen = Array.isArray(st.archived) ? st.archived.length : 0
-    this.activeCount = typeof st.activeCount === 'number' ? Math.max(st.activeCount, actLen) : actLen
-    this.archivedCount = typeof st.archivedCount === 'number' ? Math.max(st.archivedCount, archLen) : archLen
   },
 
   onRefresh() {
     const bridge = getBridge(this)
     bridge.hapticTap('short')
+    this.updateClockNow()
+    this.refreshBattery()
     bridge.ping()
     const ok = bridge.requestSnapshot(true)
     if (ok) {
-      bridge.toast('↻ 正在刷新全息快照…')
+      bridge.toast('↻ 正在刷新全息表盘…')
     }
   },
 
@@ -217,7 +482,10 @@ export default {
     bridge.hapticTap('short')
     router.push({
       uri: 'pages/sessions',
-      params: { tab: 'active' }
+      params: {
+        tab: 'active',
+        device: this.selectedDevIndex === 0 ? '' : this.selectedDevLabel
+      }
     })
   },
 
@@ -226,7 +494,10 @@ export default {
     bridge.hapticTap('short')
     router.push({
       uri: 'pages/sessions',
-      params: { tab: 'archived' }
+      params: {
+        tab: 'archived',
+        device: this.selectedDevIndex === 0 ? '' : this.selectedDevLabel
+      }
     })
   }
 }
@@ -237,77 +508,111 @@ export default {
   width: 336px;
   height: 480px;
   background-color: #000000;
-  padding-top: 12px;
-  padding-bottom: 14px;
+  padding-top: 8px;
+  padding-bottom: 10px;
   padding-left: 12px;
   padding-right: 12px;
   flex-direction: column;
   justify-content: space-between;
 }
 
-.top-pill {
+.watch-header {
   width: 312px;
-  height: 40px;
+  height: 62px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.clock-col {
+  width: 184px;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.clock-hm {
+  font-size: 38px;
+  font-weight: bold;
+  color: #f8fafc;
+  lines: 1;
+}
+
+.clock-meta {
+  font-size: 15px;
+  color: #94a3b8;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.header-right-col {
+  width: 122px;
+  height: 60px;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: flex-end;
+}
+
+.aod-pill {
+  width: 120px;
+  height: 28px;
+  border-radius: 14px;
+  justify-content: center;
+  align-items: center;
+  border-width: 1px;
+  border-style: solid;
+}
+
+.aod-on {
+  background-color: #082f49;
+  border-color: #38bdf8;
+}
+
+.aod-off {
+  background-color: #0c1322;
+  border-color: #1e293b;
+}
+
+.aod-txt {
+  font-size: 15px;
+  font-weight: bold;
+  lines: 1;
+}
+
+.ble-mini-pill {
+  width: 120px;
+  height: 28px;
+  border-radius: 14px;
   background-color: #0c1322;
   border-width: 1px;
   border-style: solid;
   border-color: #1e293b;
-  border-radius: 20px;
-  padding-left: 12px;
-  padding-right: 6px;
+  padding-left: 10px;
+  padding-right: 10px;
   flex-direction: row;
-  align-items: center;
   justify-content: space-between;
-}
-
-.ble-row {
-  flex-direction: row;
   align-items: center;
 }
 
-.ble-label {
-  font-size: 18px;
+.ble-mini-txt {
+  font-size: 15px;
   font-weight: bold;
   lines: 1;
 }
 
-.sep-dot {
-  font-size: 18px;
-  color: #475569;
-  margin-left: 5px;
-  margin-right: 5px;
-}
-
-.dev-count {
-  font-size: 18px;
-  font-weight: bold;
-  color: #38bdf8;
-  lines: 1;
-}
-
-.refresh-btn {
-  width: 32px;
-  height: 30px;
-  border-radius: 15px;
-  background-color: #162238;
-  justify-content: center;
-  align-items: center;
-}
-
-.refresh-icon {
-  font-size: 20px;
+.ble-refresh-txt {
+  font-size: 17px;
   font-weight: bold;
   color: #7dd3fc;
 }
 
 .hero-card {
   width: 312px;
-  height: 108px;
+  height: 118px;
   border-radius: 20px;
-  padding-top: 10px;
-  padding-bottom: 10px;
-  padding-left: 14px;
-  padding-right: 14px;
+  padding-top: 8px;
+  padding-bottom: 9px;
+  padding-left: 12px;
+  padding-right: 12px;
   flex-direction: column;
   justify-content: space-between;
   border-width: 2px;
@@ -350,20 +655,35 @@ export default {
 }
 
 .hero-top-row {
-  width: 280px;
+  width: 284px;
+  height: 28px;
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
 }
 
-.hero-kicker {
-  font-size: 16px;
-  color: #94a3b8;
+.dev-selector-pill {
+  height: 28px;
+  background-color: #0f172a;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #38bdf8;
+  border-radius: 14px;
+  padding-left: 10px;
+  padding-right: 10px;
+  justify-content: center;
+  align-items: center;
+}
+
+.dev-selector-txt {
+  font-size: 15px;
+  font-weight: bold;
+  color: #e0f2fe;
   lines: 1;
 }
 
 .hero-sub-pill {
-  font-size: 16px;
+  font-size: 15px;
   font-weight: bold;
   color: #f0abfc;
   background-color: #3b0764;
@@ -372,32 +692,52 @@ export default {
   padding-top: 2px;
   padding-bottom: 2px;
   border-radius: 10px;
+  lines: 1;
+}
+
+.hero-cnt-pill {
+  font-size: 15px;
+  font-weight: bold;
+  color: #7dd3fc;
+  background-color: #0c253d;
+  padding-left: 8px;
+  padding-right: 8px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  border-radius: 10px;
+  lines: 1;
+}
+
+.hero-body {
+  width: 284px;
+  flex-direction: column;
 }
 
 .hero-badge {
-  font-size: 30px;
+  font-size: 28px;
   font-weight: bold;
   lines: 1;
   text-overflow: ellipsis;
 }
 
 .hero-sub {
-  font-size: 18px;
+  font-size: 16px;
   color: #cbd5e1;
+  margin-top: 2px;
   lines: 1;
   text-overflow: ellipsis;
 }
 
 .quota-card {
   width: 312px;
-  height: 116px;
+  height: 110px;
   background-color: #0b1220;
   border-width: 1px;
   border-style: solid;
   border-color: #1e293b;
   border-radius: 18px;
-  padding-top: 10px;
-  padding-bottom: 10px;
+  padding-top: 9px;
+  padding-bottom: 9px;
   padding-left: 14px;
   padding-right: 14px;
   flex-direction: column;
@@ -410,7 +750,7 @@ export default {
 }
 
 .quota-block-bottom {
-  margin-top: 6px;
+  margin-top: 5px;
 }
 
 .quota-head {
@@ -418,16 +758,16 @@ export default {
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 6px;
+  margin-bottom: 5px;
 }
 
 .quota-name {
-  font-size: 19px;
+  font-size: 18px;
   font-weight: bold;
 }
 
 .quota-nums {
-  font-size: 18px;
+  font-size: 17px;
   color: #cbd5e1;
 }
 
@@ -440,7 +780,7 @@ export default {
 
 .bar-track {
   width: 136px;
-  height: 10px;
+  height: 9px;
   background-color: #1e293b;
   border-radius: 5px;
   flex-direction: row;
@@ -452,7 +792,7 @@ export default {
 }
 
 .bar-fill {
-  height: 10px;
+  height: 9px;
   border-radius: 5px;
 }
 
@@ -474,14 +814,14 @@ export default {
 
 .grid-wrap {
   width: 312px;
-  height: 158px;
+  height: 142px;
   flex-direction: column;
   justify-content: space-between;
 }
 
 .grid-row {
   width: 312px;
-  height: 75px;
+  height: 67px;
   flex-direction: row;
   justify-content: space-between;
 }
@@ -492,12 +832,12 @@ export default {
 
 .tile {
   width: 152px;
-  height: 75px;
-  border-radius: 18px;
-  padding-top: 10px;
-  padding-bottom: 10px;
-  padding-left: 10px;
-  padding-right: 10px;
+  height: 67px;
+  border-radius: 17px;
+  padding-top: 8px;
+  padding-bottom: 8px;
+  padding-left: 8px;
+  padding-right: 8px;
   flex-direction: column;
   justify-content: center;
   align-items: center;
@@ -526,16 +866,17 @@ export default {
 }
 
 .tile-title {
-  font-size: 20px;
+  font-size: 19px;
   font-weight: bold;
   lines: 1;
   text-overflow: ellipsis;
 }
 
 .tile-hint {
-  font-size: 16px;
-  margin-top: 4px;
+  font-size: 15px;
+  margin-top: 2px;
   lines: 1;
+  text-overflow: ellipsis;
 }
 
 .txt-white {
@@ -556,6 +897,10 @@ export default {
 
 .txt-cyan {
   color: #38bdf8;
+}
+
+.txt-cyan-bright {
+  color: #7dd3fc;
 }
 
 .txt-cyan-soft {

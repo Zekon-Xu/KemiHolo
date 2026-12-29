@@ -30,9 +30,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Xiaomi Vela `@system.interconnect` Companion Gateway (`com.kemiholo.companion`)
  *
- * 1. Binds to Xiaomi Mi Fitness `XMS_WEARABLE_SERVICE` (`com.mi.health` / `com.xiaomi.wearable`),
- *    handshakes permissions, and exchanges real-time JSON frames with `KemiHolo-Band9Pro-1.0.0.rpk`.
- * 2. Exposes an isolated localhost-only JSON verification bridge at `127.0.0.1:19549` for ADB E2E tests.
+ * Dual-Transport Architecture (Zero-Root, Zero-AstroBox Required):
+ * 1. Direct Bluetooth Protobuf `THIRDPARTY_APP` (`Command Type 20`) via [XiaomiBandDirectClient] —
+ *    works 100% standalone on any Android phone using saved `MAC` + `AuthKey` without MiWearBridge or AstroBox.
+ * 2. Xiaomi Mi Fitness `XMS_WEARABLE_SERVICE` (`com.mi.health` / `com.xiaomi.wearable`) —
+ *    coexists seamlessly when Mi Fitness holds the Bluetooth link.
+ * 3. Isolated localhost-only JSON verification bridge at `127.0.0.1:19549` for ADB E2E tests.
  */
 class VelaInterconnectGateway(
     private val context: Context,
@@ -45,12 +48,46 @@ class VelaInterconnectGateway(
     private val lastHapticAtByEvent = ConcurrentHashMap<String, Long>()
     private val running = AtomicBoolean(false)
 
+    val directClient = XiaomiBandDirectClient(context.applicationContext)
+
     private var loopbackServer: ServerSocket? = null
     private var xmsServiceBound: Boolean = false
 
     @Volatile
     var lastCommandSummary: String = "等待手环指令"
         private set
+
+    init {
+        directClient.messageListener = object : XiaomiBandDirectClient.InterconnectMessageListener {
+            override fun onDirectSessionReady(deviceName: String, mac: String) {
+                ioExecutor.execute {
+                    val snap = hubClient.fetchBandCompactSnapshotFast(includeArchived = true)
+                    directClient.sendDirectInterconnectJson(snap.toString())
+                }
+            }
+
+            override fun onDirectWearMessage(packageName: String, payloadBytes: ByteArray) {
+                if (packageName.isNotBlank() && packageName != XiaomiBandDirectClient.COMPANION_PKG) {
+                    return
+                }
+                val rawStr = try {
+                    String(payloadBytes, Charsets.UTF_8)
+                } catch (_: Throwable) {
+                    ""
+                }
+                val parsed = parseIncomingBandJson(rawStr) ?: return
+                ioExecutor.execute {
+                    handleBandCommand(parsed) { replyJson ->
+                        directClient.sendDirectInterconnectJson(replyJson.toString())
+                    }
+                }
+            }
+
+            override fun onDirectDisconnected(reason: String) {
+                // Auto-fallback to XMS_WEARABLE_SERVICE if Mi Fitness took over the Bluetooth link
+            }
+        }
+    }
 
     private val serviceListener = object : OnServiceConnectionListener {
         override fun onServiceConnected() {
@@ -81,12 +118,14 @@ class VelaInterconnectGateway(
     fun start() {
         if (!running.compareAndSet(false, true)) return
         bindXiaomiWearableSdk()
+        maybeAutoConnectDirectProtobuf()
         startLocalhostTestBridge()
     }
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
         speechHelper.destroy()
+        directClient.disconnect("gateway_stopped")
         try {
             loopbackServer?.close()
         } catch (_: Throwable) {
@@ -111,22 +150,40 @@ class VelaInterconnectGateway(
         ioExecutor.execute {
             bindXiaomiWearableSdk()
             discoverAndRegisterBandNodes()
+            maybeAutoConnectDirectProtobuf()
+        }
+    }
+
+    private fun maybeAutoConnectDirectProtobuf() {
+        if (!XiaomiAuthKeyFetcher.isDirectInterconnectEnabled(context)) return
+        if (directClient.isAuthenticatedReady) return
+        val mac = XiaomiAuthKeyFetcher.loadSavedMac(context)
+        val key = XiaomiAuthKeyFetcher.loadSavedAuthKey(context)
+        if (mac.isNotBlank() && key.isNotBlank() && XiaomiAuthKeyFetcher.hasBluetoothConnectPermission(context)) {
+            directClient.connectDirectInterconnectAsync(mac, key)
         }
     }
 
     fun getStatusText(): String {
+        val directSummary = directClient.getActiveSummary()
         return when {
+            directSummary != null -> {
+                "🟢 已建立手环直连加密通道: $directSummary (最近: $lastCommandSummary)"
+            }
             connectedBandNodes.isNotEmpty() -> {
                 val names = connectedBandNodes.values.joinToString(", ")
-                "🟢 已连接小米穿戴设备: $names (最近: $lastCommandSummary)"
+                "🟢 已通过小米运动健康连接: $names (最近: $lastCommandSummary)"
             }
-            xmsServiceBound -> "🟡 小米运动健康服务已就绪（请在手环 9 Pro 打开 KemiHolo 快应用）"
-            else -> "⚪ 未检测到小米运动健康后台服务 · 本地调试端口 127.0.0.1:$TEST_BRIDGE_PORT 已就绪"
+            xmsServiceBound -> "🟡 小米运动健康服务已就绪（也可点击「⌚ 手环直装」一键刷入 .rpk 或开启蓝牙直连）"
+            else -> "⚪ 待连接手环 · 点击「⌚ 手环直装」可免 AstroBox 一键取 Key 刷入 .rpk 并开启蓝牙直连"
         }
     }
 
     fun broadcastJsonToBand(payload: JSONObject) {
         val text = payload.toString()
+        if (directClient.isAuthenticatedReady) {
+            directClient.sendDirectInterconnectJson(text)
+        }
         for (nodeId in connectedBandNodes.keys) {
             sendToSingleBandNode(nodeId, text)
         }
@@ -477,6 +534,8 @@ class VelaInterconnectGateway(
                     .put("ok", true)
                     .put("package", context.packageName)
                     .put("xmsBound", xmsServiceBound)
+                    .put("directProtobufReady", directClient.isAuthenticatedReady)
+                    .put("directSummary", directClient.getActiveSummary() ?: JSONObject.NULL)
                     .put("connectedNodes", JSONArray(connectedBandNodes.values.toList()))
                     .put("hubConfigured", prefs.isHubConfigured)
                     .put("statusText", getStatusText())

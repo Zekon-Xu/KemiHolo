@@ -40,6 +40,7 @@ class HoloCompanionService : Service() {
 
     private var monitorScheduler: ScheduledExecutorService? = null
     private val lastSessionStates = ConcurrentHashMap<String, String>()
+    private val lastCelebratedAtByConv = ConcurrentHashMap<String, Long>()
     private val waitingInputStickyUntil = ConcurrentHashMap<String, Long>()
     private val sessionCelebrateEnteredAt = ConcurrentHashMap<String, Long>()
     private val lastAlertAtByEvent = ConcurrentHashMap<String, Long>()
@@ -110,6 +111,7 @@ class HoloCompanionService : Service() {
     private fun pollHubAndDispatchAlerts() {
         if (!prefs.isHubConfigured) {
             lastSessionStates.clear()
+            lastCelebratedAtByConv.clear()
             waitingInputStickyUntil.clear()
             sessionCelebrateEnteredAt.clear()
             snapshotCelebrateEnteredAt = 0L
@@ -130,9 +132,14 @@ class HoloCompanionService : Service() {
             if (id.isBlank()) continue
             val title = s.optString("title", "AGY 会话")
             val dev = s.optString("dev", "终端")
-            summedSubagents += s.optInt("sub", 0).coerceAtLeast(0)
+            val subCount = s.optInt("sub", 0).coerceAtLeast(0)
+            summedSubagents += subCount
 
             var curState = s.optString("st", "idle")
+            if (subCount > 0 && (curState == "idle" || curState == "celebrate")) {
+                curState = "subagents"
+                s.put("st", "subagents")
+            }
 
             // 1. Keep waiting_input sticky for 2.8s against parallel update_focus thinking/working flickers
             val stickyUntil = waitingInputStickyUntil[id] ?: 0L
@@ -147,7 +154,13 @@ class HoloCompanionService : Service() {
                 waitingInputStickyUntil.remove(id)
             }
 
+            // Clear per-conversation celebrate dedup latch once session actively works again
+            if (curState in WORKING_STATES || curState == "waiting_input") {
+                lastCelebratedAtByConv.remove(id)
+            }
+
             // 2. Auto-expire celebrate -> idle after 5.5s even while backgrounded / screen off
+            val isVerifiedCelebrate = curState == "celebrate" && subCount <= 0
             if (curState == "celebrate") {
                 val entered = sessionCelebrateEnteredAt.getOrPut(id) { nowMs }
                 if (nowMs - entered >= CELEBRATE_AUTO_IDLE_MS) {
@@ -161,10 +174,15 @@ class HoloCompanionService : Service() {
             val prevState = lastSessionStates.put(id, curState)
 
             if (initializedBaseline && prevState != null && prevState != curState) {
-                val wasWorking = prevState in WORKING_STATES
                 when {
-                    curState == "celebrate" || (wasWorking && curState == "idle") -> {
-                        if (tryAcquireAlertCooldown("celebrate", nowMs)) {
+                    // Strictly fire ONLY on verified Main-Session celebrate with 0 active subagents
+                    // (NEVER on passive hook-TTL timeout from working/subagents -> idle!)
+                    isVerifiedCelebrate && curState == "celebrate" -> {
+                        val prevConvCelebAt = lastCelebratedAtByConv[id] ?: 0L
+                        val notDuplicateConv = prevConvCelebAt == 0L ||
+                            (nowMs - prevConvCelebAt >= CONV_CELEBRATE_DEDUP_MS)
+                        if (notDuplicateConv && tryAcquireAlertCooldown("celebrate", nowMs)) {
+                            lastCelebratedAtByConv[id] = nowMs
                             fireSessionNotification(
                                 event = "celebrate",
                                 heading = "🎉 AGY 任务已完成",
@@ -310,6 +328,7 @@ class HoloCompanionService : Service() {
         private const val ALERT_CHANNEL_ID = "kemiholo_session_alerts"
         private const val ONGOING_NOTIF_ID = 19541
         private const val ALERT_COOLDOWN_MS = 5200L
+        private const val CONV_CELEBRATE_DEDUP_MS = 18000L
         private const val WAITING_INPUT_STICKY_MS = 2800L
         private const val CELEBRATE_AUTO_IDLE_MS = 5500L
         const val ACTION_REFRESH_GATEWAY = "com.kemiholo.companion.ACTION_REFRESH_GATEWAY"

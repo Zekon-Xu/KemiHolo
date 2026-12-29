@@ -376,7 +376,7 @@ function formatActivityParts(hookInfo) {
     hookInfo.state === 'waiting_input' || hookInfo.state === 'error'
       ? HOOK_TTL_MS
       : hookInfo.state === 'celebrate'
-        ? 45_000
+        ? 10_000
         : 120_000;
   if (Date.now() - (hookInfo.updatedAt || 0) > ttl) return null;
   const tool = hookInfo.toolName ? ` ${hookInfo.toolName}` : '';
@@ -1345,12 +1345,13 @@ async function getLocalSessions() {
         const isMainRunning = conv.state?.runState === 'RUN_STATE_RUNNING';
         if (activeSubCount > 0) {
           attached.subagentCount = activeSubCount;
-          // Subagent handoff: ONLY switch session badge to `subagents` when Main Session turn has parked (not actively thinking/working/waiting_input/error)
+          // Whenever activeSubCount > 0, never report session state as idle or celebrate regardless of hook TTL!
+          const curLiveSt = attached.liveActivity?.state;
           if (
-            !isMainRunning &&
-            (!attached.liveActivity ||
-              (attached.liveActivity.state !== 'waiting_input' &&
-                attached.liveActivity.state !== 'error'))
+            !curLiveSt ||
+            curLiveSt === 'idle' ||
+            curLiveSt === 'celebrate' ||
+            (!isMainRunning && curLiveSt !== 'waiting_input' && curLiveSt !== 'error')
           ) {
             const badge = `🐝 ${activeSubCount} 个子代理协作`;
             attached.hookState = 'subagents';
@@ -2128,15 +2129,17 @@ async function handleApi(req, res, urlObj) {
       typeof body.subagentCount === 'number' ? body.subagentCount : undefined;
     let effectiveMsg = body.message ? String(body.message) : null;
     if (actorRole === 'main' && state === 'celebrate') {
+      const liveSubs = convId ? await countRunningChildSubagents(convId) : 0;
       const recentDelTs = convId ? mainTurnDelegatedMap.get(convId) || 0 : 0;
       const handedOff =
+        liveSubs > 0 ||
         body.handoffToSubagents === true ||
         (recentDelTs > 0 && Date.now() - recentDelTs <= 120_000) ||
         (typeof effectiveSubCount === 'number' && effectiveSubCount > 0);
       if (convId) mainTurnDelegatedMap.delete(convId);
       if (handedOff) {
         state = 'subagents';
-        effectiveSubCount = Math.max(1, effectiveSubCount || 1);
+        effectiveSubCount = Math.max(1, liveSubs, effectiveSubCount || 1);
         effectiveMsg = '主会话已完成交接，子智能体继续执行中…';
       }
     }

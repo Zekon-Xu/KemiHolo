@@ -44,6 +44,12 @@ class HoloPrefsStore(context: Context) {
             prefs.edit().putBoolean(KEY_SHOWN_FIRST_SETUP, value).apply()
         }
 
+    var mobileKeepScreenOnClock: Boolean
+        get() = prefs.getBoolean(KEY_MOBILE_KEEP_SCREEN_ON_CLOCK, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_MOBILE_KEEP_SCREEN_ON_CLOCK, value).apply()
+        }
+
     val isHubConfigured: Boolean
         get() = !standaloneOfflineMode && hubUrl.isNotBlank()
 
@@ -90,6 +96,7 @@ class HoloPrefsStore(context: Context) {
         private const val KEY_TV_AUTO_SEND_VOICE = "tv_auto_send_voice"
         private const val KEY_NOTIFICATIONS_ENABLED = "notifications_enabled"
         private const val KEY_SHOWN_FIRST_SETUP = "shown_first_setup"
+        private const val KEY_MOBILE_KEEP_SCREEN_ON_CLOCK = "mobile_keep_screen_on_clock"
         private const val KEY_CERT_PREFIX = "tofu_cert_sha256_"
 
         fun normalizeHubUrl(input: String): String {

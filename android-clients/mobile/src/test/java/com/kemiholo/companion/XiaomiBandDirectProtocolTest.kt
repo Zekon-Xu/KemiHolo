@@ -1,0 +1,338 @@
+package com.kemiholo.companion
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+class XiaomiBandDirectProtocolTest {
+
+    @Test
+    fun testAuthKeyAndMacNormalization() {
+        val raw = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        assertEquals(raw, XiaomiWearProtoCodec.normalizeAuthKeyHex(raw))
+        assertEquals(raw, XiaomiWearProtoCodec.normalizeAuthKeyHex("  0xA1B2C3D4E5F60718293A4B5C6D7E8F90  "))
+        assertEquals(
+            raw,
+            XiaomiWearProtoCodec.normalizeAuthKeyHex("""{"detail":{"encrypt_key":"$raw","mac":"AA:BB:CC:11:22:33"}}""")
+        )
+        assertNull(XiaomiWearProtoCodec.normalizeAuthKeyHex("12345"))
+        assertNull(XiaomiWearProtoCodec.normalizeAuthKeyHex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"))
+
+        assertEquals(
+            "AA:BB:CC:11:22:33",
+            XiaomiWearProtoCodec.normalizeBluetoothMac("aa-bb-cc-11-22-33")
+        )
+        val snippet = XiaomiAuthKeyFetcher.parseArbitraryCredentialSnippet(
+            "mac=aa:bb:cc:dd:ee:ff authKey=0x00112233445566778899aabbccddeeff"
+        )
+        assertEquals("00112233445566778899aabbccddeeff", snippet.authKey)
+        assertEquals("AA:BB:CC:DD:EE:FF", snippet.mac)
+    }
+
+    @Test
+    fun testCrc16ArcMatchesGadgetbridgeReferenceBitForBit() {
+        val samples = listOf(
+            ByteArray(0),
+            "miwear-auth".toByteArray(Charsets.UTF_8),
+            XiaomiWearProtoCodec.buildL1SessionConfigPayload(XiaomiWearProtoCodec.L1_CMD_START_REQ),
+            ByteArray(513) { (it * 37 + 13).toByte() }
+        )
+        for (sample in samples) {
+            val expectedRef = gadgetbridgeReferenceCrc16(sample)
+            val actual = XiaomiWearProtoCodec.crc16Arc(sample)
+            assertEquals("CRC16 mismatch for len=${sample.size}", expectedRef, actual)
+        }
+    }
+
+    @Test
+    fun testAuthHandshakeDerivationAndAes128CcmRoundTrip() {
+        val authKeyHex = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+        val secretKey = XiaomiWearProtoCodec.parseAuthKeyBytes(authKeyHex)
+        val appRandom = ByteArray(16) { (it + 1).toByte() }
+        val watchRandom = ByteArray(16) { (0xA0 + it).toByte() }
+
+        // Simulate Band 9 Pro side KDF & DeviceVerify HMAC
+        val okm = XiaomiWearProtoCodec.kdfMiwear(secretKey, appRandom, watchRandom)
+        assertEquals(64, okm.size)
+        val watchDecKey = okm.copyOfRange(0, 16)
+        val watchEncKey = okm.copyOfRange(16, 32)
+        val watchEncNonce = okm.copyOfRange(36, 40)
+
+        val watchSign = XiaomiWearProtoCodec.hmacSha256(watchDecKey, watchRandom, appRandom)
+
+        // Verify Step 1 packet encoding/decoding
+        val step1Bytes = XiaomiWearProtoCodec.buildAuthStep1Packet(appRandom)
+        val step1Decoded = XiaomiWearProtoCodec.decodeWearPacket(step1Bytes)
+        assertEquals(XiaomiWearProtoCodec.TYPE_ACCOUNT, step1Decoded.type)
+        assertEquals(XiaomiWearProtoCodec.ACCOUNT_AUTH_VERIFY, step1Decoded.id)
+
+        // Verify Phone key derivation & HMAC verification
+        val keys = XiaomiWearProtoCodec.deriveAndVerifySessionKeys(
+            authKeyHex = authKeyHex,
+            appRandom16 = appRandom,
+            watchRandom16 = watchRandom,
+            watchSign32 = watchSign
+        )
+        assertArrayEquals(watchDecKey, keys.decKey)
+        assertArrayEquals(watchEncKey, keys.encKey)
+        assertArrayEquals(watchEncNonce, keys.encNonce)
+
+        // Tampered key must throw SecurityException
+        var rejectedWrongKey = false
+        try {
+            XiaomiWearProtoCodec.deriveAndVerifySessionKeys(
+                authKeyHex = "ffffffffffffffffffffffffffffffff",
+                appRandom16 = appRandom,
+                watchRandom16 = watchRandom,
+                watchSign32 = watchSign
+            )
+        } catch (_: SecurityException) {
+            rejectedWrongKey = true
+        }
+        assertTrue("Expected SecurityException on wrong AuthKey", rejectedWrongKey)
+
+        // Verify Step 2 Confirm packet & AES-128-CCM (32-bit tag) CompanionDevice encryption/decryption
+        val step2Bytes = XiaomiWearProtoCodec.buildAuthStep2ConfirmPacket(
+            keys = keys,
+            appRandom16 = appRandom,
+            watchRandom16 = watchRandom,
+            phoneName = "KemiHolo-Phone",
+            region = "CN"
+        )
+        val step2Decoded = XiaomiWearProtoCodec.decodeWearPacket(step2Bytes)
+        assertEquals(XiaomiWearProtoCodec.TYPE_ACCOUNT, step2Decoded.type)
+        assertEquals(XiaomiWearProtoCodec.ACCOUNT_AUTH_CONFIRM, step2Decoded.id)
+
+        val nonce12 = ByteArray(12).also { System.arraycopy(keys.encNonce, 0, it, 0, 4) }
+        val sampleCompanion = "KemiHolo-CompanionDevice-Payload-Test".toByteArray(Charsets.UTF_8)
+        val ccmCiphertext = XiaomiWearProtoCodec.aes128CcmEncrypt(keys.encKey, nonce12, sampleCompanion)
+        assertEquals(sampleCompanion.size + 4, ccmCiphertext.size)
+        val ccmDecrypted = XiaomiWearProtoCodec.aes128CcmDecrypt(keys.encKey, nonce12, ccmCiphertext, verifyTag = true)
+        assertArrayEquals(sampleCompanion, ccmDecrypted)
+    }
+
+    @Test
+    fun testRealBundledRpkMassChunkingAndL1L2Framing() {
+        val rpkFile = locateReleaseRpkFile()
+        assertTrue("Release RPK must exist at ${rpkFile.absolutePath}", rpkFile.isFile)
+        val rpkBytes = rpkFile.readBytes()
+        assertTrue("Expected RPK ~50-60KB, got ${rpkBytes.size}", rpkBytes.size in 40_000..95_000)
+
+        val meta = XiaomiWearProtoCodec.parseRpkPackage(rpkBytes)
+        assertEquals("com.kemiholo.companion", meta.packageName)
+        assertEquals("KemiHolo 腕上中枢", meta.appName)
+        assertEquals("1.0.0", meta.versionName)
+        assertEquals(16, meta.md5.size)
+
+        // Chunk using realistic Band 9 Pro SPP V2 slice length (2048 bytes -> 2042-byte fragments)
+        val chunks = XiaomiWearProtoCodec.buildMassChunks(
+            fileBytes = rpkBytes,
+            expectedSliceLength = 2048,
+            resumeOffset = 0,
+            sppV2 = true
+        )
+        assertTrue("Expected >25 chunks for ~55KB RPK", chunks.size in 25..40)
+
+        // Wrap every MASS chunk into L2(channel=MASS) + L1(DATA) stream and decode back
+        val wireStream = ByteArrayOutputStream()
+        for ((idx, chunk) in chunks.withIndex()) {
+            val l2 = XiaomiWearProtoCodec.encodeL2Packet(
+                channel = XiaomiWearProtoCodec.L2_CHANNEL_MASS,
+                payload = chunk,
+                encKey16 = null
+            )
+            val l1 = XiaomiWearProtoCodec.encodeL1Frame(
+                pktType = XiaomiWearProtoCodec.L1_TYPE_DATA,
+                seq = idx and 0xFF,
+                payload = l2
+            )
+            wireStream.write(l1)
+        }
+
+        var remainingStream = wireStream.toByteArray()
+        val reassembledEnvelope = ByteArrayOutputStream()
+        var expectedPart = 1
+        while (remainingStream.isNotEmpty()) {
+            val parsed = XiaomiWearProtoCodec.parseL1FrameFromStream(remainingStream)
+            assertTrue(parsed is XiaomiWearProtoCodec.L1StreamParseResult.Complete)
+            val complete = parsed as XiaomiWearProtoCodec.L1StreamParseResult.Complete
+            remainingStream = remainingStream.copyOfRange(complete.consumedBytes, remainingStream.size)
+
+            val (ch, l2Body) = XiaomiWearProtoCodec.decodeL2Packet(complete.frame.payload, null)
+            assertEquals(XiaomiWearProtoCodec.L2_CHANNEL_MASS, ch)
+
+            val bb = ByteBuffer.wrap(l2Body).order(ByteOrder.LITTLE_ENDIAN)
+            val totalParts = bb.short.toInt() and 0xFFFF
+            val curPart = bb.short.toInt() and 0xFFFF
+            assertEquals(chunks.size, totalParts)
+            assertEquals(expectedPart++, curPart)
+
+            val frag = ByteArray(bb.remaining())
+            bb.get(frag)
+            reassembledEnvelope.write(frag)
+        }
+        assertEquals(chunks.size + 1, expectedPart)
+
+        // Verify MASS 22-byte header + RPK payload + 4-byte IEEE CRC32 tail
+        val envBytes = reassembledEnvelope.toByteArray()
+        assertEquals(22 + rpkBytes.size + 4, envBytes.size)
+        assertEquals(0, envBytes[0].toInt())
+        assertEquals(XiaomiWearProtoCodec.MASS_DATA_TYPE_RPK, envBytes[1].toInt() and 0xFF)
+        assertArrayEquals(meta.md5, envBytes.copyOfRange(2, 18))
+
+        val envBuf = ByteBuffer.wrap(envBytes).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(rpkBytes.size, envBuf.getInt(18))
+        val extractedRpk = envBytes.copyOfRange(22, 22 + rpkBytes.size)
+        assertArrayEquals(rpkBytes, extractedRpk)
+
+        val expectedCrc = CRC32().apply { update(envBytes, 0, 22 + rpkBytes.size) }.value.toInt()
+        val wireCrc = envBuf.getInt(22 + rpkBytes.size)
+        assertEquals(expectedCrc, wireCrc)
+    }
+
+    @Test
+    fun testThirdpartyAppInterconnectEncryptedL2RoundTrip() {
+        val sessionKey = ByteArray(16) { (0x33 + it).toByte() }
+        val fp = ByteArray(20) { (0x70 + it).toByte() }
+        val jsonPayload = """{"type":"SNAPSHOT","petState":"subagents","subagents":4}"""
+
+        val pbBytes = XiaomiWearProtoCodec.buildSendPhoneMessagePacket(
+            packageName = "com.kemiholo.companion",
+            fingerprint = fp,
+            content = jsonPayload.toByteArray(Charsets.UTF_8)
+        )
+        val encryptedL2 = XiaomiWearProtoCodec.encodeL2Packet(
+            channel = XiaomiWearProtoCodec.L2_CHANNEL_PB,
+            payload = pbBytes,
+            encKey16 = sessionKey
+        )
+        assertEquals(XiaomiWearProtoCodec.L2_OPCODE_WRITE_ENC, encryptedL2[1].toInt() and 0xFF)
+
+        val (ch, decryptedPb) = XiaomiWearProtoCodec.decodeL2Packet(encryptedL2, sessionKey)
+        assertEquals(XiaomiWearProtoCodec.L2_CHANNEL_PB, ch)
+
+        val decoded = XiaomiWearProtoCodec.decodeWearPacket(decryptedPb)
+        assertEquals(XiaomiWearProtoCodec.TYPE_THIRDPARTY_APP, decoded.type)
+        assertEquals(XiaomiWearProtoCodec.APP_SEND_PHONE_MESSAGE, decoded.id)
+        assertEquals("com.kemiholo.companion", decoded.messagePackage)
+        assertArrayEquals(fp, decoded.messageFingerprint)
+        assertEquals(jsonPayload, String(decoded.messageContent!!, Charsets.UTF_8))
+    }
+
+    @Test
+    fun testXiaomiCloudRc4EncryptionAndWearableLogZipExtraction() {
+        val ssecurity = Base64.getEncoder().encodeToString(ByteArray(16) { (it * 7 + 3).toByte() })
+        val fixedNonce = Base64.getEncoder().encodeToString(ByteArray(12) { (it + 9).toByte() })
+        val form = XiaomiAuthKeyFetcher.buildXiaomiEncryptedRequestParams(
+            ssecurity = ssecurity,
+            path = "/app/v1/source/get_source_list",
+            method = "POST",
+            paramsPlain = mapOf("data" to """{"page_size":50,"status":1}"""),
+            nonceOverride = fixedNonce
+        )
+        assertEquals(fixedNonce, form.formFields["_nonce"])
+        assertNotNull(form.formFields["signature"])
+        assertNotNull(form.formFields["data"])
+        assertNotNull(form.formFields["rc4_hash__"])
+
+        // Simulate Xiaomi hlth.io.mi.com encrypted response payload
+        val mockPlainJson = JSONObject()
+            .put("code", 0)
+            .put(
+                "result",
+                JSONObject().put(
+                    "list",
+                    JSONArray()
+                        .put(
+                            JSONObject()
+                                .put("model", "miwear.watch.n66cn")
+                                .put("name", "小米手环9")
+                                .put(
+                                    "detail",
+                                    JSONObject()
+                                        .put("mac", "11:22:33:44:55:66")
+                                        .put("encrypt_key", "11111111222222223333333344444444")
+                                )
+                        )
+                        .put(
+                            JSONObject()
+                                .put("model", "M2401B1")
+                                .put("name", "小米手环9 Pro")
+                                .put(
+                                    "detail",
+                                    JSONObject()
+                                        .put("mac", "AA:BB:CC:DD:EE:99")
+                                        .put("encrypt_key", "abcdef0123456789abcdef0123456789")
+                                        .put("fw_ver", "1.2.133")
+                                )
+                        )
+                )
+            )
+            .toString()
+
+        val signedNonceBytes = Base64.getDecoder().decode(form.signedNonce)
+        val encRespBytes = XiaomiAuthKeyFetcher.Rc4Drop1024(signedNonceBytes)
+            .crypt(mockPlainJson.toByteArray(Charsets.UTF_8))
+        val wrappedServerResp = "\"" + Base64.getEncoder().encodeToString(encRespBytes) + "\""
+
+        val decryptedText = XiaomiAuthKeyFetcher.decryptXiaomiCloudResponse(form.signedNonce, wrappedServerResp)
+        val devices = XiaomiAuthKeyFetcher.parseCloudDeviceListResponse(decryptedText)
+        assertEquals(2, devices.size)
+        val preferred = XiaomiAuthKeyFetcher.pickPreferredWearable(devices)
+        assertTrue(preferred.isBand9Pro)
+        assertEquals("AA:BB:CC:DD:EE:99", preferred.mac)
+        assertEquals("abcdef0123456789abcdef0123456789", preferred.authKey)
+
+        // Also test Mi Fitness wearablelog ZIP scanner with redacted MAC suffix + full MAC in adjacent log line
+        val zipOut = ByteArrayOutputStream()
+        ZipOutputStream(zipOut).use { zos ->
+            zos.putNextEntry(ZipEntry("XiaomiFit.device.log"))
+            val logContent = """
+                2026-12-29 21:00:01 INFO Connected classic SPP target D4:F0:E1:A2:B3:C4
+                2026-12-29 21:00:02 INFO Bound device snapshot: {"name":"Xiaomi Smart Band 9 Pro","model":"miwear.watch.n67cn","detail":{"mac":"A2:B3:C4","encrypt_key":"99887766554433221100ffeeddccbbaa","sn":"SN9PRO"}}
+            """.trimIndent()
+            zos.write(logContent.toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+        }
+        val fromZip = XiaomiAuthKeyFetcher.extractWearablesFromLogZip(zipOut.toByteArray())
+        assertEquals(1, fromZip.size)
+        assertEquals("D4:F0:E1:A2:B3:C4", fromZip[0].mac)
+        assertEquals("99887766554433221100ffeeddccbbaa", fromZip[0].authKey)
+    }
+
+    private fun locateReleaseRpkFile(): File {
+        val candidates = listOf(
+            File("../../release/KemiHolo-Band9Pro-1.0.0.rpk"),
+            File("../release/KemiHolo-Band9Pro-1.0.0.rpk"),
+            File("release/KemiHolo-Band9Pro-1.0.0.rpk")
+        )
+        return candidates.firstOrNull { it.isFile } ?: candidates.first()
+    }
+
+    private fun gadgetbridgeReferenceCrc16(payload: ByteArray): Int {
+        var crc = 0
+        for (b in payload) {
+            for (j in 0 until 8) {
+                crc = crc shl 1
+                if ((((crc shr 16) and 1) xor ((b.toInt() shr j) and 1)) == 1) {
+                    crc = crc xor 0x8005
+                }
+            }
+        }
+        return Integer.reverse(crc) ushr 16
+    }
+}

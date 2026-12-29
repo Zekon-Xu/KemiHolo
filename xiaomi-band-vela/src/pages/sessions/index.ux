@@ -75,7 +75,8 @@ function resolveStateColor(st) {
 
 export default {
   protected: {
-    tab: 'active'
+    tab: 'active',
+    device: ''
   },
 
   private: {
@@ -143,6 +144,16 @@ export default {
       }
     }
     this.filterOptions = opts
+    if (this.device) {
+      const wanted = String(this.device).trim().toLowerCase()
+      this.device = ''
+      for (let i = 0; i < this.filterOptions.length; i++) {
+        if (this.filterOptions[i].toLowerCase() === wanted) {
+          this.filterIndex = i
+          break
+        }
+      }
+    }
     if (this.filterIndex >= this.filterOptions.length) {
       this.filterIndex = 0
     }
