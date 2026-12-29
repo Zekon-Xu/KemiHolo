@@ -257,9 +257,14 @@ class HoloWebStageHost(
         if (decodedPath == "/" || decodedPath == "/index.html") {
             return try {
                 val rawHtml = context.assets.open("webhub/index.html").bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val mobileHideVoiceCss = if (clientFlavor == "mobile") {
+                    """  <style id="kemi-mobile-hide-voice">#qaVoiceBtn,#sessionVoiceBtn,.qa-composer .qa-mic-btn,.in-session-reply-bar .qa-mic-btn{display:none!important;visibility:hidden!important;pointer-events:none!important;width:0!important;height:0!important;padding:0!important;margin:0!important;border:0!important;}</style>${"\n"}"""
+                } else {
+                    ""
+                }
                 val injectedHtml = rawHtml.replaceFirst(
                     "</head>",
-                    """  <script src="/__kemi_native_bootstrap.js"></script>${"\n"}</head>"""
+                    """$mobileHideVoiceCss  <script src="/__kemi_native_bootstrap.js"></script>${"\n"}</head>"""
                 )
                 WebResourceResponse(
                     "text/html",
@@ -630,7 +635,7 @@ class HoloWebStageHost(
       banner.style.cssText = [
         'position:fixed',
         'left:50%',
-        'top:62px',
+        'top:var(--hud-bottom, 108px)',
         'transform:translateX(-50%)',
         'z-index:38',
         'max-width:92vw',
@@ -732,9 +737,42 @@ class HoloWebStageHost(
     }
   }
 
+  function applyMobileNoVoiceButtonMode() {
+    if (nativeState.flavor !== 'mobile') return;
+    if (document.head && !document.getElementById('kemi-mobile-hide-voice')) {
+      const styleEl = document.createElement('style');
+      styleEl.id = 'kemi-mobile-hide-voice';
+      styleEl.textContent = '#qaVoiceBtn,#sessionVoiceBtn,.qa-composer .qa-mic-btn,.in-session-reply-bar .qa-mic-btn{display:none!important;visibility:hidden!important;pointer-events:none!important;width:0!important;height:0!important;padding:0!important;margin:0!important;border:0!important;}';
+      document.head.appendChild(styleEl);
+    }
+    const micButtons = document.querySelectorAll('#qaVoiceBtn, #sessionVoiceBtn, .qa-composer .qa-mic-btn, .in-session-reply-bar .qa-mic-btn');
+    micButtons.forEach(function(btn) {
+      btn.style.setProperty('display', 'none', 'important');
+      btn.hidden = true;
+      btn.disabled = true;
+      btn.tabIndex = -1;
+      btn.setAttribute('aria-hidden', 'true');
+      // Detach cleanly from DOM once app.js has finished top-level element binding
+      if (window.__agyWebApp && btn.parentNode) {
+        btn.parentNode.removeChild(btn);
+      }
+    });
+    const qaInput = document.getElementById('qaInput');
+    if (qaInput && qaInput.getAttribute('data-kemi-ph') !== '1') {
+      qaInput.setAttribute('data-kemi-ph', '1');
+      qaInput.setAttribute('placeholder', '输入提示词或使用键盘语音输入…');
+    }
+    const sessionReplyInput = document.getElementById('sessionReplyInput');
+    if (sessionReplyInput && sessionReplyInput.getAttribute('data-kemi-ph') !== '1') {
+      sessionReplyInput.setAttribute('data-kemi-ph', '1');
+      sessionReplyInput.setAttribute('placeholder', '输入追问或使用键盘语音输入…');
+    }
+  }
+
   function installDomEnhancements() {
     ensureAudioEnginePatched();
     updateOfflineBannerUI();
+    applyMobileNoVoiceButtonMode();
 
     if (nativeState.flavor === 'tv') {
       // Hide WebView top/bottom chrome on TV so the native D-Pad HUD & Voice Remote Bar shine cleanly!
@@ -823,23 +861,26 @@ class HoloWebStageHost(
       syncNativeAudioDOM();
     }
 
-    // Intercept #qaVoiceBtn and #sessionVoiceBtn in capture phase to use reliable native Android SpeechRecognizer
-    ['qaVoiceBtn', 'sessionVoiceBtn'].forEach(function(id) {
-      const btn = document.getElementById(id);
-      if (btn && !btn.__kemiVoiceBound) {
-        btn.__kemiVoiceBound = true;
-        btn.addEventListener('click', function(e) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          const target = id === 'sessionVoiceBtn' ? 'session' : 'qa';
-          const inputEl = target === 'session'
-            ? document.getElementById('sessionReplyInput')
-            : document.getElementById('qaInput');
-          voicePrefixCache = inputEl ? String(inputEl.value || '').trim() : '';
-          window.KemiAndroidBridge && window.KemiAndroidBridge.toggleNativeVoice(target);
-        }, true);
-      }
-    });
+    // On non-mobile flavors (e.g. TV), intercept #qaVoiceBtn and #sessionVoiceBtn in capture phase;
+    // on mobile APK, voice input buttons are completely removed so users rely cleanly on phone IME voice input.
+    if (nativeState.flavor !== 'mobile') {
+      ['qaVoiceBtn', 'sessionVoiceBtn'].forEach(function(id) {
+        const btn = document.getElementById(id);
+        if (btn && !btn.__kemiVoiceBound) {
+          btn.__kemiVoiceBound = true;
+          btn.addEventListener('click', function(e) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            const target = id === 'sessionVoiceBtn' ? 'session' : 'qa';
+            const inputEl = target === 'session'
+              ? document.getElementById('sessionReplyInput')
+              : document.getElementById('qaInput');
+            voicePrefixCache = inputEl ? String(inputEl.value || '').trim() : '';
+            window.KemiAndroidBridge && window.KemiAndroidBridge.toggleNativeVoice(target);
+          }, true);
+        }
+      });
+    }
   }
 
   if (document.readyState === 'loading') {
@@ -847,7 +888,11 @@ class HoloWebStageHost(
   } else {
     installDomEnhancements();
   }
-  setInterval(ensureAudioEnginePatched, 600);
+  window.addEventListener('load', applyMobileNoVoiceButtonMode);
+  setInterval(function() {
+    ensureAudioEnginePatched();
+    applyMobileNoVoiceButtonMode();
+  }, 600);
 })();
         """.trimIndent()
     }

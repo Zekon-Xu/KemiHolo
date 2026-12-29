@@ -12,29 +12,29 @@
       <!-- Gemini Model Tier 2x2 Selector -->
       <text class="sec-label">选择模型档位</text>
       <div class="tier-row">
-        <div class="tier-card {{family === 'hydrogen' ? 'tier-cyan-on' : 'tier-off'}}" @click="selectTier('hydrogen', 'low')">
-          <text class="tier-name {{family === 'hydrogen' ? 'txt-cyan' : 'txt-light'}}">氢 极速</text>
+        <div class="tier-card" style="background-color: {{hydBg}}; border-color: {{hydBorder}};" @click="selectTier('hydrogen', 'low')">
+          <text class="tier-name" style="color: {{hydColor}};">氢 极速</text>
           <text class="tier-sub">Hydrogen</text>
         </div>
-        <div class="tier-card {{family === 'helium' ? 'tier-emerald-on' : 'tier-off'}}" @click="selectTier('helium', 'medium')">
-          <text class="tier-name {{family === 'helium' ? 'txt-emerald' : 'txt-light'}}">氦 均衡</text>
+        <div class="tier-card" style="background-color: {{helBg}}; border-color: {{helBorder}};" @click="selectTier('helium', 'medium')">
+          <text class="tier-name" style="color: {{helColor}};">氦 均衡</text>
           <text class="tier-sub">Helium</text>
         </div>
       </div>
       <div class="tier-row tier-row-bottom">
-        <div class="tier-card {{family === 'neon' ? 'tier-violet-on' : 'tier-off'}}" @click="selectTier('neon', 'high')">
-          <text class="tier-name {{family === 'neon' ? 'txt-violet' : 'txt-light'}}">氖 编码</text>
+        <div class="tier-card" style="background-color: {{neoBg}}; border-color: {{neoBorder}};" @click="selectTier('neon', 'high')">
+          <text class="tier-name" style="color: {{neoColor}};">氖 编码</text>
           <text class="tier-sub">Neon</text>
         </div>
-        <div class="tier-card {{family === 'carbon' ? 'tier-amber-on' : 'tier-off'}}" @click="selectTier('carbon', 'high')">
-          <text class="tier-name {{family === 'carbon' ? 'txt-amber' : 'txt-light'}}">碳 旗舰</text>
+        <div class="tier-card" style="background-color: {{carBg}}; border-color: {{carBorder}};" @click="selectTier('carbon', 'high')">
+          <text class="tier-name" style="color: {{carColor}};">碳 旗舰</text>
           <text class="tier-sub">Carbon</text>
         </div>
       </div>
 
       <!-- Role Card Toggle -->
-      <div class="role-toggle {{useRoleCard ? 'role-on' : 'role-off'}}" @click="toggleRoleCard">
-        <text class="role-txt {{useRoleCard ? 'txt-pink' : 'txt-muted'}}">角色卡 ({{useRoleCard ? '开 | 流萤口吻' : '关 | 纯净直答'}})</text>
+      <div class="role-toggle" style="background-color: {{roleBg}}; border-color: {{roleBorder}};" @click="toggleRoleCard">
+        <text class="role-txt" style="color: {{roleColor}};">角色卡 ({{useRoleCard ? '开 | 流萤口吻' : '关 | 纯净直答'}})</text>
       </div>
 
       <!-- Primary Borrowed-Mic Voice First Message -->
@@ -65,12 +65,51 @@ export default {
   private: {
     family: 'helium',
     effort: 'medium',
-    useRoleCard: true
+    useRoleCard: true,
+    hydBg: '#0c1322',
+    hydBorder: '#1e293b',
+    hydColor: '#cbd5e1',
+    helBg: '#052e16',
+    helBorder: '#34d399',
+    helColor: '#34d399',
+    neoBg: '#0c1322',
+    neoBorder: '#1e293b',
+    neoColor: '#cbd5e1',
+    carBg: '#0c1322',
+    carBorder: '#1e293b',
+    carColor: '#cbd5e1',
+    roleBg: '#250e2b',
+    roleBorder: '#ec4899',
+    roleColor: '#f472b6'
   },
 
   onInit() {
+    this.syncVisuals()
     const bridge = getBridge(this)
     bridge.init()
+  },
+
+  syncVisuals() {
+    const f = this.family
+    this.hydBg = f === 'hydrogen' ? '#082f49' : '#0c1322'
+    this.hydBorder = f === 'hydrogen' ? '#38bdf8' : '#1e293b'
+    this.hydColor = f === 'hydrogen' ? '#38bdf8' : '#cbd5e1'
+
+    this.helBg = f === 'helium' ? '#052e16' : '#0c1322'
+    this.helBorder = f === 'helium' ? '#34d399' : '#1e293b'
+    this.helColor = f === 'helium' ? '#34d399' : '#cbd5e1'
+
+    this.neoBg = f === 'neon' ? '#24104d' : '#0c1322'
+    this.neoBorder = f === 'neon' ? '#a855f7' : '#1e293b'
+    this.neoColor = f === 'neon' ? '#c084fc' : '#cbd5e1'
+
+    this.carBg = f === 'carbon' ? '#331a05' : '#0c1322'
+    this.carBorder = f === 'carbon' ? '#f59e0b' : '#1e293b'
+    this.carColor = f === 'carbon' ? '#fbbf24' : '#cbd5e1'
+
+    this.roleBg = this.useRoleCard ? '#250e2b' : '#0c1322'
+    this.roleBorder = this.useRoleCard ? '#ec4899' : '#1e293b'
+    this.roleColor = this.useRoleCard ? '#f472b6' : '#94a3b8'
   },
 
   selectTier(fam, eff) {
@@ -78,12 +117,14 @@ export default {
     bridge.hapticTap('short')
     this.family = fam
     this.effort = eff
+    this.syncVisuals()
   },
 
   toggleRoleCard() {
     const bridge = getBridge(this)
     bridge.hapticTap('short')
     this.useRoleCard = !this.useRoleCard
+    this.syncVisuals()
   },
 
   startVoiceNewSession() {

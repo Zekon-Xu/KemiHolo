@@ -7,32 +7,34 @@
         <text class="clock-meta">{{dateWeekText}}{{batteryText}}</text>
       </div>
       <div class="header-right-col">
-        <div class="aod-pill {{keepScreenOn ? 'aod-on' : 'aod-off'}}" @click="toggleKeepScreenOn">
-          <text class="aod-txt {{keepScreenOn ? 'txt-cyan-bright' : 'txt-muted'}}">{{keepScreenOn ? '[常亮:开]' : '[常亮:关]'}}</text>
+        <div class="aod-pill" style="background-color: {{aodBg}}; border-color: {{aodBorder}};" @click="toggleKeepScreenOn">
+          <text class="aod-txt" style="color: {{aodColor}};">{{keepScreenOn ? '[常亮:开]' : '[常亮:关]'}}</text>
         </div>
         <div class="ble-mini-pill" @click="onRefresh">
-          <text class="ble-mini-txt {{bleOnline ? 'txt-green' : 'txt-amber'}}">{{bleShortText}}</text>
+          <text class="ble-mini-txt" style="color: {{bleColor}};">{{bleShortText}}</text>
           <text class="ble-refresh-txt">刷新</text>
         </div>
       </div>
     </div>
 
     <!-- Hero Per-Device / Aggregated Live Status Card -->
-    <div class="hero-card {{heroCardClass}}">
-      <div class="hero-top-row">
-        <div class="dev-selector-pill" @click="cycleMonitoredDevice">
-          <text class="dev-selector-txt">设备: {{selectedDevLabel}} v</text>
+    <div class="hero-card" style="background-color: {{heroBg}}; border-color: {{heroBorder}};">
+      <div class="hero-inner">
+        <div class="hero-top-row">
+          <div class="dev-selector-pill" @click="cycleMonitoredDevice">
+            <text class="dev-selector-txt">设备: {{selectedDevLabel}} v</text>
+          </div>
+          <div class="hero-sub-box" if="{{heroSubagents > 0}}">
+            <text class="hero-sub-txt">x{{heroSubagents}} 协同</text>
+          </div>
+          <div class="hero-cnt-box" if="{{heroSubagents <= 0}}">
+            <text class="hero-cnt-txt">{{heroActiveCount}} 活跃</text>
+          </div>
         </div>
-        <div class="hero-sub-box" if="{{heroSubagents > 0}}">
-          <text class="hero-sub-txt">x{{heroSubagents}} 协同</text>
+        <div class="hero-body" @click="openActiveSessions">
+          <text class="hero-badge" style="color: {{heroColor}};">{{petBadge}}</text>
+          <text class="hero-sub">{{petSub}}</text>
         </div>
-        <div class="hero-cnt-box" if="{{heroSubagents <= 0}}">
-          <text class="hero-cnt-txt">{{heroActiveCount}} 活跃</text>
-        </div>
-      </div>
-      <div class="hero-body" @click="openActiveSessions">
-        <text class="hero-badge {{heroTextClass}}">{{petBadge}}</text>
-        <text class="hero-sub">{{petSub}}</text>
       </div>
     </div>
 
@@ -46,10 +48,10 @@
         </div>
         <div class="quota-bars-row">
           <div class="bar-track">
-            <div class="bar-fill {{geminiH5Class}}" style="width: {{geminiH5Px}}px;"></div>
+            <div class="bar-fill" style="width: {{geminiH5Px}}px; background-color: {{geminiH5Color}};"></div>
           </div>
           <div class="bar-track bar-track-right">
-            <div class="bar-fill {{geminiWClass}}" style="width: {{geminiWPx}}px;"></div>
+            <div class="bar-fill" style="width: {{geminiWPx}}px; background-color: {{geminiWColor}};"></div>
           </div>
         </div>
       </div>
@@ -62,10 +64,10 @@
         </div>
         <div class="quota-bars-row">
           <div class="bar-track">
-            <div class="bar-fill {{claudeH5Class}}" style="width: {{claudeH5Px}}px;"></div>
+            <div class="bar-fill" style="width: {{claudeH5Px}}px; background-color: {{claudeH5Color}};"></div>
           </div>
           <div class="bar-track bar-track-right">
-            <div class="bar-fill {{claudeWClass}}" style="width: {{claudeWPx}}px;"></div>
+            <div class="bar-fill" style="width: {{claudeWPx}}px; background-color: {{claudeWColor}};"></div>
           </div>
         </div>
       </div>
@@ -112,10 +114,20 @@ function pad2(n) {
   return n < 10 ? `0${n}` : `${n}`
 }
 
-function quotaFillClass(pct, defaultClass) {
-  if (pct <= 15) return 'fill-rose'
-  if (pct <= 35) return 'fill-amber'
-  return defaultClass
+function quotaFillColor(pct, defaultColor) {
+  if (pct <= 15) return '#fb7185'
+  if (pct <= 35) return '#fbbf24'
+  return defaultColor
+}
+
+const HERO_TONE_PALETTE = {
+  cyan: { bg: '#07192b', border: '#0ea5e9', color: '#38bdf8' },
+  violet: { bg: '#170d2e', border: '#a855f7', color: '#c084fc' },
+  teal: { bg: '#062224', border: '#14b8a6', color: '#2dd4bf' },
+  magenta: { bg: '#220b2c', border: '#e879f9', color: '#f0abfc' },
+  amber: { bg: '#271705', border: '#f59e0b', color: '#fbbf24' },
+  rose: { bg: '#2a0a14', border: '#f43f5e', color: '#fb7185' },
+  emerald: { bg: '#062417', border: '#22c55e', color: '#34d399' }
 }
 
 function statePriority(rawSt, sub) {
@@ -148,7 +160,11 @@ export default {
     remoteBatPct: -1,
     remoteCharging: false,
     keepScreenOn: false,
+    aodBg: '#0c1322',
+    aodBorder: '#1e293b',
+    aodColor: '#94a3b8',
     bleOnline: false,
+    bleColor: '#fbbf24',
     bleShortText: '待连接',
     deviceOptions: ['全部聚合'],
     selectedDevIndex: 0,
@@ -159,20 +175,21 @@ export default {
     heroSubagents: 0,
     heroActiveCount: 0,
     heroArchivedCount: 0,
-    heroCardClass: 'hero-cyan',
-    heroTextClass: 'txt-cyan',
+    heroBg: '#07192b',
+    heroBorder: '#0ea5e9',
+    heroColor: '#38bdf8',
     geminiH5: 100,
     geminiW: 100,
     geminiH5Px: BAR_MAX_PX,
     geminiWPx: BAR_MAX_PX,
-    geminiH5Class: 'fill-cyan',
-    geminiWClass: 'fill-cyan',
+    geminiH5Color: '#38bdf8',
+    geminiWColor: '#38bdf8',
     claudeH5: 100,
     claudeW: 100,
     claudeH5Px: BAR_MAX_PX,
     claudeWPx: BAR_MAX_PX,
-    claudeH5Class: 'fill-violet',
-    claudeWClass: 'fill-violet',
+    claudeH5Color: '#a78bfa',
+    claudeWColor: '#a78bfa',
     clockTimer: null,
     batteryTick: 0,
     unsub: null
@@ -294,6 +311,7 @@ export default {
         key: KEEP_ON_STORAGE_KEY,
         success(val) {
           self.keepScreenOn = val === '1' || val === 'true'
+          self.syncAodVisual()
           getBridge(self).setKeepScreenOn(self.keepScreenOn)
         }
       })
@@ -311,9 +329,16 @@ export default {
     }
   },
 
+  syncAodVisual() {
+    this.aodBg = this.keepScreenOn ? '#082f49' : '#0c1322'
+    this.aodBorder = this.keepScreenOn ? '#38bdf8' : '#1e293b'
+    this.aodColor = this.keepScreenOn ? '#7dd3fc' : '#94a3b8'
+  },
+
   toggleKeepScreenOn() {
     const bridge = getBridge(this)
     this.keepScreenOn = !this.keepScreenOn
+    this.syncAodVisual()
     bridge.setKeepScreenOn(this.keepScreenOn)
     bridge.hapticTap('short')
     try {
@@ -357,6 +382,7 @@ export default {
 
     const connected = !!(st.bleConnected || st.lastBleOkAt > 0 || st.lastSyncTs > 0)
     this.bleOnline = connected
+    this.bleColor = connected ? '#4ade80' : '#fbbf24'
     const devCnt = Number(st.onlineDevicesCount) || 0
     this.bleShortText = connected ? `在线 ${devCnt}端` : '待连接'
 
@@ -416,8 +442,10 @@ export default {
       } else {
         this.petSub = vis.sub
       }
-      this.heroCardClass = `hero-${vis.tone}`
-      this.heroTextClass = `txt-${vis.tone}`
+      const pal = HERO_TONE_PALETTE[vis.tone] || HERO_TONE_PALETTE.cyan
+      this.heroBg = pal.bg
+      this.heroBorder = pal.border
+      this.heroColor = pal.color
     } else {
       const wantedKey = this.selectedDevLabel.toLowerCase()
       const devActive = []
@@ -457,8 +485,10 @@ export default {
       this.petSub = bestItem && bestItem.title
         ? sanitizeVelaText(bestItem.title)
         : `「${this.selectedDevLabel}」当前空闲待命`
-      this.heroCardClass = `hero-${vis.tone}`
-      this.heroTextClass = `txt-${vis.tone}`
+      const pal = HERO_TONE_PALETTE[vis.tone] || HERO_TONE_PALETTE.cyan
+      this.heroBg = pal.bg
+      this.heroBorder = pal.border
+      this.heroColor = pal.color
     }
 
     const qList = Array.isArray(st.quotas) ? st.quotas : []
@@ -469,15 +499,15 @@ export default {
     this.geminiW = Number(g.w !== undefined ? g.w : 100)
     this.geminiH5Px = Math.max(6, Math.round((this.geminiH5 / 100) * BAR_MAX_PX))
     this.geminiWPx = Math.max(6, Math.round((this.geminiW / 100) * BAR_MAX_PX))
-    this.geminiH5Class = quotaFillClass(this.geminiH5, 'fill-cyan')
-    this.geminiWClass = quotaFillClass(this.geminiW, 'fill-cyan')
+    this.geminiH5Color = quotaFillColor(this.geminiH5, '#38bdf8')
+    this.geminiWColor = quotaFillColor(this.geminiW, '#38bdf8')
 
     this.claudeH5 = Number(c.h5 !== undefined ? c.h5 : 100)
     this.claudeW = Number(c.w !== undefined ? c.w : 100)
     this.claudeH5Px = Math.max(6, Math.round((this.claudeH5 / 100) * BAR_MAX_PX))
     this.claudeWPx = Math.max(6, Math.round((this.claudeW / 100) * BAR_MAX_PX))
-    this.claudeH5Class = quotaFillClass(this.claudeH5, 'fill-violet')
-    this.claudeWClass = quotaFillClass(this.claudeW, 'fill-violet')
+    this.claudeH5Color = quotaFillColor(this.claudeH5, '#a78bfa')
+    this.claudeWColor = quotaFillColor(this.claudeW, '#a78bfa')
   },
 
   onRefresh() {
@@ -645,15 +675,21 @@ export default {
 .hero-card {
   width: 312px;
   height: 118px;
+  background-color: #07192b;
   border-radius: 20px;
-  padding-top: 8px;
-  padding-bottom: 9px;
-  padding-left: 12px;
-  padding-right: 12px;
   flex-direction: column;
-  justify-content: space-between;
+  justify-content: center;
+  align-items: center;
   border-width: 2px;
   border-style: solid;
+  border-color: #0ea5e9;
+}
+
+.hero-inner {
+  width: 284px;
+  height: 96px;
+  flex-direction: column;
+  justify-content: space-between;
 }
 
 .hero-cyan {

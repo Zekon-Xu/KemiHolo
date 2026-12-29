@@ -8,7 +8,7 @@
         </div>
         <div class="header-info">
           <div class="header-badges">
-            <text class="dev-badge {{devBadgeClass}}">[{{devLabel}}]</text>
+            <text class="dev-badge" style="background-color: {{devBg}}; border-color: {{devBorder}}; color: {{devColor}};">[{{devLabel}}]</text>
             <text class="arch-pill" if="{{isArchived}}">[已归档]</text>
             <text class="run-pill" else>{{runStateLabel}}</text>
           </div>
@@ -23,8 +23,8 @@
           <text class="thread-sync">[刷新]</text>
         </div>
 
-        <div class="msg-bubble {{$item.isUser ? 'msg-user' : 'msg-ai'}}" for="{{messages}}" tid="idx">
-          <text class="msg-role {{$item.isUser ? 'txt-cyan' : 'txt-violet'}}">{{$item.speaker}}</text>
+        <div class="msg-bubble" style="background-color: {{$item.bg}}; border-color: {{$item.border}};" for="{{messages}}" tid="idx">
+          <text class="msg-role" style="color: {{$item.roleColor}};">{{$item.speaker}}</text>
           <text class="msg-text">{{$item.text}}</text>
         </div>
 
@@ -66,8 +66,8 @@
         <div class="mgr-btn mgr-arch" @click="toggleArchive">
           <text class="mgr-txt txt-amber">{{isArchived ? '恢复活跃' : '归档会话'}}</text>
         </div>
-        <div class="mgr-btn {{confirmDelete ? 'mgr-del-armed' : 'mgr-del'}}" @click="onDeleteTap">
-          <text class="mgr-txt {{confirmDelete ? 'txt-white' : 'txt-rose'}}">{{confirmDelete ? '确认删除?' : '删除会话'}}</text>
+        <div class="mgr-btn" style="background-color: {{delBg}}; border-color: {{delBorder}};" @click="onDeleteTap">
+          <text class="mgr-txt" style="color: {{delColor}};">{{confirmDelete ? '确认删除?' : '删除会话'}}</text>
         </div>
       </div>
     </div>
@@ -84,6 +84,12 @@ import {
   sanitizeVelaText
 } from '../../common/bridge'
 
+const DEV_PALETTE = {
+  cyan: { bg: '#082f49', border: '#38bdf8', color: '#38bdf8' },
+  emerald: { bg: '#052e16', border: '#34d399', color: '#34d399' },
+  violet: { bg: '#2e1065', border: '#a78bfa', color: '#c4b5fd' }
+}
+
 export default {
   protected: {
     convId: '',
@@ -96,12 +102,17 @@ export default {
   private: {
     displayTitle: '会话详情',
     devLabel: 'AI196',
-    devBadgeClass: 'dev-cyan',
+    devBg: '#082f49',
+    devBorder: '#38bdf8',
+    devColor: '#38bdf8',
     isArchived: false,
     runStateLabel: '待机',
     messages: [],
     loadingHint: '正在通过蓝牙拉取最新对话...',
     confirmDelete: false,
+    delBg: '#230c14',
+    delBorder: '#e11d48',
+    delColor: '#fb7185',
     deleteTimer: null,
     refreshTimer: null,
     unsub: null
@@ -110,7 +121,7 @@ export default {
   onInit() {
     this.displayTitle = sanitizeVelaText(this.title) || '会话详情'
     this.devLabel = formatDeviceLabel(this.dev)
-    this.devBadgeClass = `dev-${resolveDeviceTone(this.devLabel)}`
+    this.applyDevTone(this.devLabel)
     this.isArchived = this.archived === '1' || this.archived === true
     this.runStateLabel = resolveSessionStateLabel(this.st, 0)
 
@@ -144,6 +155,19 @@ export default {
     }
   },
 
+  applyDevTone(lbl) {
+    const pal = DEV_PALETTE[resolveDeviceTone(lbl)] || DEV_PALETTE.cyan
+    this.devBg = pal.bg
+    this.devBorder = pal.border
+    this.devColor = pal.color
+  },
+
+  syncDeleteVisual() {
+    this.delBg = this.confirmDelete ? '#b91c1c' : '#230c14'
+    this.delBorder = this.confirmDelete ? '#fecdd3' : '#e11d48'
+    this.delColor = this.confirmDelete ? '#ffffff' : '#fb7185'
+  },
+
   syncThreadFromState(state) {
     if (!this.convId) return
     const thread = state.threads && state.threads[this.convId]
@@ -153,12 +177,27 @@ export default {
       }
       if (thread.dev) {
         this.devLabel = formatDeviceLabel(thread.dev)
-        this.devBadgeClass = `dev-${resolveDeviceTone(this.devLabel)}`
+        this.applyDevTone(this.devLabel)
       }
       if (thread.runState) {
         this.runStateLabel = resolveSessionStateLabel(thread.runState, 0)
       }
-      this.messages = Array.isArray(thread.msgs) ? thread.msgs.slice(-4) : []
+      const rawMsgs = Array.isArray(thread.msgs) ? thread.msgs.slice(-4) : []
+      const decorated = []
+      for (let i = 0; i < rawMsgs.length; i++) {
+        const m = rawMsgs[i] || {}
+        const isU = !!m.isUser
+        decorated.push({
+          idx: m.idx !== undefined ? m.idx : i,
+          isUser: isU,
+          speaker: m.speaker || (isU ? '你' : 'AI'),
+          text: m.text || '',
+          bg: isU ? '#082034' : '#121a2d',
+          border: isU ? '#38bdf8' : '#a78bfa',
+          roleColor: isU ? '#38bdf8' : '#c084fc'
+        })
+      }
+      this.messages = decorated
       if (this.messages.length === 0) {
         this.loadingHint = '该会话暂无消息记录'
       }
@@ -241,9 +280,11 @@ export default {
     if (!this.confirmDelete) {
       bridge.hapticTap('short')
       this.confirmDelete = true
+      this.syncDeleteVisual()
       if (this.deleteTimer) clearTimeout(this.deleteTimer)
       this.deleteTimer = setTimeout(() => {
         this.confirmDelete = false
+        this.syncDeleteVisual()
         this.deleteTimer = null
       }, 3000)
       return
@@ -254,6 +295,7 @@ export default {
       this.deleteTimer = null
     }
     this.confirmDelete = false
+    this.syncDeleteVisual()
     bridge.hapticTap('long')
     bridge.manageSession({
       action: 'delete',

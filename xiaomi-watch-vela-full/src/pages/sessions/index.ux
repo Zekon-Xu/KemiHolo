@@ -5,11 +5,11 @@
       <div class="back-btn" @click="goBack">
         <text class="back-txt">&lt;</text>
       </div>
-      <div class="seg-tab {{isArchivedTab ? 'seg-off' : 'seg-active-on'}}" @click="switchTab('active')">
-        <text class="seg-txt {{isArchivedTab ? 'txt-muted' : 'txt-cyan'}}">活跃 ({{activeTotal}})</text>
+      <div class="seg-tab" style="background-color: {{actTabBg}}; border-color: {{actTabBorder}};" @click="switchTab('active')">
+        <text class="seg-txt" style="color: {{actTabColor}};">活跃 ({{activeTotal}})</text>
       </div>
-      <div class="seg-tab {{isArchivedTab ? 'seg-arch-on' : 'seg-off'}}" @click="switchTab('archived')">
-        <text class="seg-txt {{isArchivedTab ? 'txt-amber' : 'txt-muted'}}">已归档 ({{archivedTotal}})</text>
+      <div class="seg-tab" style="background-color: {{archTabBg}}; border-color: {{archTabBorder}};" @click="switchTab('archived')">
+        <text class="seg-txt" style="color: {{archTabColor}};">已归档 ({{archivedTotal}})</text>
       </div>
     </div>
 
@@ -28,13 +28,13 @@
     <!-- Sessions List -->
     <list class="session-list" bounces="true">
       <list-item type="session" class="sess-item" for="{{filteredList}}" tid="id" @click="openDetail($item)">
-        <div class="sess-card {{isArchivedTab ? 'sess-card-arch' : 'sess-card-act'}}">
+        <div class="sess-card" style="background-color: {{sessCardBg}}; border-color: {{sessCardBorder}};">
           <div class="sess-meta-row">
             <div class="badge-group">
-              <text class="dev-badge {{$item.devBadgeClass}}">[{{$item.devLabel}}]</text>
+              <text class="dev-badge" style="background-color: {{$item.devBg}}; border-color: {{$item.devBorder}}; color: {{$item.devColor}};">[{{$item.devLabel}}]</text>
               <text class="arch-badge" if="{{isArchivedTab}}">[已归档]</text>
             </div>
-            <text class="state-txt {{$item.stateColorClass}}" if="{{!isArchivedTab}}">{{$item.stateLabel}}</text>
+            <text class="state-txt" style="color: {{$item.stateColor}};" if="{{!isArchivedTab}}">{{$item.stateLabel}}</text>
           </div>
           <text class="sess-title">{{$item.displayTitle}}</text>
         </div>
@@ -66,12 +66,18 @@ const PRESET_FILTERS = ['全部设备', 'AI196', '性能本', '迷你机']
 
 function resolveStateColor(st) {
   const s = String(st || 'idle').toLowerCase()
-  if (s === 'error') return 'txt-rose'
-  if (s === 'waiting_input' || s === 'waiting') return 'txt-amber'
-  if (s === 'subagents' || s === 'multi_agent') return 'txt-magenta'
-  if (s === 'thinking') return 'txt-violet'
-  if (s === 'coding' || s === 'executing' || s === 'running' || s === 'working') return 'txt-emerald'
-  return 'txt-cyan'
+  if (s === 'error') return '#fb7185'
+  if (s === 'waiting_input' || s === 'waiting') return '#fbbf24'
+  if (s === 'subagents' || s === 'multi_agent') return '#f0abfc'
+  if (s === 'thinking') return '#c084fc'
+  if (s === 'coding' || s === 'executing' || s === 'running' || s === 'working') return '#34d399'
+  return '#38bdf8'
+}
+
+const DEV_PALETTE = {
+  cyan: { bg: '#082f49', border: '#38bdf8', color: '#38bdf8' },
+  emerald: { bg: '#052e16', border: '#34d399', color: '#34d399' },
+  violet: { bg: '#2e1065', border: '#a78bfa', color: '#c4b5fd' }
 }
 
 export default {
@@ -82,6 +88,14 @@ export default {
 
   private: {
     isArchivedTab: false,
+    actTabBg: '#082f49',
+    actTabBorder: '#38bdf8',
+    actTabColor: '#38bdf8',
+    archTabBg: '#0c1322',
+    archTabBorder: '#1e293b',
+    archTabColor: '#94a3b8',
+    sessCardBg: '#0c1426',
+    sessCardBorder: '#1e293b',
     activeTotal: 0,
     archivedTotal: 0,
     filterOptions: ['全部设备', 'AI196', '性能本', '迷你机'],
@@ -159,6 +173,15 @@ export default {
     }
     this.currentFilterLabel = this.filterOptions[this.filterIndex] || '全部设备'
 
+    this.actTabBg = this.isArchivedTab ? '#0c1322' : '#082f49'
+    this.actTabBorder = this.isArchivedTab ? '#1e293b' : '#38bdf8'
+    this.actTabColor = this.isArchivedTab ? '#94a3b8' : '#38bdf8'
+    this.archTabBg = this.isArchivedTab ? '#361905' : '#0c1322'
+    this.archTabBorder = this.isArchivedTab ? '#f59e0b' : '#1e293b'
+    this.archTabColor = this.isArchivedTab ? '#fbbf24' : '#94a3b8'
+    this.sessCardBg = this.isArchivedTab ? '#13121a' : '#0c1426'
+    this.sessCardBorder = this.isArchivedTab ? '#33271a' : '#1e293b'
+
     const source = this.isArchivedTab ? archivedRaw : activeRaw
     const filterKey = this.filterIndex === 0 ? '' : this.currentFilterLabel.toLowerCase()
 
@@ -170,17 +193,20 @@ export default {
         continue
       }
       const tone = resolveDeviceTone(devLabel)
+      const dPal = DEV_PALETTE[tone] || DEV_PALETTE.cyan
       mapped.push({
         id: String(item.id || `sess_${i}`),
         rawId: String(item.id || ''),
         dev: String(item.dev || devLabel),
         devLabel,
-        devBadgeClass: `dev-${tone}`,
+        devBg: dPal.bg,
+        devBorder: dPal.border,
+        devColor: dPal.color,
         displayTitle: sanitizeVelaText(item.title) || '未命名会话',
         st: String(item.st || 'idle'),
         sub: Number(item.sub) || 0,
         stateLabel: resolveSessionStateLabel(item.st, item.sub),
-        stateColorClass: resolveStateColor(item.st)
+        stateColor: resolveStateColor(item.st)
       })
     }
 

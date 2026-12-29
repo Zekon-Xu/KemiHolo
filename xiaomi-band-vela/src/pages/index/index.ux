@@ -6,38 +6,40 @@
         <text class="clock-hm">{{clockHm}}</text>
         <text class="date-bat">{{dateBatText}}</text>
       </div>
-      <div class="aod-btn {{keepScreenOn ? 'aod-on' : 'aod-off'}}" @click="toggleKeepScreenOn">
-        <text class="aod-txt {{keepScreenOn ? 'txt-aod-on' : 'txt-aod-off'}}">{{keepScreenOn ? '常亮:开' : '常亮:关'}}</text>
+      <div class="aod-btn" style="background-color: {{aodBg}}; border-color: {{aodBorder}};" @click="toggleKeepScreenOn">
+        <text class="aod-txt" style="color: {{aodColor}};">{{aodLabel}}</text>
       </div>
     </div>
 
-    <!-- Zone 2: Prominent Session Running Status Card -->
-    <div class="status-card {{statusCardCls}}" @click="onRefresh">
-      <div class="st-row-a">
-        <text class="st-title {{statusTxtCls}}">{{statusTitle}}</text>
-        <div class="st-badge">
-          <text class="st-badge-txt">{{onlineBadge}}</text>
+    <!-- Zone 2: Prominent Session Running Status Card (100% Static Classes + Static Inner Column Wrapper) -->
+    <div class="status-card" style="background-color: {{statusBg}}; border-color: {{statusBorder}};" @click="onRefresh">
+      <div class="status-inner">
+        <div class="st-row-a">
+          <text class="st-title" style="color: {{statusColor}};">{{statusTitle}}</text>
+          <div class="st-badge">
+            <text class="st-badge-txt">{{onlineBadge}}</text>
+          </div>
+        </div>
+        <div class="st-row-b">
+          <text class="st-sub">{{statusSub}}</text>
         </div>
       </div>
-      <div class="st-row-b">
-        <text class="st-sub">{{statusSub}}</text>
-      </div>
     </div>
 
-    <!-- Zone 3: Remaining Quotas Card (Pure Column/Row Divs, Zero Flex-Wrap) -->
+    <!-- Zone 3: Remaining Quotas Card (Pure Column/Row Divs, Zero Flex-Wrap, Zero Dynamic Class) -->
     <div class="quota-card" @click="onRefresh">
       <!-- Gemini 5h & Weekly -->
       <div class="q-block">
         <div class="q-head">
-          <text class="q-brand txt-cyan">Gemini</text>
+          <text class="q-brand-g">Gemini</text>
           <text class="q-nums">5h: {{g5}}%  周: {{gw}}%</text>
         </div>
         <div class="q-bars">
           <div class="bar-track">
-            <div class="bar-fill {{g5Cls}}" style="width: {{g5Px}}px;"></div>
+            <div class="bar-fill" style="width: {{g5Px}}px; background-color: {{g5Color}};"></div>
           </div>
           <div class="bar-track">
-            <div class="bar-fill {{gwCls}}" style="width: {{gwPx}}px;"></div>
+            <div class="bar-fill" style="width: {{gwPx}}px; background-color: {{gwColor}};"></div>
           </div>
         </div>
       </div>
@@ -45,17 +47,17 @@
       <div class="q-divider"></div>
 
       <!-- Claude 5h & Weekly -->
-      <div class="q-block q-block-c">
+      <div class="q-block-c">
         <div class="q-head">
-          <text class="q-brand txt-violet">Claude</text>
+          <text class="q-brand-c">Claude</text>
           <text class="q-nums">5h: {{c5}}%  周: {{cw}}%</text>
         </div>
         <div class="q-bars">
           <div class="bar-track">
-            <div class="bar-fill {{c5Cls}}" style="width: {{c5Px}}px;"></div>
+            <div class="bar-fill" style="width: {{c5Px}}px; background-color: {{c5Color}};"></div>
           </div>
           <div class="bar-track">
-            <div class="bar-fill {{cwCls}}" style="width: {{cwPx}}px;"></div>
+            <div class="bar-fill" style="width: {{cwPx}}px; background-color: {{cwColor}};"></div>
           </div>
         </div>
       </div>
@@ -94,10 +96,10 @@ function calcBarPx(pct) {
   return Math.max(8, Math.round((n / 100) * BAR_MAX_PX))
 }
 
-function barFillClass(pct, normalCls) {
-  if (pct <= 15) return 'fill-rose'
-  if (pct <= 35) return 'fill-amber'
-  return normalCls
+function barFillColor(pct, normalColor) {
+  if (pct <= 15) return '#fb7185'
+  if (pct <= 35) return '#fbbf24'
+  return normalColor
 }
 
 function buildDateBatLabel(now, batPct, charging) {
@@ -117,8 +119,9 @@ function resolveSessionCard(st) {
       title: '待连手机',
       badge: '待连接',
       sub: '打开小米运动健康即可同步',
-      cardCls: 'sc-muted',
-      txtCls: 'txt-muted'
+      bg: '#0c1322',
+      border: '#1e293b',
+      color: '#94a3b8'
     }
   }
   if (!hasLink && st.syncHm) {
@@ -126,8 +129,9 @@ function resolveSessionCard(st) {
       title: '离线缓存',
       badge: '离线',
       sub: st.top || '轻触下方按钮同步最新状态',
-      cardCls: 'sc-muted',
-      txtCls: 'txt-muted'
+      bg: '#0c1322',
+      border: '#1e293b',
+      color: '#94a3b8'
     }
   }
   if (!st.ok) {
@@ -135,8 +139,9 @@ function resolveSessionCard(st) {
       title: '中枢未连',
       badge: '已连手机',
       sub: '请在手机端 KemiHolo 检查中枢',
-      cardCls: 'sc-amber',
-      txtCls: 'txt-amber'
+      bg: '#271705',
+      border: '#f59e0b',
+      color: '#fcd34d'
     }
   }
 
@@ -149,8 +154,9 @@ function resolveSessionCard(st) {
       title: '会话异常!',
       badge,
       sub: st.top || '执行遇到报错 | 请在手机或电脑查看',
-      cardCls: 'sc-rose',
-      txtCls: 'txt-rose'
+      bg: '#2a0a14',
+      border: '#f43f5e',
+      color: '#fda4af'
     }
   }
   if (raw === 'waiting_input' || raw === 'waiting') {
@@ -158,8 +164,9 @@ function resolveSessionCard(st) {
       title: '等待确认!',
       badge,
       sub: st.top || '任务等待批准或输入 | 请看手机',
-      cardCls: 'sc-amber',
-      txtCls: 'txt-amber'
+      bg: '#271705',
+      border: '#f59e0b',
+      color: '#fcd34d'
     }
   }
   if (raw === 'subagents' || raw === 'multi_agent' || sub > 0) {
@@ -168,8 +175,9 @@ function resolveSessionCard(st) {
       title: `多代理 x${n}`,
       badge,
       sub: st.top || `${n} 个子智能体并发协作运行中`,
-      cardCls: 'sc-magenta',
-      txtCls: 'txt-magenta'
+      bg: '#220b2c',
+      border: '#e879f9',
+      color: '#f0abfc'
     }
   }
   if (raw === 'thinking') {
@@ -177,8 +185,9 @@ function resolveSessionCard(st) {
       title: '思考推理中',
       badge,
       sub: st.top || '正在深度推理与规划执行方案',
-      cardCls: 'sc-violet',
-      txtCls: 'txt-violet-bright'
+      bg: '#170d2e',
+      border: '#a855f7',
+      color: '#d8b4fe'
     }
   }
   if (raw === 'working' || raw === 'coding' || raw === 'executing' || raw === 'running' || raw === 'output') {
@@ -186,8 +195,9 @@ function resolveSessionCard(st) {
       title: '代码执行中',
       badge,
       sub: st.top || '正在生成代码与调用开发工具',
-      cardCls: 'sc-cyan',
-      txtCls: 'txt-cyan-bright'
+      bg: '#07192b',
+      border: '#0ea5e9',
+      color: '#7dd3fc'
     }
   }
   if (raw === 'celebrate' || raw === 'done') {
@@ -195,16 +205,18 @@ function resolveSessionCard(st) {
       title: '任务完成',
       badge,
       sub: st.top || '本轮任务目标已顺利完成',
-      cardCls: 'sc-emerald',
-      txtCls: 'txt-emerald'
+      bg: '#062417',
+      border: '#22c55e',
+      color: '#86efac'
     }
   }
   return {
     title: '空闲待机',
     badge,
     sub: '当前无运行任务 | 全端待命',
-    cardCls: 'sc-cyan',
-    txtCls: 'txt-cyan-bright'
+    bg: '#07192b',
+    border: '#0ea5e9',
+    color: '#7dd3fc'
   }
 }
 
@@ -217,25 +229,30 @@ export default {
     remoteBatPct: -1,
     remoteCharging: false,
     keepScreenOn: false,
+    aodLabel: '常亮:关',
+    aodBg: '#0c1322',
+    aodBorder: '#1e293b',
+    aodColor: '#94a3b8',
     statusTitle: '待连手机',
     onlineBadge: '待连接',
     statusSub: '打开小米运动健康即可同步',
-    statusCardCls: 'sc-muted',
-    statusTxtCls: 'txt-muted',
+    statusBg: '#0c1322',
+    statusBorder: '#1e293b',
+    statusColor: '#94a3b8',
     footHintText: '左条:5小时  右条:周额度',
     syncText: '待同步',
     g5: 100,
     gw: 100,
     g5Px: BAR_MAX_PX,
     gwPx: BAR_MAX_PX,
-    g5Cls: 'fill-cyan',
-    gwCls: 'fill-cyan',
+    g5Color: '#38bdf8',
+    gwColor: '#38bdf8',
     c5: 100,
     cw: 100,
     c5Px: BAR_MAX_PX,
     cwPx: BAR_MAX_PX,
-    c5Cls: 'fill-violet',
-    cwCls: 'fill-violet',
+    c5Color: '#a78bfa',
+    cwColor: '#a78bfa',
     clockTimer: null,
     batTick: 0,
     unsub: null
@@ -244,6 +261,7 @@ export default {
   onInit() {
     this.updateClockAndDate()
     this.refreshBattery()
+    this.syncAodVisual()
     this.restoreKeepOnPref()
 
     const bridge = getBridge(this)
@@ -256,6 +274,7 @@ export default {
   onShow() {
     this.updateClockAndDate()
     this.refreshBattery()
+    this.syncAodVisual()
     this.startClockLoop()
 
     const bridge = getBridge(this)
@@ -292,6 +311,18 @@ export default {
       clearInterval(this.clockTimer)
       this.clockTimer = null
     }
+  },
+
+  syncAodVisual() {
+    const on = !!this.keepScreenOn
+    const nextLbl = on ? '常亮:开' : '常亮:关'
+    const nextBg = on ? '#082f49' : '#0c1322'
+    const nextBorder = on ? '#38bdf8' : '#1e293b'
+    const nextColor = on ? '#7dd3fc' : '#94a3b8'
+    if (nextLbl !== this.aodLabel) this.aodLabel = nextLbl
+    if (nextBg !== this.aodBg) this.aodBg = nextBg
+    if (nextBorder !== this.aodBorder) this.aodBorder = nextBorder
+    if (nextColor !== this.aodColor) this.aodColor = nextColor
   },
 
   updateClockAndDate() {
@@ -350,6 +381,7 @@ export default {
           if (next !== self.keepScreenOn) {
             self.keepScreenOn = next
           }
+          self.syncAodVisual()
           getBridge(self).setKeepScreenOn(next)
         }
       })
@@ -362,6 +394,7 @@ export default {
     const bridge = getBridge(this)
     const next = !this.keepScreenOn
     this.keepScreenOn = next
+    this.syncAodVisual()
     bridge.setKeepScreenOn(next)
     bridge.hapticTap('short')
     try {
@@ -386,8 +419,9 @@ export default {
     if (card.title !== this.statusTitle) this.statusTitle = card.title
     if (card.badge !== this.onlineBadge) this.onlineBadge = card.badge
     if (card.sub !== this.statusSub) this.statusSub = card.sub
-    if (card.cardCls !== this.statusCardCls) this.statusCardCls = card.cardCls
-    if (card.txtCls !== this.statusTxtCls) this.statusTxtCls = card.txtCls
+    if (card.bg !== this.statusBg) this.statusBg = card.bg
+    if (card.border !== this.statusBorder) this.statusBorder = card.border
+    if (card.color !== this.statusColor) this.statusColor = card.color
 
     const nextFoot = st.gpt >= 0 ? `左:5h 右:周 | GPT ${st.gpt}%` : '左条:5小时  右条:周额度'
     if (nextFoot !== this.footHintText) this.footHintText = nextFoot
@@ -401,10 +435,10 @@ export default {
     const nextGwPx = calcBarPx(st.gw)
     if (nextG5Px !== this.g5Px) this.g5Px = nextG5Px
     if (nextGwPx !== this.gwPx) this.gwPx = nextGwPx
-    const nextG5Cls = barFillClass(st.g5, 'fill-cyan')
-    const nextGwCls = barFillClass(st.gw, 'fill-cyan')
-    if (nextG5Cls !== this.g5Cls) this.g5Cls = nextG5Cls
-    if (nextGwCls !== this.gwCls) this.gwCls = nextGwCls
+    const nextG5Color = barFillColor(st.g5, '#38bdf8')
+    const nextGwColor = barFillColor(st.gw, '#38bdf8')
+    if (nextG5Color !== this.g5Color) this.g5Color = nextG5Color
+    if (nextGwColor !== this.gwColor) this.gwColor = nextGwColor
 
     if (st.c5 !== this.c5) this.c5 = st.c5
     if (st.cw !== this.cw) this.cw = st.cw
@@ -412,10 +446,10 @@ export default {
     const nextCwPx = calcBarPx(st.cw)
     if (nextC5Px !== this.c5Px) this.c5Px = nextC5Px
     if (nextCwPx !== this.cwPx) this.cwPx = nextCwPx
-    const nextC5Cls = barFillClass(st.c5, 'fill-violet')
-    const nextCwCls = barFillClass(st.cw, 'fill-violet')
-    if (nextC5Cls !== this.c5Cls) this.c5Cls = nextC5Cls
-    if (nextCwCls !== this.cwCls) this.cwCls = nextCwCls
+    const nextC5Color = barFillColor(st.c5, '#a78bfa')
+    const nextCwColor = barFillColor(st.cw, '#a78bfa')
+    if (nextC5Color !== this.c5Color) this.c5Color = nextC5Color
+    if (nextCwColor !== this.cwColor) this.cwColor = nextCwColor
   },
 
   onRefresh() {
@@ -474,96 +508,58 @@ export default {
 .aod-btn {
   width: 88px;
   height: 34px;
+  background-color: #0c1322;
   border-radius: 17px;
   border-width: 1px;
   border-style: solid;
+  border-color: #1e293b;
   justify-content: center;
   align-items: center;
-}
-
-.aod-on {
-  background-color: #082f49;
-  border-color: #38bdf8;
-}
-
-.aod-off {
-  background-color: #0c1322;
-  border-color: #1e293b;
 }
 
 .aod-txt {
   font-size: 15px;
   font-weight: bold;
-  lines: 1;
-}
-
-.txt-aod-on {
-  color: #7dd3fc;
-}
-
-.txt-aod-off {
   color: #94a3b8;
+  lines: 1;
 }
 
 .status-card {
   width: 304px;
   height: 86px;
   margin-top: 10px;
+  background-color: #0c1322;
   border-radius: 20px;
   border-width: 2px;
   border-style: solid;
+  border-color: #1e293b;
   flex-direction: column;
   justify-content: center;
   align-items: center;
 }
 
-.sc-cyan {
-  background-color: #07192b;
-  border-color: #0ea5e9;
-}
-
-.sc-violet {
-  background-color: #170d2e;
-  border-color: #a855f7;
-}
-
-.sc-magenta {
-  background-color: #220b2c;
-  border-color: #e879f9;
-}
-
-.sc-amber {
-  background-color: #271705;
-  border-color: #f59e0b;
-}
-
-.sc-rose {
-  background-color: #2a0a14;
-  border-color: #f43f5e;
-}
-
-.sc-emerald {
-  background-color: #062417;
-  border-color: #22c55e;
-}
-
-.sc-muted {
-  background-color: #0c1322;
-  border-color: #1e293b;
+.status-inner {
+  width: 276px;
+  height: 58px;
+  flex-direction: column;
+  justify-content: space-between;
 }
 
 .st-row-a {
   width: 276px;
-  height: 32px;
+  height: 30px;
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
 }
 
 .st-title {
+  width: 192px;
   font-size: 22px;
   font-weight: bold;
+  color: #94a3b8;
   lines: 1;
+  text-overflow: ellipsis;
 }
 
 .st-badge {
@@ -621,7 +617,11 @@ export default {
 }
 
 .q-block-c {
+  width: 276px;
+  height: 62px;
   margin-top: 10px;
+  flex-direction: column;
+  justify-content: center;
 }
 
 .q-divider {
@@ -639,9 +639,17 @@ export default {
   align-items: center;
 }
 
-.q-brand {
+.q-brand-g {
   font-size: 20px;
   font-weight: bold;
+  color: #38bdf8;
+  lines: 1;
+}
+
+.q-brand-c {
+  font-size: 20px;
+  font-weight: bold;
+  color: #c084fc;
   lines: 1;
 }
 
@@ -673,22 +681,7 @@ export default {
 .bar-fill {
   height: 12px;
   border-radius: 6px;
-}
-
-.fill-cyan {
   background-color: #38bdf8;
-}
-
-.fill-violet {
-  background-color: #a78bfa;
-}
-
-.fill-amber {
-  background-color: #fbbf24;
-}
-
-.fill-rose {
-  background-color: #fb7185;
 }
 
 .q-foot {
@@ -731,41 +724,5 @@ export default {
   font-weight: bold;
   color: #e0f2fe;
   lines: 1;
-}
-
-.txt-cyan {
-  color: #38bdf8;
-}
-
-.txt-cyan-bright {
-  color: #7dd3fc;
-}
-
-.txt-violet {
-  color: #c084fc;
-}
-
-.txt-violet-bright {
-  color: #d8b4fe;
-}
-
-.txt-magenta {
-  color: #f0abfc;
-}
-
-.txt-amber {
-  color: #fcd34d;
-}
-
-.txt-rose {
-  color: #fda4af;
-}
-
-.txt-emerald {
-  color: #86efac;
-}
-
-.txt-muted {
-  color: #94a3b8;
 }
 </style>

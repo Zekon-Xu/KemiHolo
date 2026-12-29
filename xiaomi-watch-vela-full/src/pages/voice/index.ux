@@ -7,12 +7,12 @@
 
     <!-- Recording Control Stage -->
     <div class="mic-stage" @click="toggleListening">
-      <div class="mic-halo {{listening ? 'halo-pulse' : 'halo-idle'}}">
-        <div class="mic-core {{listening ? 'core-active' : 'core-paused'}}">
+      <div class="mic-halo" style="background-color: {{haloBg}}; border-color: {{haloBorder}};">
+        <div class="mic-core" style="background-color: {{coreBg}};">
           <text class="mic-label">{{listening ? '收音' : '暂停'}}</text>
         </div>
       </div>
-      <text class="status-line {{errorText ? 'txt-rose' : listening ? 'txt-cyan' : 'txt-emerald'}}">{{statusLabel}}</text>
+      <text class="status-line" style="color: {{statusColor}};">{{statusLabel}}</text>
     </div>
 
     <!-- Live Recognized Chinese Transcript Box -->
@@ -23,7 +23,7 @@
 
     <!-- Action Controls: Confirm Send / Retry / Cancel -->
     <div class="actions-wrap">
-      <div class="send-btn {{hasTranscript ? 'send-ready' : 'send-dim'}}" @click="confirmSend">
+      <div class="send-btn" style="background-color: {{sendBg}}; border-color: {{sendBorder}};" @click="confirmSend">
         <text class="send-txt">[确认发送]</text>
       </div>
       <div class="sub-actions">
@@ -63,6 +63,12 @@ export default {
   private: {
     contextLabel: '腕上借麦语音',
     listening: false,
+    haloBg: '#0f172a',
+    haloBorder: '#334155',
+    coreBg: '#1e293b',
+    statusColor: '#34d399',
+    sendBg: '#0f1f24',
+    sendBorder: '#1e3a3a',
     recognizedText: '',
     errorText: '',
     hasTranscript: false,
@@ -147,6 +153,13 @@ export default {
       this.recognizedText = combined
       this.hasTranscript = true
     }
+
+    this.haloBg = this.listening ? '#082f49' : '#0f172a'
+    this.haloBorder = this.listening ? '#38bdf8' : '#334155'
+    this.coreBg = this.listening ? '#0284c7' : '#1e293b'
+    this.statusColor = this.errorText ? '#fb7185' : this.listening ? '#38bdf8' : '#34d399'
+    this.sendBg = this.hasTranscript ? '#064e3b' : '#0f1f24'
+    this.sendBorder = this.hasTranscript ? '#34d399' : '#1e3a3a'
 
     if (this.errorText) {
       this.statusLabel = `提示: ${this.errorText}`

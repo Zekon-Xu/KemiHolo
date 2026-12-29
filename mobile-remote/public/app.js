@@ -377,6 +377,7 @@ function syncViewportSafeInsetsToStage() {
     const r = els.stageTopHud.getBoundingClientRect();
     if (r.height > 0 && r.bottom > 0) {
       safeTopRatio = Math.min(0.28, Math.max(0.04, r.bottom / vh));
+      document.documentElement.style.setProperty('--hud-bottom', `${Math.ceil(r.bottom + 8)}px`);
     }
   }
   if (els.stageBottomBar) {
@@ -450,6 +451,11 @@ function syncBackgroundDOM() {
 }
 
 function syncOverlayWalkAwayState() {
+  const anyOverlayPanelOpen = Boolean(
+    state.qaOpen || state.quotaSheetOpen || state.modelsDrawerOpen,
+  );
+  document.body?.classList.toggle('overlay-panel-open', anyOverlayPanelOpen);
+
   // Strictly & ONLY the Left-Click / Single-Tap Realtime Quota & Multi-Device Sessions sheet (#quotaSessionsSheet)
   // triggers character dissolve! Stage Settings / Brightness Drawer, Quick-Ask Mini Chat, and Context Menu keep her 100% visible.
   const isQuotaSheetOpen = Boolean(
@@ -2794,7 +2800,7 @@ window.__agyWebApp = {
 };
 
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js?v=5.0').catch(() => {});
+  navigator.serviceWorker.register('/sw.js?v=5.2').catch(() => {});
 }
 
 // Boot sequence

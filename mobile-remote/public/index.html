@@ -11,7 +11,7 @@
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <title>AGY 3D Holo Stage · 全息伴侣与多端智能中枢</title>
-  <link rel="stylesheet" href="/styles.css?v=5.1" />
+  <link rel="stylesheet" href="/styles.css?v=5.2" />
 </head>
 <body>
   <!-- Custom Stage Background Layer (visible when backgroundMode is 'color' or 'image') -->
@@ -109,7 +109,6 @@
       <div class="qa-head-left">
         <span class="qa-badge-dot"></span>
         <span id="qaWindowTitle" class="qa-title">⚡ 快问小窗</span>
-        <select id="qaDeviceSelect" class="qa-mini-select" aria-label="派发目标在线设备" title="目标 AGY 在线电脑"></select>
       </div>
       <div class="qa-head-actions">
         <button id="qaNewConvBtn" class="qa-head-btn" type="button" title="重置并开启新临时对话">+ 新对话</button>
@@ -118,6 +117,10 @@
     </div>
 
     <div class="qa-options-bar">
+      <div class="qa-target-row">
+        <span class="qa-target-label">🖥️ 目标设备</span>
+        <select id="qaDeviceSelect" class="qa-mini-select" aria-label="派发目标在线设备" title="目标 AGY 在线电脑"></select>
+      </div>
       <select id="qaFamilySelect" class="qa-opt-select" aria-label="Gemini 模型系列" title="选择 Gemini 模型系列 (Hydrogen → Helium → Neon → Carbon)">
         <option value="hydrogen">Hydrogen 氢 (极速)</option>
         <option value="helium" selected>Helium 氦 (均衡)</option>
@@ -478,6 +481,6 @@
   <!-- 60-FPS Pointer & Mobile Fingertip Particle Trail Overlay Canvas -->
   <canvas id="webCursorTrailCanvas" class="cursor-trail-canvas" aria-hidden="true"></canvas>
 
-  <script type="module" src="/app.js?v=5.1"></script>
+  <script type="module" src="/app.js?v=5.2"></script>
 </body>
 </html>
