@@ -1,6 +1,19 @@
 package com.kemiholo.companion
 
+import android.Manifest
+import android.app.Activity
+import android.app.KeyguardManager
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.speech.SpeechRecognizer
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.kemiholo.core.HoloPrefsStore
 import com.kemiholo.core.HubApiClient
 import com.kemiholo.core.NativeSpeechHelper
@@ -25,16 +38,19 @@ import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Xiaomi Vela `@system.interconnect` Companion Gateway (`com.kemiholo.companion`)
  *
- * Dual-Transport Architecture (Zero-Root, Zero-AstroBox Required):
- * 1. Direct Bluetooth Protobuf `THIRDPARTY_APP` (`Command Type 20`) via [XiaomiBandDirectClient] —
- *    works 100% standalone on any Android phone using saved `MAC` + `AuthKey` without MiWearBridge or AstroBox.
- * 2. Xiaomi Mi Fitness `XMS_WEARABLE_SERVICE` (`com.mi.health` / `com.xiaomi.wearable`) —
- *    coexists seamlessly when Mi Fitness holds the Bluetooth link.
+ * Daily Coexistence-First Architecture:
+ * 1. Primary Daily Channel: Official Xiaomi Mi Fitness `XMS_WEARABLE_SERVICE` (`com.mi.health` / `com.xiaomi.wearable`) —
+ *    100% seamless coexistence with 《小米运动健康》 (never requires uninstalling or disconnecting Mi Fitness!).
+ * 2. Temporary 3-Second OTA Flasher / Optional Debug Channel: [XiaomiBandDirectClient] —
+ *    disabled in background by default (`isDirectInterconnectEnabled = false`) and auto-releases RFCOMM/BLE
+ *    1.5s after `.rpk` OTA install completes so Bluetooth immediately returns to 《小米运动健康》.
  * 3. Isolated localhost-only JSON verification bridge at `127.0.0.1:19549` for ADB E2E tests.
  */
 class VelaInterconnectGateway(
@@ -42,16 +58,40 @@ class VelaInterconnectGateway(
     private val prefs: HoloPrefsStore,
     private val hubClient: HubApiClient
 ) {
+    interface ForegroundUiBridge {
+        fun getForegroundActivity(): Activity?
+        fun isActivityResumed(): Boolean
+        fun requestMicPermissionAndStartBandVoice(autoSubmit: Boolean, onDenied: () -> Unit)
+        fun onBandVoiceListeningStarted()
+        fun onBandVoicePartial(partialText: String)
+        fun onBandVoiceFinal(finalText: String, autoSubmit: Boolean): Boolean
+        fun onBandVoiceStoppedOrError(errorMsg: String?)
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newCachedThreadPool()
     private val speechHelper = NativeSpeechHelper(context.applicationContext)
     private val connectedBandNodes = ConcurrentHashMap<String, String>() // nodeId -> nodeName
+    private val listenerConfirmedNodes = ConcurrentHashMap.newKeySet<String>()
     private val lastHapticAtByEvent = ConcurrentHashMap<String, Long>()
     private val running = AtomicBoolean(false)
 
     val directClient = XiaomiBandDirectClient(context.applicationContext)
 
     private var loopbackServer: ServerSocket? = null
+    private var xmsWatchdog: ScheduledExecutorService? = null
+
+    @Volatile
     private var xmsServiceBound: Boolean = false
+
+    @Volatile
+    private var xmsPermissionGranted: Boolean = false
+
+    @Volatile
+    private var lastAddListenerStatus: Int = 0
+
+    @Volatile
+    private var foregroundUiBridge: ForegroundUiBridge? = null
 
     @Volatile
     var lastCommandSummary: String = "等待手环指令"
@@ -61,8 +101,8 @@ class VelaInterconnectGateway(
         directClient.messageListener = object : XiaomiBandDirectClient.InterconnectMessageListener {
             override fun onDirectSessionReady(deviceName: String, mac: String) {
                 ioExecutor.execute {
-                    val snap = hubClient.fetchBandCompactSnapshotFast(includeArchived = true)
-                    directClient.sendDirectInterconnectJson(snap.toString())
+                    val quota = hubClient.fetchBandQuotaFast()
+                    directClient.sendDirectInterconnectJson(quota.toString())
                 }
             }
 
@@ -84,7 +124,13 @@ class VelaInterconnectGateway(
             }
 
             override fun onDirectDisconnected(reason: String) {
-                // Auto-fallback to XMS_WEARABLE_SERVICE if Mi Fitness took over the Bluetooth link
+                // Bluetooth released back to Xiaomi Mi Fitness (com.mi.health) — re-verify XMS nodes
+                ioExecutor.execute {
+                    bindXiaomiWearableSdk(forceRebind = false)
+                    discoverAndRegisterBandNodes(
+                        allowPermissionPrompt = foregroundUiBridge?.isActivityResumed() == true
+                    )
+                }
             }
         }
     }
@@ -92,12 +138,15 @@ class VelaInterconnectGateway(
     private val serviceListener = object : OnServiceConnectionListener {
         override fun onServiceConnected() {
             xmsServiceBound = true
-            discoverAndRegisterBandNodes()
+            discoverAndRegisterBandNodes(
+                allowPermissionPrompt = foregroundUiBridge?.isActivityResumed() == true
+            )
         }
 
         override fun onServiceDisconnected() {
             xmsServiceBound = false
             connectedBandNodes.clear()
+            listenerConfirmedNodes.clear()
         }
     }
 
@@ -108,22 +157,51 @@ class VelaInterconnectGateway(
             ""
         }
         val parsed = parseIncomingBandJson(rawStr) ?: return@OnMessageReceivedListener
+        if (nodeId != null && nodeId.isNotBlank()) {
+            connectedBandNodes.putIfAbsent(nodeId, "Xiaomi Band 9 Pro")
+            listenerConfirmedNodes.add(nodeId)
+        }
         ioExecutor.execute {
             handleBandCommand(parsed) { replyJson ->
-                sendToSingleBandNode(nodeId, replyJson.toString())
+                if (!nodeId.isNullOrBlank()) {
+                    sendToSingleBandNode(nodeId, replyJson.toString())
+                } else {
+                    broadcastJsonToBand(replyJson)
+                }
             }
+        }
+    }
+
+    fun attachForegroundUiBridge(bridge: ForegroundUiBridge) {
+        foregroundUiBridge = bridge
+    }
+
+    fun detachForegroundUiBridge(bridge: ForegroundUiBridge) {
+        if (foregroundUiBridge === bridge) {
+            foregroundUiBridge = null
+        }
+    }
+
+    fun onForegroundActivityResumed() {
+        ioExecutor.execute {
+            val apiClient = ApiClient.getInstance(context)
+            bindXiaomiWearableSdk(forceRebind = !apiClient.isServiceConnected)
+            discoverAndRegisterBandNodes(allowPermissionPrompt = true)
         }
     }
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
-        bindXiaomiWearableSdk()
+        bindXiaomiWearableSdk(forceRebind = false)
         maybeAutoConnectDirectProtobuf()
+        startXmsKeepaliveWatchdog()
         startLocalhostTestBridge()
     }
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        xmsWatchdog?.shutdownNow()
+        xmsWatchdog = null
         speechHelper.destroy()
         directClient.disconnect("gateway_stopped")
         try {
@@ -144,17 +222,190 @@ class VelaInterconnectGateway(
         } catch (_: Throwable) {
         }
         connectedBandNodes.clear()
+        listenerConfirmedNodes.clear()
+    }
+
+    private fun startXmsKeepaliveWatchdog() {
+        xmsWatchdog?.shutdownNow()
+        val scheduler = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "KemiHolo-XmsWatchdog").apply { isDaemon = true }
+        }
+        xmsWatchdog = scheduler
+        scheduler.scheduleWithFixedDelay({
+            if (!running.get()) return@scheduleWithFixedDelay
+            try {
+                val apiClient = ApiClient.getInstance(context)
+                val connected = apiClient.isServiceConnected
+                xmsServiceBound = connected
+                val needsRediscover = !connected ||
+                    connectedBandNodes.isEmpty() ||
+                    !listenerConfirmedNodes.containsAll(connectedBandNodes.keys)
+                if (needsRediscover) {
+                    bindXiaomiWearableSdk(forceRebind = !connected)
+                    discoverAndRegisterBandNodes(
+                        allowPermissionPrompt = foregroundUiBridge?.isActivityResumed() == true
+                    )
+                }
+            } catch (_: Throwable) {
+            }
+        }, 8, 10, TimeUnit.SECONDS)
     }
 
     fun refreshBandConnection() {
         ioExecutor.execute {
-            bindXiaomiWearableSdk()
-            discoverAndRegisterBandNodes()
+            val apiClient = ApiClient.getInstance(context)
+            bindXiaomiWearableSdk(forceRebind = !apiClient.isServiceConnected)
+            discoverAndRegisterBandNodes(
+                allowPermissionPrompt = foregroundUiBridge?.isActivityResumed() == true
+            )
             maybeAutoConnectDirectProtobuf()
         }
     }
 
+    /**
+     * Explicit 1-tap foreground action (`🔗 授权并重连小米运动健康`):
+     * Releases any temporary direct RFCOMM link, rebinds `XMS_WEARABLE_SERVICE`, discovers connected
+     * Mi Fitness nodes, requests `Permission.DEVICE_MANAGER` + `Permission.NOTIFY` authorization popup,
+     * registers `MessageApi.addListener`, and pushes an immediate `< 180B` QUOTA sync!
+     */
+    fun requestMiFitnessAuthorization(onResult: (Boolean, String) -> Unit) {
+        ioExecutor.execute {
+            XiaomiAuthKeyFetcher.setDirectInterconnectEnabled(context, false)
+            if (directClient.isAuthenticatedReady) {
+                directClient.disconnect("release_for_mifitness_auth")
+            }
+
+            val apiClient = ApiClient.getInstance(context)
+            if (!apiClient.onServiceConnectionListener.contains(serviceListener)) {
+                apiClient.onServiceConnectionListener.add(serviceListener)
+            }
+            val bindOk = apiClient.forceRebindService()
+            for (waitStep in 0 until 15) {
+                if (apiClient.isServiceConnected) break
+                try {
+                    Thread.sleep(120)
+                } catch (_: Throwable) {
+                    break
+                }
+            }
+            xmsServiceBound = apiClient.isServiceConnected
+            if (!apiClient.isServiceConnected) {
+                val msg = if (!bindOk) {
+                    "⚠️ 未检测到《小米运动健康》穿戴互联服务，请确认手机已安装并打开《小米运动健康》。"
+                } else {
+                    "🟡 正在唤醒《小米运动健康》后台服务，请先打开一次《小米运动健康》确认手环已连接后再点重连。"
+                }
+                mainHandler.post { onResult(false, msg) }
+                return@execute
+            }
+
+            Wearable.getNodeApi(context).getConnectedNodes(object : BaseApi.Callback<MutableList<Node>> {
+                override fun onSuccess(nodes: MutableList<Node>?) {
+                    if (nodes.isNullOrEmpty()) {
+                        mainHandler.post {
+                            onResult(
+                                false,
+                                "🟡 《小米运动健康》服务已连通，但暂未发现已连接的手环 — 请打开《小米运动健康》确认手环显示「已连接」后再点一次。"
+                            )
+                        }
+                        return
+                    }
+                    val first = nodes[0]
+                    val firstId = first.id.orEmpty()
+                    val firstName = first.name?.ifBlank { "Xiaomi Smart Band 9 Pro" } ?: "Xiaomi Smart Band 9 Pro"
+
+                    for (n in nodes) {
+                        val nid = n.id ?: continue
+                        val nname = n.name?.ifBlank { "Xiaomi Smart Band 9 Pro" } ?: "Xiaomi Smart Band 9 Pro"
+                        connectedBandNodes[nid] = nname
+                        registerMessageListenerImmediate(nid)
+                        subscribeConnectionDataItemSafe(nid, nname)
+                    }
+
+                    val authApi = Wearable.getAuthApi(context)
+                    val perms = arrayOf(Permission.DEVICE_MANAGER, Permission.NOTIFY)
+                    authApi.requestPermission(firstId, perms, object : BaseApi.Callback<Array<Permission>> {
+                        override fun onSuccess(granted: Array<Permission>?) {
+                            xmsPermissionGranted = true
+                            registerMessageListenerImmediate(firstId)
+                            subscribeConnectionDataItemSafe(firstId, firstName)
+                            ioExecutor.execute {
+                                val quota = hubClient.fetchBandQuotaFast()
+                                sendToSingleBandNode(firstId, quota.toString())
+                            }
+                            mainHandler.post {
+                                onResult(
+                                    true,
+                                    "🟢 已与《小米运动健康》建立共存互联通道 ($firstName)！权限与双向监听已就绪，手环端点击 [刷新额度] 即可秒同步。"
+                                )
+                            }
+                        }
+
+                        override fun onFailure(status: Status?) {
+                            // Try requesting DEVICE_MANAGER alone in case only NOTIFY was declined
+                            authApi.requestPermission(
+                                firstId,
+                                arrayOf(Permission.DEVICE_MANAGER),
+                                object : BaseApi.Callback<Array<Permission>> {
+                                    override fun onSuccess(g2: Array<Permission>?) {
+                                        xmsPermissionGranted = true
+                                        registerMessageListenerImmediate(firstId)
+                                        ioExecutor.execute {
+                                            sendToSingleBandNode(firstId, hubClient.fetchBandQuotaFast().toString())
+                                        }
+                                        mainHandler.post {
+                                            onResult(
+                                                true,
+                                                "🟢 已连接《小米运动健康》节点 ($firstName) 并完成穿戴数据通信授权！"
+                                            )
+                                        }
+                                    }
+
+                                    override fun onFailure(st2: Status?) {
+                                        registerMessageListenerImmediate(firstId)
+                                        val code = st2?.code ?: status?.code ?: -1
+                                        val hint = describeXmsStatus(code)
+                                        mainHandler.post {
+                                            onResult(
+                                                listenerConfirmedNodes.contains(firstId),
+                                                if (listenerConfirmedNodes.contains(firstId)) {
+                                                    "🟢 已注册《小米运动健康》双向消息监听 ($firstName)！"
+                                                } else {
+                                                    "⚠️ 小米运动健康返回状态 ($code: $hint) — 请确认《小米运动健康》在前台允许设备管理权限。"
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    })
+                }
+
+                override fun onFailure(status: Status?) {
+                    val code = status?.code ?: -1
+                    mainHandler.post {
+                        onResult(false, "⚠️ 查询小米运动健康已连接设备失败 (code=$code: ${describeXmsStatus(code)})")
+                    }
+                }
+            })
+        }
+    }
+
+    private fun describeXmsStatus(code: Int): String = when (code) {
+        0 -> "成功"
+        -1 -> "已取消授权"
+        -2 -> "连接超时"
+        -4 -> "手环蓝牙未连接"
+        -5 -> "未安装小米运动健康"
+        -6 -> "RPK 与手机 APK 签名证书不一致"
+        -7 -> "需在小米运动健康弹窗中允许权限"
+        -8 -> "手环端尚未安装或启动 KemiHolo 快应用"
+        else -> "状态码 $code"
+    }
+
     private fun maybeAutoConnectDirectProtobuf() {
+        // Daily default is strictly FALSE so we NEVER hijack Bluetooth from Xiaomi Mi Fitness!
         if (!XiaomiAuthKeyFetcher.isDirectInterconnectEnabled(context)) return
         if (directClient.isAuthenticatedReady) return
         val mac = XiaomiAuthKeyFetcher.loadSavedMac(context)
@@ -166,16 +417,23 @@ class VelaInterconnectGateway(
 
     fun getStatusText(): String {
         val directSummary = directClient.getActiveSummary()
+        val apiConnected = runCatching { ApiClient.getInstance(context).isServiceConnected }.getOrDefault(xmsServiceBound)
+        xmsServiceBound = apiConnected
         return when {
-            directSummary != null -> {
-                "🟢 已建立手环直连加密通道: $directSummary (最近: $lastCommandSummary)"
-            }
             connectedBandNodes.isNotEmpty() -> {
                 val names = connectedBandNodes.values.joinToString(", ")
-                "🟢 已通过小米运动健康连接: $names (最近: $lastCommandSummary)"
+                val listenTag = if (listenerConfirmedNodes.isNotEmpty()) "双向监听已激活" else "监听握手中(${describeXmsStatus(lastAddListenerStatus)})"
+                "🟢 已通过《小米运动健康》共存连接: $names · $listenTag (最近: $lastCommandSummary)"
             }
-            xmsServiceBound -> "🟡 小米运动健康服务已就绪（也可点击「⌚ 手环直装」一键刷入 .rpk 或开启蓝牙直连）"
-            else -> "⚪ 待连接手环 · 点击「⌚ 手环直装」可免 AstroBox 一键取 Key 刷入 .rpk 并开启蓝牙直连"
+            directSummary != null -> {
+                "🟡 临时调试蓝牙直连中: $directSummary（日常建议释放并交由《小米运动健康》共存托管）"
+            }
+            apiConnected -> {
+                "🟡 《小米运动健康》服务已绑定 · 请确认手环在《小米运动健康》中处于已连接状态，或点「授权并重连小米运动健康」"
+            }
+            else -> {
+                "⚪ 待连接《小米运动健康》 · 无需卸载运动健康，刷完包后打开《小米运动健康》即可自动共存同步"
+            }
         }
     }
 
@@ -197,45 +455,48 @@ class VelaInterconnectGateway(
         }
         lastHapticAtByEvent[event] = now
 
+        val cleanTitle = HubApiClient.sanitizeForVelaFont(title).take(36).ifBlank { "AGY 状态提醒" }
         val alert = JSONObject()
             .put("type", "HAPTIC_ALERT")
             .put("event", event)
-            .put("title", title.take(36))
+            .put("title", cleanTitle)
             .put("vibe", if (event == "error") "double" else vibe)
         broadcastJsonToBand(alert)
 
-        // Also send system wearable notify via Xiaomi NotifyApi if connected
+        // Plain Chinese prefix without emojis so Band 9 Pro system notification never renders tofu boxes!
         val notifyPrefix = when (event) {
-            "celebrate" -> "🎉 任务完成"
-            "error" -> "❗ 会话异常"
-            "waiting_input" -> "❓ 等待确认"
+            "celebrate" -> "[完成] AGY 任务完成"
+            "error" -> "[异常] AGY 会话异常"
+            "waiting_input" -> "[待确认] AGY 等待确认"
             else -> "KemiHolo"
         }
         for (nodeId in connectedBandNodes.keys) {
             try {
-                Wearable.getNotifyApi(context).sendNotify(nodeId, notifyPrefix, title.take(60)) {}
+                Wearable.getNotifyApi(context).sendNotify(nodeId, notifyPrefix, cleanTitle) {}
             } catch (_: Throwable) {
             }
         }
     }
 
-    private fun bindXiaomiWearableSdk() {
+    private fun bindXiaomiWearableSdk(forceRebind: Boolean) {
         try {
             val apiClient = ApiClient.getInstance(context)
             if (!apiClient.onServiceConnectionListener.contains(serviceListener)) {
                 apiClient.onServiceConnectionListener.add(serviceListener)
             }
-            val opened = apiClient.openService()
+            val opened = if (forceRebind) apiClient.forceRebindService() else apiClient.openService()
             xmsServiceBound = apiClient.isServiceConnected || opened
             if (apiClient.isServiceConnected) {
-                discoverAndRegisterBandNodes()
+                discoverAndRegisterBandNodes(
+                    allowPermissionPrompt = foregroundUiBridge?.isActivityResumed() == true
+                )
             }
         } catch (_: Throwable) {
             xmsServiceBound = false
         }
     }
 
-    private fun discoverAndRegisterBandNodes() {
+    private fun discoverAndRegisterBandNodes(allowPermissionPrompt: Boolean) {
         try {
             val nodeApi = Wearable.getNodeApi(context)
             nodeApi.getConnectedNodes(object : BaseApi.Callback<MutableList<Node>> {
@@ -243,8 +504,12 @@ class VelaInterconnectGateway(
                     if (nodes.isNullOrEmpty()) return
                     for (node in nodes) {
                         val nodeId = node.id ?: continue
-                        val nodeName = node.name?.ifBlank { "Xiaomi Band 9 Pro" } ?: "Xiaomi Band 9 Pro"
-                        authorizeAndSubscribeNode(nodeId, nodeName)
+                        val nodeName = node.name?.ifBlank { "Xiaomi Smart Band 9 Pro" } ?: "Xiaomi Smart Band 9 Pro"
+                        // 1. Register MessageApi listener IMMEDIATELY and UNCONDITIONALLY!
+                        connectedBandNodes[nodeId] = nodeName
+                        registerMessageListenerImmediate(nodeId)
+                        // 2. Check / request XMS permissions and subscribe connection state in parallel
+                        ensurePermissionsAndSubscribeNode(nodeId, nodeName, allowPermissionPrompt)
                     }
                 }
 
@@ -254,60 +519,96 @@ class VelaInterconnectGateway(
         }
     }
 
-    private fun authorizeAndSubscribeNode(nodeId: String, nodeName: String) {
+    private fun registerMessageListenerImmediate(nodeId: String) {
+        try {
+            Wearable.getMessageApi(context).addListener(nodeId, messageReceiver) { status ->
+                val code = status?.code ?: -1
+                lastAddListenerStatus = code
+                if (status != null && status.isSuccess) {
+                    listenerConfirmedNodes.add(nodeId)
+                    ioExecutor.execute {
+                        val quota = hubClient.fetchBandQuotaFast()
+                        sendToSingleBandNode(nodeId, quota.toString())
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun subscribeConnectionDataItemSafe(nodeId: String, nodeName: String) {
+        try {
+            val nodeApi = Wearable.getNodeApi(context)
+            nodeApi.query(nodeId, DataItem.ITEM_CONNECTION, object : BaseApi.Callback<DataQueryResult> {
+                override fun onSuccess(res: DataQueryResult?) {
+                    if (res == null || res.isConnected) {
+                        connectedBandNodes[nodeId] = nodeName
+                    }
+                }
+
+                override fun onFailure(status: Status?) {}
+            })
+            nodeApi.subscribe(nodeId, DataItem.ITEM_CONNECTION) { _, _, subResult ->
+                if (subResult != null && subResult.connectedStatus == 0) {
+                    connectedBandNodes.remove(nodeId)
+                    listenerConfirmedNodes.remove(nodeId)
+                } else {
+                    connectedBandNodes[nodeId] = nodeName
+                    if (!listenerConfirmedNodes.contains(nodeId)) {
+                        registerMessageListenerImmediate(nodeId)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun ensurePermissionsAndSubscribeNode(
+        nodeId: String,
+        nodeName: String,
+        allowPermissionPrompt: Boolean
+    ) {
         val authApi = Wearable.getAuthApi(context)
         val perms = arrayOf(Permission.DEVICE_MANAGER, Permission.NOTIFY)
         authApi.checkPermissions(nodeId, perms, object : BaseApi.Callback<Array<Boolean>> {
             override fun onSuccess(results: Array<Boolean>?) {
-                val allGranted = results != null && results.all { it == true }
+                val allGranted = !results.isNullOrEmpty() && results.all { it == true }
                 if (allGranted) {
-                    attachNodeListeners(nodeId, nodeName)
-                } else {
+                    xmsPermissionGranted = true
+                    subscribeConnectionDataItemSafe(nodeId, nodeName)
+                    if (!listenerConfirmedNodes.contains(nodeId)) {
+                        registerMessageListenerImmediate(nodeId)
+                    }
+                } else if (allowPermissionPrompt) {
                     authApi.requestPermission(nodeId, perms, object : BaseApi.Callback<Array<Permission>> {
                         override fun onSuccess(granted: Array<Permission>?) {
-                            attachNodeListeners(nodeId, nodeName)
+                            xmsPermissionGranted = true
+                            registerMessageListenerImmediate(nodeId)
+                            subscribeConnectionDataItemSafe(nodeId, nodeName)
                         }
 
                         override fun onFailure(status: Status?) {
-                            // Even if NOTIFY is not granted yet, try attaching MessageApi listener
-                            attachNodeListeners(nodeId, nodeName)
+                            registerMessageListenerImmediate(nodeId)
                         }
                     })
                 }
             }
 
             override fun onFailure(status: Status?) {
-                attachNodeListeners(nodeId, nodeName)
-            }
-        })
-    }
+                if (allowPermissionPrompt) {
+                    authApi.requestPermission(nodeId, perms, object : BaseApi.Callback<Array<Permission>> {
+                        override fun onSuccess(granted: Array<Permission>?) {
+                            xmsPermissionGranted = true
+                            registerMessageListenerImmediate(nodeId)
+                            subscribeConnectionDataItemSafe(nodeId, nodeName)
+                        }
 
-    private fun attachNodeListeners(nodeId: String, nodeName: String) {
-        val nodeApi = Wearable.getNodeApi(context)
-        nodeApi.query(nodeId, DataItem.ITEM_CONNECTION, object : BaseApi.Callback<DataQueryResult> {
-            override fun onSuccess(res: DataQueryResult?) {
-                connectedBandNodes[nodeId] = nodeName
-                try {
-                    nodeApi.subscribe(nodeId, DataItem.ITEM_CONNECTION) { _, _, subResult ->
-                        if (subResult != null && subResult.connectedStatus == 0) {
-                            connectedBandNodes.remove(nodeId)
-                        } else {
-                            connectedBandNodes[nodeId] = nodeName
+                        override fun onFailure(st2: Status?) {
+                            registerMessageListenerImmediate(nodeId)
                         }
-                    }
-                } catch (_: Throwable) {
-                }
-                Wearable.getMessageApi(context).addListener(nodeId, messageReceiver) { status ->
-                    if (status != null && status.isSuccess) {
-                        ioExecutor.execute {
-                            val snap = hubClient.fetchBandCompactSnapshotFast(includeArchived = true)
-                            sendToSingleBandNode(nodeId, snap.toString())
-                        }
-                    }
+                    })
                 }
             }
-
-            override fun onFailure(status: Status?) {}
         })
     }
 
@@ -322,9 +623,9 @@ class VelaInterconnectGateway(
     }
 
     /**
-     * Core Xiaomi Smart Band 9 Pro `@system.interconnect` protocol processor.
-     * Supports PING, GET_SNAPSHOT, GET_THREAD, NEW_SESSION, REPLY_SESSION,
-     * MANAGE_SESSION, VOICE_PTT_START, VOICE_PTT_STOP, VOICE_PTT_CANCEL.
+     * Core Xiaomi Smart Band 9 Pro & Smartwatch Vela `@system.interconnect` protocol processor.
+     * Supports ultra-slim `GET_QUOTA` (`< 180B` `QUOTA`) + foreground `PHONE_VOICE_TOGGLE` / `VOICE_PTT_START`
+     * (`< 80B` `V` status -> opens & submits directly on Phone APK!), plus full 5-page Smartwatch commands.
      */
     fun handleBandCommand(cmdJson: JSONObject, emitToBand: (JSONObject) -> Unit) {
         val cmd = cmdJson.optString("cmd").trim().uppercase()
@@ -332,10 +633,21 @@ class VelaInterconnectGateway(
         lastCommandSummary = cmd
 
         when (cmd) {
+            "GET_QUOTA" -> {
+                val quota = hubClient.fetchBandQuotaFast()
+                emitToBand(quota)
+            }
+
             "PING" -> {
-                val snap = hubClient.fetchBandCompactSnapshotFast(includeArchived = true)
-                snap.put("pongTs", cmdJson.optLong("ts", System.currentTimeMillis()))
-                emitToBand(snap)
+                if (cmdJson.optBoolean("lite", false)) {
+                    val quota = hubClient.fetchBandQuotaFast()
+                    quota.put("pongTs", cmdJson.optLong("ts", System.currentTimeMillis()))
+                    emitToBand(quota)
+                } else {
+                    val snap = hubClient.fetchBandCompactSnapshotFast(includeArchived = true)
+                    snap.put("pongTs", cmdJson.optLong("ts", System.currentTimeMillis()))
+                    emitToBand(snap)
+                }
             }
 
             "GET_SNAPSHOT" -> {
@@ -407,60 +719,16 @@ class VelaInterconnectGateway(
                 emitToBand(hubClient.fetchBandCompactSnapshotFast(includeArchived = true))
             }
 
+            "PHONE_VOICE_TOGGLE" -> {
+                if (speechHelper.isListening) {
+                    speechHelper.stopListening()
+                } else {
+                    handleBandVoiceStart(cmdJson, forcePhoneOnly = true, emitToBand = emitToBand)
+                }
+            }
+
             "VOICE_PTT_START" -> {
-                emitToBand(
-                    JSONObject()
-                        .put("type", "VOICE_STATE")
-                        .put("listening", true)
-                        .put("partial", "")
-                        .put("final", "")
-                        .put("error", JSONObject.NULL)
-                )
-                speechHelper.startListening(object : NativeSpeechHelper.Callback {
-                    override fun onListeningStarted() {
-                        val state = JSONObject()
-                            .put("type", "VOICE_STATE")
-                            .put("listening", true)
-                            .put("partial", "")
-                            .put("final", "")
-                            .put("error", JSONObject.NULL)
-                        emitToBand(state)
-                        broadcastJsonToBand(state)
-                    }
-
-                    override fun onPartialText(partial: String) {
-                        val state = JSONObject()
-                            .put("type", "VOICE_STATE")
-                            .put("listening", true)
-                            .put("partial", partial)
-                            .put("final", "")
-                            .put("error", JSONObject.NULL)
-                        emitToBand(state)
-                        broadcastJsonToBand(state)
-                    }
-
-                    override fun onFinalText(finalText: String) {
-                        val state = JSONObject()
-                            .put("type", "VOICE_STATE")
-                            .put("listening", false)
-                            .put("partial", finalText)
-                            .put("final", finalText)
-                            .put("error", JSONObject.NULL)
-                        emitToBand(state)
-                        broadcastJsonToBand(state)
-                    }
-
-                    override fun onError(message: String) {
-                        val state = JSONObject()
-                            .put("type", "VOICE_STATE")
-                            .put("listening", false)
-                            .put("partial", "")
-                            .put("final", "")
-                            .put("error", message)
-                        emitToBand(state)
-                        broadcastJsonToBand(state)
-                    }
-                })
+                handleBandVoiceStart(cmdJson, forcePhoneOnly = false, emitToBand = emitToBand)
             }
 
             "VOICE_PTT_STOP" -> {
@@ -469,15 +737,265 @@ class VelaInterconnectGateway(
 
             "VOICE_PTT_CANCEL" -> {
                 speechHelper.cancelListening()
+                foregroundUiBridge?.onBandVoiceStoppedOrError(null)
+                val phoneOnly = cmdJson.optInt("phoneOnly", 0) == 1 || cmdJson.optBoolean("phoneOnly", false)
+                if (phoneOnly) {
+                    emitToBand(JSONObject().put("type", "V").put("st", "empty"))
+                } else {
+                    emitToBand(
+                        JSONObject()
+                            .put("type", "VOICE_STATE")
+                            .put("listening", false)
+                            .put("partial", "")
+                            .put("final", "")
+                            .put("error", JSONObject.NULL)
+                    )
+                }
+            }
+        }
+    }
+
+    private fun isPhoneScreenLockedOrOff(): Boolean {
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val locked = km?.isKeyguardLocked == true
+        val screenOff = pm != null && !pm.isInteractive
+        return locked || screenOff
+    }
+
+    private fun bringPhoneAppToForeground(autoSubmit: Boolean, requestMicPerm: Boolean) {
+        val openIntent = Intent(context, MobileMainActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            )
+            putExtra(EXTRA_BAND_VOICE_TRIGGER, true)
+            putExtra(EXTRA_BAND_VOICE_AUTO_SUBMIT, autoSubmit)
+            putExtra(EXTRA_BAND_VOICE_NEED_MIC_PERM, requestMicPerm)
+        }
+        try {
+            context.startActivity(openIntent)
+        } catch (_: Throwable) {
+            postBandVoiceFallbackNotification(openIntent)
+        }
+    }
+
+    private fun postBandVoiceFallbackNotification(openIntent: Intent) {
+        try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val pi = PendingIntent.getActivity(
+                context,
+                295,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notif = NotificationCompat.Builder(context, "kemiholo_session_alerts")
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("手环语音输入请求")
+                .setContentText("轻触打开 KemiHolo 立即语音提问")
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .build()
+            nm.notify(19549, notif)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun handleBandVoiceStart(
+        cmdJson: JSONObject,
+        forcePhoneOnly: Boolean,
+        emitToBand: (JSONObject) -> Unit
+    ) {
+        val phoneOnly = forcePhoneOnly ||
+            cmdJson.optInt("phoneOnly", 0) == 1 ||
+            cmdJson.optBoolean("phoneOnly", false)
+        val autoSubmit = phoneOnly ||
+            cmdJson.optInt("autoSend", 0) == 1 ||
+            cmdJson.optBoolean("autoSend", false)
+
+        // 1. If phone is locked or screen is off, Android 12+ blocks background microphone — inform wrist cleanly!
+        if (isPhoneScreenLockedOrOff()) {
+            val unlockReply = JSONObject().put("type", "V").put("st", "unlock")
+            emitToBand(unlockReply)
+            if (!phoneOnly) {
                 emitToBand(
                     JSONObject()
                         .put("type", "VOICE_STATE")
                         .put("listening", false)
                         .put("partial", "")
                         .put("final", "")
-                        .put("error", JSONObject.NULL)
+                        .put("error", "请解锁手机屏幕说话")
                 )
             }
+            return
+        }
+
+        // 2. Check RECORD_AUDIO permission; if missing, bring phone UI to front to prompt permission
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMicPerm) {
+            val ui = foregroundUiBridge
+            if (ui != null && ui.isActivityResumed()) {
+                mainHandler.post {
+                    ui.requestMicPermissionAndStartBandVoice(autoSubmit) {
+                        val denied = JSONObject().put("type", "V").put("st", "perm")
+                        emitToBand(denied)
+                        broadcastJsonToBand(denied)
+                    }
+                }
+            } else {
+                bringPhoneAppToForeground(autoSubmit = autoSubmit, requestMicPerm = true)
+                emitToBand(JSONObject().put("type", "V").put("st", "perm"))
+            }
+            return
+        }
+
+        // 3. Bring MobileMainActivity to foreground so Android 12+ TOP UID mic works & Quick-Ask opens on phone!
+        val wasAlreadyResumed = foregroundUiBridge?.isActivityResumed() == true
+        if (!wasAlreadyResumed) {
+            bringPhoneAppToForeground(autoSubmit = false, requestMicPerm = false)
+        }
+
+        val listeningTiny = JSONObject().put("type", "V").put("st", "listening")
+        emitToBand(listeningTiny)
+        if (!phoneOnly) {
+            emitToBand(
+                JSONObject()
+                    .put("type", "VOICE_STATE")
+                    .put("listening", true)
+                    .put("partial", "")
+                    .put("final", "")
+                    .put("error", JSONObject.NULL)
+            )
+        }
+
+        val startDelayMs = if (wasAlreadyResumed) 0L else 220L
+        mainHandler.postDelayed({
+            startMainThreadBandSpeechSession(
+                phoneOnly = phoneOnly,
+                autoSubmit = autoSubmit,
+                emitToBand = emitToBand
+            )
+        }, startDelayMs)
+    }
+
+    /**
+     * Starts a main-thread [SpeechRecognizer] session bound to the foreground [MobileMainActivity] when available,
+     * streaming partial text live into the phone's Quick-Ask input box and auto-submitting on the phone!
+     */
+    fun startMainThreadBandSpeechSession(
+        phoneOnly: Boolean = true,
+        autoSubmit: Boolean = true,
+        emitToBand: ((JSONObject) -> Unit)? = null
+    ) {
+        mainHandler.post {
+            val ui = foregroundUiBridge
+            val hostCtx: Context = ui?.getForegroundActivity() ?: context.applicationContext
+            ui?.onBandVoiceListeningStarted()
+
+            fun replyBand(pkt: JSONObject) {
+                if (emitToBand != null) {
+                    emitToBand(pkt)
+                }
+                broadcastJsonToBand(pkt)
+            }
+
+            speechHelper.startListening(
+                callback = object : NativeSpeechHelper.Callback {
+                    override fun onListeningStarted() {
+                        foregroundUiBridge?.onBandVoiceListeningStarted()
+                        replyBand(JSONObject().put("type", "V").put("st", "listening"))
+                        if (!phoneOnly) {
+                            replyBand(
+                                JSONObject()
+                                    .put("type", "VOICE_STATE")
+                                    .put("listening", true)
+                                    .put("partial", "")
+                                    .put("final", "")
+                                    .put("error", JSONObject.NULL)
+                            )
+                        }
+                    }
+
+                    override fun onPartialText(partial: String) {
+                        foregroundUiBridge?.onBandVoicePartial(partial)
+                        if (!phoneOnly) {
+                            replyBand(
+                                JSONObject()
+                                    .put("type", "VOICE_STATE")
+                                    .put("listening", true)
+                                    .put("partial", HubApiClient.sanitizeForVelaFont(partial))
+                                    .put("final", "")
+                                    .put("error", JSONObject.NULL)
+                            )
+                        }
+                    }
+
+                    override fun onFinalText(finalText: String) {
+                        val trimmed = finalText.trim()
+                        val submittedViaUi = foregroundUiBridge?.onBandVoiceFinal(trimmed, autoSubmit) == true
+                        if (autoSubmit && trimmed.isNotEmpty() && !submittedViaUi && prefs.isHubConfigured) {
+                            ioExecutor.execute {
+                                hubClient.sendNewQuickAsk(text = trimmed)
+                            }
+                        }
+                        // Tiny < 40B confirmation back to Band 9 Pro — NEVER send long conversation text!
+                        replyBand(JSONObject().put("type", "V").put("st", "sent"))
+                        if (!phoneOnly) {
+                            replyBand(
+                                JSONObject()
+                                    .put("type", "VOICE_STATE")
+                                    .put("listening", false)
+                                    .put("partial", HubApiClient.sanitizeForVelaFont(trimmed))
+                                    .put("final", HubApiClient.sanitizeForVelaFont(trimmed))
+                                    .put("error", JSONObject.NULL)
+                            )
+                        }
+                    }
+
+                    override fun onError(message: String) {
+                        onErrorCode(SpeechRecognizer.ERROR_CLIENT, message)
+                    }
+
+                    override fun onErrorCode(errorCode: Int, message: String) {
+                        foregroundUiBridge?.onBandVoiceStoppedOrError(message)
+                        val blockedByLockOrBg = errorCode == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+                            errorCode == SpeechRecognizer.ERROR_AUDIO ||
+                            isPhoneScreenLockedOrOff()
+                        if (blockedByLockOrBg) {
+                            val openIntent = Intent(context, MobileMainActivity::class.java).apply {
+                                addFlags(
+                                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                                )
+                                putExtra(EXTRA_BAND_VOICE_TRIGGER, true)
+                                putExtra(EXTRA_BAND_VOICE_AUTO_SUBMIT, autoSubmit)
+                            }
+                            postBandVoiceFallbackNotification(openIntent)
+                            replyBand(JSONObject().put("type", "V").put("st", "unlock"))
+                        } else {
+                            replyBand(JSONObject().put("type", "V").put("st", "empty"))
+                        }
+                        if (!phoneOnly) {
+                            replyBand(
+                                JSONObject()
+                                    .put("type", "VOICE_STATE")
+                                    .put("listening", false)
+                                    .put("partial", "")
+                                    .put("final", "")
+                                    .put("error", HubApiClient.sanitizeForVelaFont(message))
+                            )
+                        }
+                    }
+                },
+                language = "zh-CN",
+                hostContext = hostCtx
+            )
         }
     }
 
@@ -534,6 +1052,9 @@ class VelaInterconnectGateway(
                     .put("ok", true)
                     .put("package", context.packageName)
                     .put("xmsBound", xmsServiceBound)
+                    .put("xmsPermissionGranted", xmsPermissionGranted)
+                    .put("listenerConfirmedNodes", JSONArray(listenerConfirmedNodes.toList()))
+                    .put("directInterconnectDefaultEnabled", XiaomiAuthKeyFetcher.isDirectInterconnectEnabled(context))
                     .put("directProtobufReady", directClient.isAuthenticatedReady)
                     .put("directSummary", directClient.getActiveSummary() ?: JSONObject.NULL)
                     .put("connectedNodes", JSONArray(connectedBandNodes.values.toList()))
@@ -566,6 +1087,9 @@ class VelaInterconnectGateway(
 
     companion object {
         const val TEST_BRIDGE_PORT = 19549
+        const val EXTRA_BAND_VOICE_TRIGGER = "com.kemiholo.companion.EXTRA_BAND_VOICE_TRIGGER"
+        const val EXTRA_BAND_VOICE_AUTO_SUBMIT = "com.kemiholo.companion.EXTRA_BAND_VOICE_AUTO_SUBMIT"
+        const val EXTRA_BAND_VOICE_NEED_MIC_PERM = "com.kemiholo.companion.EXTRA_BAND_VOICE_NEED_MIC_PERM"
         private const val HAPTIC_COOLDOWN_MS = 5200L
 
         /**

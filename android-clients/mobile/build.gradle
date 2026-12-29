@@ -77,6 +77,7 @@ tasks.register("syncWebHubAssets", Sync) {
 tasks.register("syncWearRpkAsset", Sync) {
     from("${rootProject.projectDir}/../release") {
         include "KemiHolo-Band9Pro-1.0.0.rpk"
+        include "KemiHolo-Watch-Full-1.0.0.rpk"
     }
     into("${projectDir}/src/main/assets/wear")
 }

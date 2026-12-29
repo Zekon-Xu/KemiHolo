@@ -1,0 +1,940 @@
+<template>
+  <div class="page">
+    <!-- Cyber Watchface Header: Real-Time HH:MM Clock + Date/Battery + Keep-Screen-On + BLE Refresh -->
+    <div class="watch-header">
+      <div class="clock-col" @click="onRefresh">
+        <text class="clock-hm">{{clockHm}}</text>
+        <text class="clock-meta">{{dateWeekText}}{{batteryText}}</text>
+      </div>
+      <div class="header-right-col">
+        <div class="aod-pill {{keepScreenOn ? 'aod-on' : 'aod-off'}}" @click="toggleKeepScreenOn">
+          <text class="aod-txt {{keepScreenOn ? 'txt-cyan-bright' : 'txt-muted'}}">{{keepScreenOn ? '[常亮:开]' : '[常亮:关]'}}</text>
+        </div>
+        <div class="ble-mini-pill" @click="onRefresh">
+          <text class="ble-mini-txt {{bleOnline ? 'txt-green' : 'txt-amber'}}">{{bleShortText}}</text>
+          <text class="ble-refresh-txt">刷新</text>
+        </div>
+      </div>
+    </div>
+
+    <!-- Hero Per-Device / Aggregated Live Status Card -->
+    <div class="hero-card {{heroCardClass}}">
+      <div class="hero-top-row">
+        <div class="dev-selector-pill" @click="cycleMonitoredDevice">
+          <text class="dev-selector-txt">设备: {{selectedDevLabel}} v</text>
+        </div>
+        <text class="hero-sub-pill" if="{{heroSubagents > 0}}">x{{heroSubagents}} 协同</text>
+        <text class="hero-cnt-pill" if="{{heroSubagents <= 0}}">{{heroActiveCount}} 活跃</text>
+      </div>
+      <div class="hero-body" @click="openActiveSessions">
+        <text class="hero-badge {{heroTextClass}}">{{petBadge}}</text>
+        <text class="hero-sub">{{petSub}}</text>
+      </div>
+    </div>
+
+    <!-- Prominent Gemini & Claude 5h / Weekly Quota Progress Bars -->
+    <div class="quota-card">
+      <!-- Gemini Row -->
+      <div class="quota-block">
+        <div class="quota-head">
+          <text class="quota-name txt-cyan">Gemini</text>
+          <text class="quota-nums">5h {{geminiH5}}% | 周 {{geminiW}}%</text>
+        </div>
+        <div class="quota-bars-row">
+          <div class="bar-track">
+            <div class="bar-fill {{geminiH5Class}}" style="width: {{geminiH5Px}}px;"></div>
+          </div>
+          <div class="bar-track bar-track-right">
+            <div class="bar-fill {{geminiWClass}}" style="width: {{geminiWPx}}px;"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Claude Row -->
+      <div class="quota-block quota-block-bottom">
+        <div class="quota-head">
+          <text class="quota-name txt-violet">Claude</text>
+          <text class="quota-nums">5h {{claudeH5}}% | 周 {{claudeW}}%</text>
+        </div>
+        <div class="quota-bars-row">
+          <div class="bar-track">
+            <div class="bar-fill {{claudeH5Class}}" style="width: {{claudeH5Px}}px;"></div>
+          </div>
+          <div class="bar-track bar-track-right">
+            <div class="bar-fill {{claudeWClass}}" style="width: {{claudeWPx}}px;"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom 2x2 Thumb Action Grid -->
+    <div class="grid-wrap">
+      <div class="grid-row">
+        <div class="tile tile-voice" @click="openQuickVoice">
+          <text class="tile-title txt-white">[语音快问]</text>
+          <text class="tile-hint txt-cyan-soft">借麦即说即发</text>
+        </div>
+        <div class="tile tile-new" @click="openNewSession">
+          <text class="tile-title txt-white">[+ 新开会话]</text>
+          <text class="tile-hint txt-violet-soft">氢/氦/氖/碳</text>
+        </div>
+      </div>
+      <div class="grid-row grid-row-bottom">
+        <div class="tile tile-active" @click="openActiveSessions">
+          <text class="tile-title txt-emerald">会话列表 ({{heroActiveCount}})</text>
+          <text class="tile-hint txt-muted">{{selectedDevIndex === 0 ? '跨端实时操控' : selectedDevLabel}}</text>
+        </div>
+        <div class="tile tile-archived" @click="openArchivedSessions">
+          <text class="tile-title txt-amber">已归档 ({{heroArchivedCount}})</text>
+          <text class="tile-hint txt-muted">历史恢复/清理</text>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script>
+import router from '@system.router'
+import storage from '@system.storage'
+import battery from '@system.battery'
+import { getBridge, resolvePetVisual, formatDeviceLabel, sanitizeVelaText } from '../../common/bridge'
+
+const BAR_MAX_PX = 136
+const KEEP_ON_STORAGE_KEY = 'kemiholo_watchface_keep_on_v1'
+const SELECTED_DEV_STORAGE_KEY = 'kemiholo_watchface_dev_v1'
+const WEEK_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+
+function pad2(n) {
+  return n < 10 ? `0${n}` : `${n}`
+}
+
+function quotaFillClass(pct, defaultClass) {
+  if (pct <= 15) return 'fill-rose'
+  if (pct <= 35) return 'fill-amber'
+  return defaultClass
+}
+
+function statePriority(rawSt, sub) {
+  const s = String(rawSt || 'idle').toLowerCase()
+  const n = Number(sub) || 0
+  if (s === 'error') return 70
+  if (s === 'waiting_input' || s === 'waiting') return 60
+  if (s === 'subagents' || s === 'multi_agent' || n > 0) return 50
+  if (s === 'coding' || s === 'executing' || s === 'output' || s === 'running' || s === 'working') return 40
+  if (s === 'thinking') return 30
+  if (s === 'celebrate' || s === 'done') return 20
+  return 10
+}
+
+function normalizeStateForVisual(rawSt, sub) {
+  const s = String(rawSt || 'idle').toLowerCase()
+  const n = Number(sub) || 0
+  if (n > 0 && s !== 'error' && s !== 'waiting_input' && s !== 'waiting') return 'subagents'
+  if (s === 'working') return 'coding'
+  return s
+}
+
+export default {
+  private: {
+    clockHm: '00:00',
+    dateWeekText: '01/01 周一',
+    batteryText: '',
+    keepScreenOn: false,
+    bleOnline: false,
+    bleShortText: '待连接',
+    deviceOptions: ['全部聚合'],
+    selectedDevIndex: 0,
+    selectedDevLabel: '全部聚合',
+    savedDevName: '',
+    petBadge: '[待机中]',
+    petSub: '全端就绪 | 轻触即刻派单',
+    heroSubagents: 0,
+    heroActiveCount: 0,
+    heroArchivedCount: 0,
+    heroCardClass: 'hero-cyan',
+    heroTextClass: 'txt-cyan',
+    geminiH5: 100,
+    geminiW: 100,
+    geminiH5Px: BAR_MAX_PX,
+    geminiWPx: BAR_MAX_PX,
+    geminiH5Class: 'fill-cyan',
+    geminiWClass: 'fill-cyan',
+    claudeH5: 100,
+    claudeW: 100,
+    claudeH5Px: BAR_MAX_PX,
+    claudeWPx: BAR_MAX_PX,
+    claudeH5Class: 'fill-violet',
+    claudeWClass: 'fill-violet',
+    clockTimer: null,
+    batteryTick: 0,
+    unsub: null
+  },
+
+  onInit() {
+    this.updateClockNow()
+    this.refreshBattery()
+    this.restoreWatchPrefs()
+
+    const bridge = getBridge(this)
+    bridge.init()
+    this.unsub = bridge.subscribe(st => {
+      this.syncState(st)
+    })
+  },
+
+  onShow() {
+    this.updateClockNow()
+    this.refreshBattery()
+    this.startClockLoop()
+
+    const bridge = getBridge(this)
+    bridge.setKeepScreenOn(this.keepScreenOn)
+    this.syncState(bridge.state)
+    bridge.requestSnapshot(true)
+  },
+
+  onHide() {
+    this.stopClockLoop()
+  },
+
+  onDestroy() {
+    this.stopClockLoop()
+    if (typeof this.unsub === 'function') {
+      this.unsub()
+      this.unsub = null
+    }
+  },
+
+  startClockLoop() {
+    this.stopClockLoop()
+    this.clockTimer = setInterval(() => {
+      this.updateClockNow()
+      this.batteryTick = (this.batteryTick + 1) % 4
+      if (this.batteryTick === 0) {
+        this.refreshBattery()
+      }
+    }, 15000)
+  },
+
+  stopClockLoop() {
+    if (this.clockTimer) {
+      clearInterval(this.clockTimer)
+      this.clockTimer = null
+    }
+  },
+
+  updateClockNow() {
+    const now = new Date()
+    const nextHm = `${pad2(now.getHours())}:${pad2(now.getMinutes())}`
+    if (nextHm !== this.clockHm) {
+      this.clockHm = nextHm
+    }
+    const mm = pad2(now.getMonth() + 1)
+    const dd = pad2(now.getDate())
+    const wk = WEEK_NAMES[now.getDay()] || ''
+    const nextDate = `${mm}/${dd} ${wk}`
+    if (nextDate !== this.dateWeekText) {
+      this.dateWeekText = nextDate
+    }
+  },
+
+  refreshBattery() {
+    try {
+      if (battery && typeof battery.getStatus === 'function') {
+        const self = this
+        battery.getStatus({
+          success(data) {
+            if (data && data.level !== undefined) {
+              const raw = Number(data.level)
+              if (!isNaN(raw)) {
+                const pct = raw <= 1 ? Math.round(raw * 100) : Math.round(raw)
+                const tag = data.charging ? '充电' : '电量'
+                const nextTxt = ` | ${tag}${pct}%`
+                if (nextTxt !== self.batteryText) {
+                  self.batteryText = nextTxt
+                }
+              }
+            }
+          }
+        })
+      }
+    } catch (e) {
+      // ignore if unsupported in preview
+    }
+  },
+
+  restoreWatchPrefs() {
+    const self = this
+    try {
+      storage.get({
+        key: KEEP_ON_STORAGE_KEY,
+        success(val) {
+          self.keepScreenOn = val === '1' || val === 'true'
+          getBridge(self).setKeepScreenOn(self.keepScreenOn)
+        }
+      })
+      storage.get({
+        key: SELECTED_DEV_STORAGE_KEY,
+        success(val) {
+          if (val && typeof val === 'string') {
+            self.savedDevName = val.trim()
+            self.syncState(getBridge(self).state)
+          }
+        }
+      })
+    } catch (e) {
+      // ignore
+    }
+  },
+
+  toggleKeepScreenOn() {
+    const bridge = getBridge(this)
+    this.keepScreenOn = !this.keepScreenOn
+    bridge.setKeepScreenOn(this.keepScreenOn)
+    bridge.hapticTap('short')
+    try {
+      storage.set({
+        key: KEEP_ON_STORAGE_KEY,
+        value: this.keepScreenOn ? '1' : '0'
+      })
+    } catch (e) {
+      // ignore
+    }
+    bridge.toast(this.keepScreenOn ? '已开启腕上常亮监控' : '已恢复抬腕自动息屏')
+  },
+
+  cycleMonitoredDevice() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    if (!Array.isArray(this.deviceOptions) || this.deviceOptions.length <= 1) {
+      bridge.toast('当前仅全部聚合视图（连接多设备后可切换单机）')
+      return
+    }
+    this.selectedDevIndex = (this.selectedDevIndex + 1) % this.deviceOptions.length
+    this.selectedDevLabel = this.deviceOptions[this.selectedDevIndex] || '全部聚合'
+    this.savedDevName = this.selectedDevIndex === 0 ? '' : this.selectedDevLabel
+    try {
+      storage.set({
+        key: SELECTED_DEV_STORAGE_KEY,
+        value: this.savedDevName
+      })
+    } catch (e) {
+      // ignore
+    }
+    this.syncState(bridge.state)
+  },
+
+  syncState(st) {
+    const connected = !!(st.bleConnected && (st.online || st.hubConnected || st.lastSyncTs > 0))
+    this.bleOnline = connected
+    const devCnt = Number(st.onlineDevicesCount) || 0
+    this.bleShortText = connected ? `在线 ${devCnt}端` : '待连接'
+
+    const activeList = Array.isArray(st.active) ? st.active : []
+    const archivedList = Array.isArray(st.archived) ? st.archived : []
+
+    const seen = { '全部聚合': true }
+    const opts = ['全部聚合']
+    const devArr = Array.isArray(st.devices) ? st.devices : []
+    for (let i = 0; i < devArr.length; i++) {
+      const nm = formatDeviceLabel(typeof devArr[i] === 'string' ? devArr[i] : devArr[i] && devArr[i].name)
+      if (nm && !seen[nm.toLowerCase()]) {
+        seen[nm.toLowerCase()] = true
+        opts.push(nm)
+      }
+    }
+    const combined = activeList.concat(archivedList)
+    for (let i = 0; i < combined.length; i++) {
+      const nm = formatDeviceLabel(combined[i] && combined[i].dev)
+      if (nm && !seen[nm.toLowerCase()]) {
+        seen[nm.toLowerCase()] = true
+        opts.push(nm)
+      }
+    }
+    this.deviceOptions = opts
+
+    if (this.savedDevName) {
+      let matchedIdx = -1
+      const target = this.savedDevName.toLowerCase()
+      for (let i = 1; i < opts.length; i++) {
+        if (opts[i].toLowerCase() === target) {
+          matchedIdx = i
+          break
+        }
+      }
+      if (matchedIdx > 0) {
+        this.selectedDevIndex = matchedIdx
+      }
+    }
+    if (this.selectedDevIndex >= opts.length) {
+      this.selectedDevIndex = 0
+    }
+    this.selectedDevLabel = opts[this.selectedDevIndex] || '全部聚合'
+
+    if (this.selectedDevIndex === 0) {
+      const totalSubs = Number(st.subagents) || 0
+      this.heroSubagents = totalSubs
+      this.heroActiveCount = typeof st.activeCount === 'number' ? Math.max(st.activeCount, activeList.length) : activeList.length
+      this.heroArchivedCount = typeof st.archivedCount === 'number' ? Math.max(st.archivedCount, archivedList.length) : archivedList.length
+
+      const vis = resolvePetVisual(st.petState, totalSubs)
+      this.petBadge = vis.badge
+      const topItem = activeList.length > 0 ? activeList[0] : null
+      if (topItem && topItem.title) {
+        const dLbl = formatDeviceLabel(topItem.dev)
+        this.petSub = `[${dLbl}] ${sanitizeVelaText(topItem.title)}`
+      } else {
+        this.petSub = vis.sub
+      }
+      this.heroCardClass = `hero-${vis.tone}`
+      this.heroTextClass = `txt-${vis.tone}`
+    } else {
+      const wantedKey = this.selectedDevLabel.toLowerCase()
+      const devActive = []
+      let devSubs = 0
+      let bestItem = null
+      let bestPrio = -1
+      for (let i = 0; i < activeList.length; i++) {
+        const it = activeList[i] || {}
+        if (formatDeviceLabel(it.dev).toLowerCase() !== wantedKey) continue
+        devActive.push(it)
+        const sLow = String(it.st || 'idle').toLowerCase()
+        const subN = Number(it.sub) || 0
+        if (subN > 0 && sLow !== 'idle' && sLow !== 'celebrate' && sLow !== 'done') {
+          devSubs += subN
+        }
+        const pr = statePriority(sLow, subN)
+        if (pr > bestPrio) {
+          bestPrio = pr
+          bestItem = it
+        }
+      }
+      let devArchivedCnt = 0
+      for (let i = 0; i < archivedList.length; i++) {
+        const it = archivedList[i] || {}
+        if (formatDeviceLabel(it.dev).toLowerCase() === wantedKey) {
+          devArchivedCnt++
+        }
+      }
+
+      this.heroSubagents = devSubs
+      this.heroActiveCount = devActive.length
+      this.heroArchivedCount = devArchivedCnt
+
+      const effState = bestItem ? normalizeStateForVisual(bestItem.st, devSubs) : 'idle'
+      const vis = resolvePetVisual(effState, devSubs)
+      this.petBadge = vis.badge
+      this.petSub = bestItem && bestItem.title
+        ? sanitizeVelaText(bestItem.title)
+        : `「${this.selectedDevLabel}」当前空闲待命`
+      this.heroCardClass = `hero-${vis.tone}`
+      this.heroTextClass = `txt-${vis.tone}`
+    }
+
+    const qList = Array.isArray(st.quotas) ? st.quotas : []
+    const g = qList[0] || { h5: 100, w: 100 }
+    const c = qList[1] || { h5: 100, w: 100 }
+
+    this.geminiH5 = Number(g.h5 !== undefined ? g.h5 : 100)
+    this.geminiW = Number(g.w !== undefined ? g.w : 100)
+    this.geminiH5Px = Math.max(6, Math.round((this.geminiH5 / 100) * BAR_MAX_PX))
+    this.geminiWPx = Math.max(6, Math.round((this.geminiW / 100) * BAR_MAX_PX))
+    this.geminiH5Class = quotaFillClass(this.geminiH5, 'fill-cyan')
+    this.geminiWClass = quotaFillClass(this.geminiW, 'fill-cyan')
+
+    this.claudeH5 = Number(c.h5 !== undefined ? c.h5 : 100)
+    this.claudeW = Number(c.w !== undefined ? c.w : 100)
+    this.claudeH5Px = Math.max(6, Math.round((this.claudeH5 / 100) * BAR_MAX_PX))
+    this.claudeWPx = Math.max(6, Math.round((this.claudeW / 100) * BAR_MAX_PX))
+    this.claudeH5Class = quotaFillClass(this.claudeH5, 'fill-violet')
+    this.claudeWClass = quotaFillClass(this.claudeW, 'fill-violet')
+  },
+
+  onRefresh() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    this.updateClockNow()
+    this.refreshBattery()
+    bridge.ping()
+    const ok = bridge.requestSnapshot(true)
+    if (ok) {
+      bridge.toast('正在刷新全息表盘...')
+    }
+  },
+
+  openQuickVoice() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    router.push({
+      uri: 'pages/voice',
+      params: {
+        mode: 'new',
+        family: 'helium',
+        effort: 'medium',
+        useRoleCard: '1'
+      }
+    })
+  },
+
+  openNewSession() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    router.push({
+      uri: 'pages/new'
+    })
+  },
+
+  openActiveSessions() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    router.push({
+      uri: 'pages/sessions',
+      params: {
+        tab: 'active',
+        device: this.selectedDevIndex === 0 ? '' : this.selectedDevLabel
+      }
+    })
+  },
+
+  openArchivedSessions() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    router.push({
+      uri: 'pages/sessions',
+      params: {
+        tab: 'archived',
+        device: this.selectedDevIndex === 0 ? '' : this.selectedDevLabel
+      }
+    })
+  }
+}
+</script>
+
+<style>
+.page {
+  width: 336px;
+  height: 480px;
+  background-color: #000000;
+  padding-top: 8px;
+  padding-bottom: 10px;
+  padding-left: 12px;
+  padding-right: 12px;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.watch-header {
+  width: 312px;
+  height: 62px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.clock-col {
+  width: 184px;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.clock-hm {
+  font-size: 38px;
+  font-weight: bold;
+  color: #f8fafc;
+  lines: 1;
+}
+
+.clock-meta {
+  font-size: 15px;
+  color: #94a3b8;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.header-right-col {
+  width: 122px;
+  height: 60px;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: flex-end;
+}
+
+.aod-pill {
+  width: 120px;
+  height: 28px;
+  border-radius: 14px;
+  justify-content: center;
+  align-items: center;
+  border-width: 1px;
+  border-style: solid;
+}
+
+.aod-on {
+  background-color: #082f49;
+  border-color: #38bdf8;
+}
+
+.aod-off {
+  background-color: #0c1322;
+  border-color: #1e293b;
+}
+
+.aod-txt {
+  font-size: 15px;
+  font-weight: bold;
+  lines: 1;
+}
+
+.ble-mini-pill {
+  width: 120px;
+  height: 28px;
+  border-radius: 14px;
+  background-color: #0c1322;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #1e293b;
+  padding-left: 8px;
+  padding-right: 8px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.ble-mini-txt {
+  font-size: 14px;
+  font-weight: bold;
+  lines: 1;
+}
+
+.ble-refresh-txt {
+  font-size: 14px;
+  font-weight: bold;
+  color: #7dd3fc;
+}
+
+.hero-card {
+  width: 312px;
+  height: 118px;
+  border-radius: 20px;
+  padding-top: 8px;
+  padding-bottom: 9px;
+  padding-left: 12px;
+  padding-right: 12px;
+  flex-direction: column;
+  justify-content: space-between;
+  border-width: 2px;
+  border-style: solid;
+}
+
+.hero-cyan {
+  background-color: #07192b;
+  border-color: #0ea5e9;
+}
+
+.hero-violet {
+  background-color: #170d2e;
+  border-color: #a855f7;
+}
+
+.hero-teal {
+  background-color: #062224;
+  border-color: #14b8a6;
+}
+
+.hero-magenta {
+  background-color: #220b2c;
+  border-color: #e879f9;
+}
+
+.hero-amber {
+  background-color: #271705;
+  border-color: #f59e0b;
+}
+
+.hero-rose {
+  background-color: #2a0a14;
+  border-color: #f43f5e;
+}
+
+.hero-emerald {
+  background-color: #062417;
+  border-color: #22c55e;
+}
+
+.hero-top-row {
+  width: 284px;
+  height: 28px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.dev-selector-pill {
+  height: 28px;
+  background-color: #0f172a;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #38bdf8;
+  border-radius: 14px;
+  padding-left: 10px;
+  padding-right: 10px;
+  justify-content: center;
+  align-items: center;
+}
+
+.dev-selector-txt {
+  font-size: 15px;
+  font-weight: bold;
+  color: #e0f2fe;
+  lines: 1;
+}
+
+.hero-sub-pill {
+  font-size: 15px;
+  font-weight: bold;
+  color: #f0abfc;
+  background-color: #3b0764;
+  padding-left: 8px;
+  padding-right: 8px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  border-radius: 10px;
+  lines: 1;
+}
+
+.hero-cnt-pill {
+  font-size: 15px;
+  font-weight: bold;
+  color: #7dd3fc;
+  background-color: #0c253d;
+  padding-left: 8px;
+  padding-right: 8px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  border-radius: 10px;
+  lines: 1;
+}
+
+.hero-body {
+  width: 284px;
+  flex-direction: column;
+}
+
+.hero-badge {
+  font-size: 26px;
+  font-weight: bold;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.hero-sub {
+  font-size: 16px;
+  color: #cbd5e1;
+  margin-top: 2px;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.quota-card {
+  width: 312px;
+  height: 110px;
+  background-color: #0b1220;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #1e293b;
+  border-radius: 18px;
+  padding-top: 9px;
+  padding-bottom: 9px;
+  padding-left: 14px;
+  padding-right: 14px;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.quota-block {
+  width: 282px;
+  flex-direction: column;
+}
+
+.quota-block-bottom {
+  margin-top: 5px;
+}
+
+.quota-head {
+  width: 282px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 5px;
+}
+
+.quota-name {
+  font-size: 18px;
+  font-weight: bold;
+}
+
+.quota-nums {
+  font-size: 17px;
+  color: #cbd5e1;
+}
+
+.quota-bars-row {
+  width: 282px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.bar-track {
+  width: 136px;
+  height: 9px;
+  background-color: #1e293b;
+  border-radius: 5px;
+  flex-direction: row;
+  align-items: center;
+}
+
+.bar-track-right {
+  margin-left: 10px;
+}
+
+.bar-fill {
+  height: 9px;
+  border-radius: 5px;
+}
+
+.fill-cyan {
+  background-color: #38bdf8;
+}
+
+.fill-violet {
+  background-color: #a78bfa;
+}
+
+.fill-amber {
+  background-color: #fbbf24;
+}
+
+.fill-rose {
+  background-color: #fb7185;
+}
+
+.grid-wrap {
+  width: 312px;
+  height: 142px;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.grid-row {
+  width: 312px;
+  height: 67px;
+  flex-direction: row;
+  justify-content: space-between;
+}
+
+.grid-row-bottom {
+  margin-top: 8px;
+}
+
+.tile {
+  width: 152px;
+  height: 67px;
+  border-radius: 17px;
+  padding-top: 8px;
+  padding-bottom: 8px;
+  padding-left: 8px;
+  padding-right: 8px;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  border-width: 2px;
+  border-style: solid;
+}
+
+.tile-voice {
+  background-color: #082f49;
+  border-color: #38bdf8;
+}
+
+.tile-new {
+  background-color: #1e103c;
+  border-color: #a855f7;
+}
+
+.tile-active {
+  background-color: #0c192c;
+  border-color: #1e3a5f;
+}
+
+.tile-archived {
+  background-color: #18141c;
+  border-color: #3f2e21;
+}
+
+.tile-title {
+  font-size: 19px;
+  font-weight: bold;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.tile-hint {
+  font-size: 15px;
+  margin-top: 2px;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.txt-white {
+  color: #f8fafc;
+}
+
+.txt-green {
+  color: #4ade80;
+}
+
+.txt-emerald {
+  color: #34d399;
+}
+
+.txt-amber {
+  color: #fbbf24;
+}
+
+.txt-cyan {
+  color: #38bdf8;
+}
+
+.txt-cyan-bright {
+  color: #7dd3fc;
+}
+
+.txt-cyan-soft {
+  color: #7dd3fc;
+}
+
+.txt-violet {
+  color: #c084fc;
+}
+
+.txt-violet-soft {
+  color: #d8b4fe;
+}
+
+.txt-teal {
+  color: #2dd4bf;
+}
+
+.txt-magenta {
+  color: #f0abfc;
+}
+
+.txt-rose {
+  color: #fb7185;
+}
+
+.txt-muted {
+  color: #94a3b8;
+}
+</style>

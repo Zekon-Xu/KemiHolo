@@ -4,12 +4,15 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.IInterface;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import android.util.ArrayMap;
 
+import com.xiaomi.xms.wearable.message.IMessageListener;
 import com.xiaomi.xms.wearable.message.OnMessageReceivedListener;
 import com.xiaomi.xms.wearable.node.DataItem;
 import com.xiaomi.xms.wearable.node.DataSubscribeResult;
@@ -27,9 +30,17 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 public class ApiClient {
+    public static final String ACTION_XMS_WEARABLE_SERVICE = "com.xiaomi.wearable.XMS_WEARABLE_SERVICE";
+    private static final String[] CANDIDATE_PACKAGES = new String[]{
+            "com.mi.health",
+            "com.xiaomi.wearable",
+            "hk.xiaomi.wearable"
+    };
+
     private static volatile ApiClient instance;
     public final IWearableInterface proxyHandle;
     public final IDataListener dataListener;
+    public final IMessageListener messageListenerStub;
     public final ArrayMap<Integer, OnDataChangedListener> onDataChangedListener = new ArrayMap<>();
     public final List<OnServiceConnectionListener> onServiceConnectionListener = new CopyOnWriteArrayList<>();
     public final ServiceConnection connection;
@@ -38,6 +49,8 @@ public class ApiClient {
     public volatile IWearableInterface wearableInterface;
     public volatile OnMessageReceivedListener onMessageReceivedListener;
     public volatile boolean isBind;
+    public volatile long lastBindAttemptMs;
+    public volatile String boundHostPackage = "";
 
     public ApiClient(Context context) {
         this.context = context.getApplicationContext();
@@ -46,7 +59,15 @@ public class ApiClient {
             public void onBindingDied(ComponentName name) {
                 wearableInterface = null;
                 isBind = false;
+                boundHostPackage = "";
                 openService();
+            }
+
+            @Override
+            public void onNullBinding(ComponentName name) {
+                wearableInterface = null;
+                isBind = false;
+                boundHostPackage = "";
             }
 
             @Override
@@ -60,28 +81,31 @@ public class ApiClient {
                 }
                 wearableInterface = iWearableInterface;
                 isBind = false;
-                for (OnServiceConnectionListener listener : onServiceConnectionListener) {
-                    try {
-                        listener.onServiceConnected();
-                    } catch (Throwable ignored) {
-                    }
-                }
-                List<InvokeInfo> pending;
-                synchronized (worklist) {
-                    pending = new ArrayList<>(worklist);
-                    worklist.clear();
+                if (name != null && name.getPackageName() != null) {
+                    boundHostPackage = name.getPackageName();
                 }
                 if (iWearableInterface != null) {
+                    try {
+                        iWearableInterface.setServiceConnectedListener(new IServiceConnectedListener.Stub() {
+                        });
+                    } catch (RemoteException ignored) {
+                    }
+                    List<InvokeInfo> pending;
+                    synchronized (worklist) {
+                        pending = new ArrayList<>(worklist);
+                        worklist.clear();
+                    }
                     for (InvokeInfo invokeInfo : pending) {
                         try {
                             invokeInfo.target.invoke(iWearableInterface, invokeInfo.args);
                         } catch (IllegalAccessException | InvocationTargetException ignored) {
                         }
                     }
+                }
+                for (OnServiceConnectionListener listener : onServiceConnectionListener) {
                     try {
-                        iWearableInterface.setServiceConnectedListener(new IServiceConnectedListener.Stub() {
-                        });
-                    } catch (RemoteException ignored) {
+                        listener.onServiceConnected();
+                    } catch (Throwable ignored) {
                     }
                 }
             }
@@ -90,6 +114,7 @@ public class ApiClient {
             public void onServiceDisconnected(ComponentName name) {
                 wearableInterface = null;
                 isBind = false;
+                boundHostPackage = "";
                 synchronized (worklist) {
                     worklist.clear();
                 }
@@ -98,6 +123,15 @@ public class ApiClient {
                         listener.onServiceDisconnected();
                     } catch (Throwable ignored) {
                     }
+                }
+            }
+        };
+        this.messageListenerStub = new IMessageListener.Stub() {
+            @Override
+            public void onMessageReceived(String nodeId, byte[] message) throws RemoteException {
+                OnMessageReceivedListener active = onMessageReceivedListener;
+                if (active != null) {
+                    active.onMessageReceived(nodeId, message);
                 }
             }
         };
@@ -112,7 +146,11 @@ public class ApiClient {
                 if (listener != null) {
                     DataSubscribeResult subscribeResult = new DataSubscribeResult();
                     if (type == DataItem.ITEM_CONNECTION.getType()) {
-                        subscribeResult.setConnectedStatus(bundle.getInt(DataItem.KEY_CONNECTION_STATUS, 0));
+                        int connInt = bundle.getInt(DataItem.KEY_CONNECTION_STATUS, -1);
+                        if (connInt < 0) {
+                            connInt = bundle.getBoolean(DataItem.KEY_CONNECTION_STATUS, false) ? 1 : 0;
+                        }
+                        subscribeResult.setConnectedStatus(connInt);
                     } else if (type == DataItem.ITEM_CHARGING.getType()) {
                         subscribeResult.setChargingStatus(bundle.getInt(DataItem.KEY_CHARGING_STATUS, 0));
                     } else if (type == DataItem.ITEM_SLEEP.getType()) {
@@ -135,7 +173,9 @@ public class ApiClient {
                         }
                         if (wearableInterface == null && isBind) {
                             synchronized (worklist) {
-                                worklist.addLast(new InvokeInfo(method, args));
+                                if (worklist.size() < 32) {
+                                    worklist.addLast(new InvokeInfo(method, args));
+                                }
                                 return null;
                             }
                         }
@@ -162,26 +202,62 @@ public class ApiClient {
         return wearableInterface != null;
     }
 
-    public boolean openService() {
-        if (this.wearableInterface == null && !this.isBind) {
-            try {
-                Intent intent0 = new Intent("com.xiaomi.wearable.XMS_WEARABLE_SERVICE");
-                intent0.setPackage("com.mi.health");
-                if (this.context.getPackageManager().resolveService(intent0, 0) == null) {
-                    intent0.setPackage("com.xiaomi.wearable");
-                }
-                if (this.context.getPackageManager().resolveService(intent0, 0) == null) {
-                    this.isBind = false;
-                    return false;
-                }
-                this.isBind = this.context.bindService(intent0, this.connection, Context.BIND_AUTO_CREATE);
-                return this.isBind;
-            } catch (Throwable ignored) {
-                this.isBind = false;
-                return false;
-            }
+    public synchronized boolean forceRebindService() {
+        if (this.wearableInterface != null) {
+            return true;
         }
-        return this.wearableInterface != null || this.isBind;
+        if (this.isBind) {
+            try {
+                this.context.unbindService(this.connection);
+            } catch (Throwable ignored) {
+            }
+            this.isBind = false;
+        }
+        return openService();
+    }
+
+    public synchronized boolean openService() {
+        if (this.wearableInterface != null) {
+            return true;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (this.isBind && (now - this.lastBindAttemptMs > 3500L)) {
+            try {
+                this.context.unbindService(this.connection);
+            } catch (Throwable ignored) {
+            }
+            this.isBind = false;
+        }
+        if (!this.isBind) {
+            PackageManager pm = this.context.getPackageManager();
+            for (String pkg : CANDIDATE_PACKAGES) {
+                try {
+                    Intent intent = new Intent(ACTION_XMS_WEARABLE_SERVICE);
+                    intent.setPackage(pkg);
+                    boolean resolvable = pm.resolveService(intent, 0) != null;
+                    if (!resolvable) {
+                        try {
+                            resolvable = pm.getPackageInfo(pkg, 0) != null;
+                        } catch (Throwable ignored) {
+                            resolvable = false;
+                        }
+                    }
+                    if (!resolvable) {
+                        continue;
+                    }
+                    this.lastBindAttemptMs = now;
+                    this.isBind = this.context.bindService(intent, this.connection, Context.BIND_AUTO_CREATE);
+                    if (this.isBind) {
+                        this.boundHostPackage = pkg;
+                        return true;
+                    }
+                } catch (Throwable ignored) {
+                    this.isBind = false;
+                }
+            }
+            return false;
+        }
+        return true;
     }
 
     public static class InvokeInfo {

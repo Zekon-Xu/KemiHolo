@@ -2,7 +2,7 @@
 
 Native Kotlin Android companion and 4K living-room TV command center for the **KemiHolo 3D Holographic Figurine & Multi-Device Antigravity (AGY) Hub** ecosystem:
 
-- **`KemiHolo-Mobile-1.0.0.apk` (`:mobile`, `com.kemiholo.companion`)** — Android 10+ (`minSdk = 29`) phone companion featuring an offline-bundled 60fps WebGL2 3D PMX/VRM stage, real 48kHz 8192-point Radix-2 FFT **Mobile Internal Music Loopback** (`AudioPlaybackCapture`), native Chinese `SpeechRecognizer` dictation, Desk-Stand Keep-Screen-On Clock Mode (`👁️ 常亮`), background session completion/error push notifications, **Built-in 1-Click Xiaomi Smart Band 9 Pro `AuthKey` Auto-Fetcher & Direct Bluetooth `.rpk` Push-Installer** (`54 KB` bundled `assets/wear/KemiHolo-Band9Pro-1.0.0.rpk` — zero AstroBox / zero Root required!), and dual-mode **Xiaomi Vela `@system.interconnect` Gateway** (Direct Protobuf `Command Type 20` + `XMS_WEARABLE_SERVICE`).
+- **`KemiHolo-Mobile-1.0.0.apk` (`:mobile`, `com.kemiholo.companion`)** — Android 10+ (`minSdk = 29`) phone companion featuring an offline-bundled 60fps WebGL2 3D PMX/VRM stage, real 48kHz 8192-point Radix-2 FFT **Mobile Internal Music Loopback** (`AudioPlaybackCapture`), native Chinese `SpeechRecognizer` dictation, Desk-Stand Keep-Screen-On Clock Mode (`👁️ 常亮`), background session completion/error push notifications, **Built-in Dual Wearable `.rpk` Selector (`KemiHolo-Band9Pro-1.0.0.rpk` 18KB Lite Default + `KemiHolo-Watch-Full-1.0.0.rpk` 57KB Full) & 1-Click Bluetooth `.rpk` Push-Installer**, and **100% Official 《小米运动健康》 (`com.mi.health` `XMS_WEARABLE_SERVICE`) Daily Coexistence Gateway** (never requires uninstalling Mi Fitness!).
 - **`KemiHolo-TV-1.0.0.apk` (`:tv`, `com.kemiholo.tv`)** — Universal 32-bit (`armeabi-v7a`) & 64-bit (`arm64-v8a`) pure DEX Android TV client (`minSdk = 26`, optimized specifically for **REDMI TV X 65 2026 · Xiaomi HyperOS TV**) featuring a 4K 16:9 WebGL2 3D stage, **Zero-Root Bluetooth Voice Remote Near-Field Dictation Bar**, TV app internal audio loopback spectrum (B站TV / QQ音乐TV / 网易云TV), and a 3-meter D-Pad Split HUD.
 
 ---
@@ -58,7 +58,7 @@ cd android-clients
 
 During `preBuild`:
 - `syncWebHubAssets` performs a read-only sync of `../mobile-remote/public/` into untracked `src/main/assets/webhub/`, bundling the Three.js WebGL2 engine, default Firefly 3.0 `.pmx` textures, and 60fps `.vrma` motion clips directly inside both APKs for `<50ms` offline loading.
-- `syncWearRpkAsset` copies the shared-cert signed `../release/KemiHolo-Band9Pro-1.0.0.rpk` into `:mobile`'s untracked `src/main/assets/wear/KemiHolo-Band9Pro-1.0.0.rpk` for 1-click offline Bluetooth push-installation.
+- `syncWearRpkAsset` copies both shared-cert signed `../release/KemiHolo-Band9Pro-1.0.0.rpk` (Single-Page Band 9 Pro Quota Lite, ~18 KB) and `../release/KemiHolo-Watch-Full-1.0.0.rpk` (5-Page Smartwatch Full, ~57 KB) into `:mobile`'s untracked `src/main/assets/wear/` for 1-click offline Bluetooth push-installation.
 
 Signed outputs:
 - `mobile/build/outputs/apk/release/mobile-release.apk` -> copied to `../release/KemiHolo-Mobile-1.0.0.apk`

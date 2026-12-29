@@ -1,9 +1,11 @@
 package com.kemiholo.companion
 
+import com.kemiholo.core.HubApiClient
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -12,7 +14,6 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.security.MessageDigest
 import java.util.Base64
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
@@ -44,6 +45,40 @@ class XiaomiBandDirectProtocolTest {
     }
 
     @Test
+    fun testVelaFontSanitizerAndSlimQuotaPayload() {
+        val dirty = "🎉 任务完成 · 🪐 多代理 ×3 … 👁️ 常亮:开"
+        val clean = HubApiClient.sanitizeForVelaFont(dirty)
+        assertEquals("任务完成 | 多代理 x3 ... 常亮:开", clean)
+        for (ch in clean) {
+            val c = ch.code
+            val valid = (c in 0x20..0x7E) || (c in 0x4E00..0x9FFF) || (c in 0x3000..0x303F) || (c in 0xFF00..0xFFEF)
+            assertTrue("Unexpected char U+${c.toString(16)} in sanitized output", valid)
+        }
+
+        // Verify ultra-slim <180B QUOTA packet size and fields
+        val quotaJson = JSONObject()
+            .put("type", "QUOTA")
+            .put("ok", 1)
+            .put("devs", 3)
+            .put("st", "subagents")
+            .put("sub", 2)
+            .put("g5", 92)
+            .put("gw", 84)
+            .put("c5", 100)
+            .put("cw", 95)
+        val wireBytes = quotaJson.toString().toByteArray(Charsets.UTF_8)
+        assertTrue("Expected QUOTA packet < 180B, got ${wireBytes.size}B", wireBytes.size < 180)
+
+        val voiceTiny = JSONObject().put("type", "V").put("st", "listening").toString().toByteArray(Charsets.UTF_8)
+        assertTrue("Expected V packet < 80B, got ${voiceTiny.size}B", voiceTiny.size < 80)
+
+        // Verify VelaInterconnectGateway incoming parser handles GET_QUOTA and PHONE_VOICE_TOGGLE
+        val parsedQuotaCmd = VelaInterconnectGateway.parseIncomingBandJson("""{"data":"{\"cmd\":\"GET_QUOTA\"}"}""")
+        assertNotNull(parsedQuotaCmd)
+        assertEquals("GET_QUOTA", parsedQuotaCmd?.optString("cmd"))
+    }
+
+    @Test
     fun testCrc16ArcMatchesGadgetbridgeReferenceBitForBit() {
         val samples = listOf(
             ByteArray(0),
@@ -65,7 +100,6 @@ class XiaomiBandDirectProtocolTest {
         val appRandom = ByteArray(16) { (it + 1).toByte() }
         val watchRandom = ByteArray(16) { (0xA0 + it).toByte() }
 
-        // Simulate Band 9 Pro side KDF & DeviceVerify HMAC
         val okm = XiaomiWearProtoCodec.kdfMiwear(secretKey, appRandom, watchRandom)
         assertEquals(64, okm.size)
         val watchDecKey = okm.copyOfRange(0, 16)
@@ -74,13 +108,11 @@ class XiaomiBandDirectProtocolTest {
 
         val watchSign = XiaomiWearProtoCodec.hmacSha256(watchDecKey, watchRandom, appRandom)
 
-        // Verify Step 1 packet encoding/decoding
         val step1Bytes = XiaomiWearProtoCodec.buildAuthStep1Packet(appRandom)
         val step1Decoded = XiaomiWearProtoCodec.decodeWearPacket(step1Bytes)
         assertEquals(XiaomiWearProtoCodec.TYPE_ACCOUNT, step1Decoded.type)
         assertEquals(XiaomiWearProtoCodec.ACCOUNT_AUTH_VERIFY, step1Decoded.id)
 
-        // Verify Phone key derivation & HMAC verification
         val keys = XiaomiWearProtoCodec.deriveAndVerifySessionKeys(
             authKeyHex = authKeyHex,
             appRandom16 = appRandom,
@@ -91,7 +123,6 @@ class XiaomiBandDirectProtocolTest {
         assertArrayEquals(watchEncKey, keys.encKey)
         assertArrayEquals(watchEncNonce, keys.encNonce)
 
-        // Tampered key must throw SecurityException
         var rejectedWrongKey = false
         try {
             XiaomiWearProtoCodec.deriveAndVerifySessionKeys(
@@ -105,7 +136,6 @@ class XiaomiBandDirectProtocolTest {
         }
         assertTrue("Expected SecurityException on wrong AuthKey", rejectedWrongKey)
 
-        // Verify Step 2 Confirm packet & AES-128-CCM (32-bit tag) CompanionDevice encryption/decryption
         val step2Bytes = XiaomiWearProtoCodec.buildAuthStep2ConfirmPacket(
             keys = keys,
             appRandom16 = appRandom,
@@ -126,28 +156,37 @@ class XiaomiBandDirectProtocolTest {
     }
 
     @Test
-    fun testRealBundledRpkMassChunkingAndL1L2Framing() {
-        val rpkFile = locateReleaseRpkFile()
-        assertTrue("Release RPK must exist at ${rpkFile.absolutePath}", rpkFile.isFile)
-        val rpkBytes = rpkFile.readBytes()
-        assertTrue("Expected RPK ~50-60KB, got ${rpkBytes.size}", rpkBytes.size in 40_000..95_000)
+    fun testBothBundledRpksMassChunkingAndL1L2Framing() {
+        val liteRpkFile = locateReleaseFile("KemiHolo-Band9Pro-1.0.0.rpk")
+        assertTrue("Band 9 Pro Lite RPK must exist at ${liteRpkFile.absolutePath}", liteRpkFile.isFile)
+        val rpkBytes = liteRpkFile.readBytes()
+        assertTrue("Expected Band 9 Pro Lite RPK < 35KB, got ${rpkBytes.size}", rpkBytes.size in 8_000..35_000)
 
         val meta = XiaomiWearProtoCodec.parseRpkPackage(rpkBytes)
         assertEquals("com.kemiholo.companion", meta.packageName)
-        assertEquals("KemiHolo 腕上中枢", meta.appName)
+        assertEquals("KemiHolo 额度", meta.appName)
         assertEquals("1.0.0", meta.versionName)
         assertEquals(16, meta.md5.size)
 
-        // Chunk using realistic Band 9 Pro SPP V2 slice length (2048 bytes -> 2042-byte fragments)
+        // Verify Smartwatch Full RPK also exists and parses cleanly
+        val fullRpkFile = locateReleaseFile("KemiHolo-Watch-Full-1.0.0.rpk")
+        assertTrue("Watch Full RPK must exist at ${fullRpkFile.absolutePath}", fullRpkFile.isFile)
+        val fullBytes = fullRpkFile.readBytes()
+        assertTrue("Expected Watch Full RPK 40-95KB, got ${fullBytes.size}", fullBytes.size in 40_000..95_000)
+        val fullMeta = XiaomiWearProtoCodec.parseRpkPackage(fullBytes)
+        assertEquals("com.kemiholo.companion", fullMeta.packageName)
+        assertEquals("KemiHolo 完全体", fullMeta.appName)
+        assertEquals("1.0.0", fullMeta.versionName)
+        assertFalse(fullMeta.appName.contains("□"))
+
         val chunks = XiaomiWearProtoCodec.buildMassChunks(
             fileBytes = rpkBytes,
             expectedSliceLength = 2048,
             resumeOffset = 0,
             sppV2 = true
         )
-        assertTrue("Expected >25 chunks for ~55KB RPK", chunks.size in 25..40)
+        assertTrue("Expected 5..20 chunks for <35KB Lite RPK, got ${chunks.size}", chunks.size in 5..20)
 
-        // Wrap every MASS chunk into L2(channel=MASS) + L1(DATA) stream and decode back
         val wireStream = ByteArrayOutputStream()
         for ((idx, chunk) in chunks.withIndex()) {
             val l2 = XiaomiWearProtoCodec.encodeL2Packet(
@@ -187,7 +226,6 @@ class XiaomiBandDirectProtocolTest {
         }
         assertEquals(chunks.size + 1, expectedPart)
 
-        // Verify MASS 22-byte header + RPK payload + 4-byte IEEE CRC32 tail
         val envBytes = reassembledEnvelope.toByteArray()
         assertEquals(22 + rpkBytes.size + 4, envBytes.size)
         assertEquals(0, envBytes[0].toInt())
@@ -208,7 +246,7 @@ class XiaomiBandDirectProtocolTest {
     fun testThirdpartyAppInterconnectEncryptedL2RoundTrip() {
         val sessionKey = ByteArray(16) { (0x33 + it).toByte() }
         val fp = ByteArray(20) { (0x70 + it).toByte() }
-        val jsonPayload = """{"type":"SNAPSHOT","petState":"subagents","subagents":4}"""
+        val jsonPayload = """{"type":"QUOTA","ok":1,"devs":3,"st":"idle","sub":0,"g5":92,"gw":84,"c5":100,"cw":95}"""
 
         val pbBytes = XiaomiWearProtoCodec.buildSendPhoneMessagePacket(
             packageName = "com.kemiholo.companion",
@@ -249,7 +287,6 @@ class XiaomiBandDirectProtocolTest {
         assertNotNull(form.formFields["data"])
         assertNotNull(form.formFields["rc4_hash__"])
 
-        // Simulate Xiaomi hlth.io.mi.com encrypted response payload
         val mockPlainJson = JSONObject()
             .put("code", 0)
             .put(
@@ -297,7 +334,6 @@ class XiaomiBandDirectProtocolTest {
         assertEquals("AA:BB:CC:DD:EE:99", preferred.mac)
         assertEquals("abcdef0123456789abcdef0123456789", preferred.authKey)
 
-        // Also test Mi Fitness wearablelog ZIP scanner with redacted MAC suffix + full MAC in adjacent log line
         val zipOut = ByteArrayOutputStream()
         ZipOutputStream(zipOut).use { zos ->
             zos.putNextEntry(ZipEntry("XiaomiFit.device.log"))
@@ -314,11 +350,11 @@ class XiaomiBandDirectProtocolTest {
         assertEquals("99887766554433221100ffeeddccbbaa", fromZip[0].authKey)
     }
 
-    private fun locateReleaseRpkFile(): File {
+    private fun locateReleaseFile(fileName: String): File {
         val candidates = listOf(
-            File("../../release/KemiHolo-Band9Pro-1.0.0.rpk"),
-            File("../release/KemiHolo-Band9Pro-1.0.0.rpk"),
-            File("release/KemiHolo-Band9Pro-1.0.0.rpk")
+            File("../../release/$fileName"),
+            File("../release/$fileName"),
+            File("release/$fileName")
         )
         return candidates.firstOrNull { it.isFile } ?: candidates.first()
     }

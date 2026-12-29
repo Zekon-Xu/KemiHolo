@@ -6,10 +6,10 @@
         <text class="back-txt">&lt;</text>
       </div>
       <div class="seg-tab {{isArchivedTab ? 'seg-off' : 'seg-active-on'}}" @click="switchTab('active')">
-        <text class="seg-txt {{isArchivedTab ? 'txt-muted' : 'txt-cyan'}}">💬 活跃 ({{activeTotal}})</text>
+        <text class="seg-txt {{isArchivedTab ? 'txt-muted' : 'txt-cyan'}}">活跃 ({{activeTotal}})</text>
       </div>
       <div class="seg-tab {{isArchivedTab ? 'seg-arch-on' : 'seg-off'}}" @click="switchTab('archived')">
-        <text class="seg-txt {{isArchivedTab ? 'txt-amber' : 'txt-muted'}}">📦 已归档 ({{archivedTotal}})</text>
+        <text class="seg-txt {{isArchivedTab ? 'txt-amber' : 'txt-muted'}}">已归档 ({{archivedTotal}})</text>
       </div>
     </div>
 
@@ -18,10 +18,10 @@
       <div class="filter-pill" @click="cycleDeviceFilter">
         <text class="filter-prefix">设备:</text>
         <text class="filter-val">{{currentFilterLabel}}</text>
-        <text class="filter-arrow">▾</text>
+        <text class="filter-arrow">v</text>
       </div>
       <div class="mini-refresh" @click="onRefresh">
-        <text class="mini-refresh-txt">↻</text>
+        <text class="mini-refresh-txt">刷</text>
       </div>
     </div>
 
@@ -32,7 +32,7 @@
           <div class="sess-meta-row">
             <div class="badge-group">
               <text class="dev-badge {{$item.devBadgeClass}}">[{{$item.devLabel}}]</text>
-              <text class="arch-badge" if="{{isArchivedTab}}">[📦已归档]</text>
+              <text class="arch-badge" if="{{isArchivedTab}}">[已归档]</text>
             </div>
             <text class="state-txt {{$item.stateColorClass}}" if="{{!isArchivedTab}}">{{$item.stateLabel}}</text>
           </div>
@@ -44,7 +44,7 @@
         <div class="empty-box">
           <text class="empty-title">{{emptyMessage}}</text>
           <div class="empty-action" @click="goNewSession" if="{{!isArchivedTab}}">
-            <text class="empty-action-txt">➕ 新开全息会话</text>
+            <text class="empty-action-txt">+ 新开全息会话</text>
           </div>
         </div>
       </list-item>
@@ -58,7 +58,8 @@ import {
   getBridge,
   resolveDeviceTone,
   formatDeviceLabel,
-  resolveSessionStateLabel
+  resolveSessionStateLabel,
+  sanitizeVelaText
 } from '../../common/bridge'
 
 const PRESET_FILTERS = ['全部设备', 'AI196', '性能本', '迷你机']
@@ -69,7 +70,7 @@ function resolveStateColor(st) {
   if (s === 'waiting_input' || s === 'waiting') return 'txt-amber'
   if (s === 'subagents' || s === 'multi_agent') return 'txt-magenta'
   if (s === 'thinking') return 'txt-violet'
-  if (s === 'coding' || s === 'executing' || s === 'running') return 'txt-emerald'
+  if (s === 'coding' || s === 'executing' || s === 'running' || s === 'working') return 'txt-emerald'
   return 'txt-cyan'
 }
 
@@ -119,7 +120,6 @@ export default {
     this.activeTotal = typeof st.activeCount === 'number' ? Math.max(st.activeCount, activeRaw.length) : activeRaw.length
     this.archivedTotal = typeof st.archivedCount === 'number' ? Math.max(st.archivedCount, archivedRaw.length) : archivedRaw.length
 
-    // Build dynamic cycling device filter list preserving preset order + live discovered devices
     const seen = {}
     const opts = []
     for (let i = 0; i < PRESET_FILTERS.length; i++) {
@@ -176,7 +176,7 @@ export default {
         dev: String(item.dev || devLabel),
         devLabel,
         devBadgeClass: `dev-${tone}`,
-        displayTitle: String(item.title || '未命名会话'),
+        displayTitle: sanitizeVelaText(item.title) || '未命名会话',
         st: String(item.st || 'idle'),
         sub: Number(item.sub) || 0,
         stateLabel: resolveSessionStateLabel(item.st, item.sub),
@@ -212,7 +212,7 @@ export default {
     const bridge = getBridge(this)
     bridge.hapticTap('short')
     bridge.requestSnapshot(true)
-    bridge.toast('↻ 正在同步会话列表…')
+    bridge.toast('正在同步会话列表...')
   },
 
   openDetail(item) {
@@ -350,7 +350,8 @@ export default {
 }
 
 .filter-arrow {
-  font-size: 18px;
+  font-size: 16px;
+  font-weight: bold;
   color: #7dd3fc;
 }
 
@@ -367,7 +368,7 @@ export default {
 }
 
 .mini-refresh-txt {
-  font-size: 20px;
+  font-size: 16px;
   font-weight: bold;
   color: #7dd3fc;
 }

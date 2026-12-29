@@ -9,7 +9,7 @@
         <div class="header-info">
           <div class="header-badges">
             <text class="dev-badge {{devBadgeClass}}">[{{devLabel}}]</text>
-            <text class="arch-pill" if="{{isArchived}}">[📦已归档]</text>
+            <text class="arch-pill" if="{{isArchived}}">[已归档]</text>
             <text class="run-pill" else>{{runStateLabel}}</text>
           </div>
           <text class="header-title">{{displayTitle}}</text>
@@ -20,7 +20,7 @@
       <div class="thread-box">
         <div class="thread-head" @click="refreshThread">
           <text class="thread-kicker">最近对话预览</text>
-          <text class="thread-sync">↻ 刷新</text>
+          <text class="thread-sync">[刷新]</text>
         </div>
 
         <div class="msg-bubble {{$item.isUser ? 'msg-user' : 'msg-ai'}}" for="{{messages}}" tid="idx">
@@ -35,11 +35,11 @@
 
       <!-- Primary Action: Borrowed-Mic Wrist Voice Follow-up -->
       <div class="voice-reply-btn" @click="openVoiceReply">
-        <text class="voice-reply-txt">🎙️ 腕上语音输入追问</text>
+        <text class="voice-reply-txt">[腕上语音输入追问]</text>
       </div>
 
       <!-- Quick Command Capsules (1-Tap Send) -->
-      <text class="sec-label">⚡ 快捷指令 (轻触即发)</text>
+      <text class="sec-label">快捷指令 (轻触即发)</text>
       <div class="caps-row">
         <div class="cap-btn cap-primary" @click="sendQuickCmd('继续')">
           <text class="cap-txt txt-cyan">继续</text>
@@ -61,13 +61,13 @@
       </div>
 
       <!-- Lifecycle Management Row: Archive/Restore + 2-Tap Safe Delete -->
-      <text class="sec-label">🗂️ 会话管理</text>
+      <text class="sec-label">会话管理</text>
       <div class="manage-row">
         <div class="mgr-btn mgr-arch" @click="toggleArchive">
-          <text class="mgr-txt txt-amber">{{isArchived ? '↩️ 恢复活跃' : '📦 归档会话'}}</text>
+          <text class="mgr-txt txt-amber">{{isArchived ? '恢复活跃' : '归档会话'}}</text>
         </div>
         <div class="mgr-btn {{confirmDelete ? 'mgr-del-armed' : 'mgr-del'}}" @click="onDeleteTap">
-          <text class="mgr-txt {{confirmDelete ? 'txt-white' : 'txt-rose'}}">{{confirmDelete ? '确认删除?' : '🗑️ 删除'}}</text>
+          <text class="mgr-txt {{confirmDelete ? 'txt-white' : 'txt-rose'}}">{{confirmDelete ? '确认删除?' : '删除会话'}}</text>
         </div>
       </div>
     </div>
@@ -80,7 +80,8 @@ import {
   getBridge,
   resolveDeviceTone,
   formatDeviceLabel,
-  resolveSessionStateLabel
+  resolveSessionStateLabel,
+  sanitizeVelaText
 } from '../../common/bridge'
 
 export default {
@@ -97,9 +98,9 @@ export default {
     devLabel: 'AI196',
     devBadgeClass: 'dev-cyan',
     isArchived: false,
-    runStateLabel: '✨ 待机',
+    runStateLabel: '待机',
     messages: [],
-    loadingHint: '正在通过蓝牙拉取最新对话…',
+    loadingHint: '正在通过蓝牙拉取最新对话...',
     confirmDelete: false,
     deleteTimer: null,
     refreshTimer: null,
@@ -107,7 +108,7 @@ export default {
   },
 
   onInit() {
-    this.displayTitle = this.title || '会话详情'
+    this.displayTitle = sanitizeVelaText(this.title) || '会话详情'
     this.devLabel = formatDeviceLabel(this.dev)
     this.devBadgeClass = `dev-${resolveDeviceTone(this.devLabel)}`
     this.isArchived = this.archived === '1' || this.archived === true
@@ -148,7 +149,7 @@ export default {
     const thread = state.threads && state.threads[this.convId]
     if (thread) {
       if (thread.title) {
-        this.displayTitle = thread.title
+        this.displayTitle = sanitizeVelaText(thread.title)
       }
       if (thread.dev) {
         this.devLabel = formatDeviceLabel(thread.dev)
@@ -162,7 +163,7 @@ export default {
         this.loadingHint = '该会话暂无消息记录'
       }
     } else if (!state.bleConnected) {
-      this.loadingHint = '等待手机网关连接后同步消息…'
+      this.loadingHint = '等待手机网关连接后同步消息...'
     }
   },
 
@@ -172,7 +173,7 @@ export default {
     if (this.convId) {
       const ok = bridge.requestThread(this.convId, this.dev)
       if (ok) {
-        bridge.toast('↻ 正在刷新对话消息…')
+        bridge.toast('正在刷新对话消息...')
       }
     }
   },
@@ -202,7 +203,7 @@ export default {
       text: cmdText
     })
     if (ok) {
-      bridge.toast(`⚡ 已发送: ${cmdText}`)
+      bridge.toast(`已发送: ${cmdText}`)
       if (this.refreshTimer) clearTimeout(this.refreshTimer)
       this.refreshTimer = setTimeout(() => {
         bridge.requestThread(this.convId, this.dev)
@@ -221,7 +222,7 @@ export default {
         device: this.dev
       })
       this.isArchived = false
-      bridge.toast('↩️ 已恢复为活跃会话')
+      bridge.toast('已恢复为活跃会话')
     } else {
       bridge.manageSession({
         action: 'archive',
@@ -229,7 +230,7 @@ export default {
         device: this.dev
       })
       this.isArchived = true
-      bridge.toast('📦 会话已归档')
+      bridge.toast('会话已归档')
       router.back()
     }
   },
@@ -248,7 +249,6 @@ export default {
       return
     }
 
-    // 2nd tap within 3s -> execute delete
     if (this.deleteTimer) {
       clearTimeout(this.deleteTimer)
       this.deleteTimer = null
@@ -260,7 +260,7 @@ export default {
       convId: this.convId,
       device: this.dev
     })
-    bridge.toast('🗑️ 会话已删除')
+    bridge.toast('会话已删除')
     router.back()
   },
 

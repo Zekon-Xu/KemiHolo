@@ -233,11 +233,14 @@ class HoloCompanionService : Service() {
             snapshotCelebrateEnteredAt = 0L
         }
 
-        // Push lightweight live update to connected Band 9 Pro when state changes
-        val sig = "$snapPetState|${snap.optInt("subagents")}|${activeArr.length()}"
+        // Push ultra-slim <180B QUOTA live update to connected Band 9 Pro / Watch when state or quota changes
+        val quotaPacket = hubClient.buildBandQuotaJsonFromSnapshot(snap)
+        val sig = "$snapPetState|${snap.optInt("subagents")}|${activeArr.length()}|" +
+            "${quotaPacket.optInt("g5")}|${quotaPacket.optInt("gw")}|" +
+            "${quotaPacket.optInt("c5")}|${quotaPacket.optInt("cw")}"
         if (sig != lastPushedBandSig) {
             lastPushedBandSig = sig
-            velaGateway.broadcastJsonToBand(snap)
+            velaGateway.broadcastJsonToBand(quotaPacket)
         }
     }
 

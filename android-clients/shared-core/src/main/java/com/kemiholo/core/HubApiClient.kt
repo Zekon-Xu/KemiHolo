@@ -628,6 +628,76 @@ class HubApiClient(private val prefs: HoloPrefsStore) {
     }
 
     /**
+     * Ultra-slim `< 180B` QUOTA JSON payload for Xiaomi Smart Band 9 Pro Single-Page Quota Edition:
+     * `{"type":"QUOTA","ok":1,"devs":3,"st":"idle","sub":0,"g5":92,"gw":84,"c5":100,"cw":95}`
+     */
+    fun fetchBandQuotaFast(): JSONObject {
+        val snap = fetchBandCompactSnapshotFast(includeArchived = false)
+        return buildBandQuotaJsonFromSnapshot(snap)
+    }
+
+    fun buildBandQuotaJsonFromSnapshot(snap: JSONObject): JSONObject {
+        val hubOk = snap.optBoolean("hubConnected", false)
+        val devicesArr = snap.optJSONArray("devices")
+        var onlineDevs = snap.optInt("onlineDevicesCount", -1)
+        if (onlineDevs < 0) {
+            onlineDevs = 0
+            if (devicesArr != null) {
+                for (i in 0 until devicesArr.length()) {
+                    if (devicesArr.optJSONObject(i)?.optBoolean("online", true) != false) {
+                        onlineDevs++
+                    }
+                }
+            }
+        }
+        val sub = snap.optInt("subagents", 0).coerceAtLeast(0)
+        val rawSt = snap.optString("petState", "idle").ifBlank { "idle" }
+        val st = if (sub > 0 && rawSt != "waiting_input" && rawSt != "error") "subagents" else rawSt
+
+        var g5 = 100
+        var gw = 100
+        var c5 = 100
+        var cw = 100
+        var gptPct = -1
+
+        val quotasArr = snap.optJSONArray("quotas")
+        if (quotasArr != null) {
+            for (i in 0 until quotasArr.length()) {
+                val q = quotasArr.optJSONObject(i) ?: continue
+                val nm = q.optString("name").lowercase()
+                when {
+                    nm.contains("gemini") -> {
+                        g5 = q.optInt("h5", 100).coerceIn(0, 100)
+                        gw = q.optInt("w", 100).coerceIn(0, 100)
+                    }
+                    nm.contains("claude") -> {
+                        c5 = q.optInt("h5", 100).coerceIn(0, 100)
+                        cw = q.optInt("w", 100).coerceIn(0, 100)
+                    }
+                    nm.contains("gpt") || nm.contains("openai") -> {
+                        gptPct = q.optInt("h5", q.optInt("w", 100)).coerceIn(0, 100)
+                    }
+                }
+            }
+        }
+
+        val out = JSONObject()
+            .put("type", "QUOTA")
+            .put("ok", if (hubOk) 1 else 0)
+            .put("devs", onlineDevs)
+            .put("st", st)
+            .put("sub", sub)
+            .put("g5", g5)
+            .put("gw", gw)
+            .put("c5", c5)
+            .put("cw", cw)
+        if (gptPct >= 0) {
+            out.put("gpt", gptPct)
+        }
+        return out
+    }
+
+    /**
      * Builds the exact compact SNAPSHOT JSON payload for Xiaomi Smart Band 9 Pro `@system.interconnect`.
      * Prefers the <4KB `/api/wear/compact-snapshot` fast-path endpoint on Hub, falling back cleanly
      * to local aggregation from `/api/sessions` if talking to an older Hub version.
@@ -956,6 +1026,29 @@ class HubApiClient(private val prefs: HoloPrefsStore) {
                 .replace(ROLE_CARD_BLOCK_RE, "")
                 .replace(ROLE_CARD_UNCLOSED_RE, "")
                 .trim()
+        }
+
+        /**
+         * Strips emojis and non-ASCII/non-CJK symbols (`·`, `×`, `…`, etc.) that render as `□`
+         * on Xiaomi Smart Band 9 Pro's built-in Vela RTOS bitmap font.
+         */
+        fun sanitizeForVelaFont(raw: String?): String {
+            if (raw.isNullOrBlank()) return ""
+            val sb = StringBuilder(raw.length)
+            for (ch in raw) {
+                val code = ch.code
+                when {
+                    code == 0x2026 -> sb.append("...")
+                    code == 0x00B7 -> sb.append(" | ")
+                    code == 0x00D7 -> sb.append('x')
+                    code == 0x2014 || code == 0x2013 -> sb.append('-')
+                    code in 0x20..0x7E ||
+                        code in 0x4E00..0x9FFF ||
+                        code in 0x3000..0x303F ||
+                        code in 0xFF00..0xFFEF -> sb.append(ch)
+                }
+            }
+            return sb.toString().replace(Regex("\\s+"), " ").trim()
         }
 
         fun parseIsoTimestampMs(iso: String?): Long {

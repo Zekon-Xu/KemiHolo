@@ -37,8 +37,8 @@ flowchart LR
   subgraph CLIENTS["📱📺⌚ 4-6. 移动 · 4K 电视 · 腕上穿戴生态"]
     APK_M["📱 4. Android 手机端满血版 APK<br/>(离线3D包 · 128段内录FFT · Vela 网关)"]
     APK_TV["📺 5. REDMI TV / Android TV 4K 大屏版 APK<br/>(蓝牙遥控器近场语音直输 · D-Pad 分屏 HUD)"]
-    RPK["⌚ 6. 小米手环 9 Pro Vela 快应用 RPK<br/>(52KB 60fps AMOLED · 借麦语音派单 & 腕上震动)"]
-    APK_M <-->|"@system.interconnect BLE<br/>同源 RSA-2048 证书鉴权"| RPK
+    RPK["⌚ 6. 小米手环 9 Pro 极简额度版 / 手表完全体 RPK<br/>(18KB 单页零卡顿 · 零乱码 · 与小米运动健康官方共存)"]
+    APK_M <-->|"小米运动健康 XMS 官方共存通道<br/>同源 RSA-2048 证书鉴权"| RPK
   end
 
   PLG <-->|"出向心跳同步会话 & 拉取指令<br/>(单向 NAT / 办公网穿透就绪)"| SRV
@@ -67,17 +67,17 @@ flowchart LR
 - **自定义高强度 PIN 一键双端热修改**：默认初始 PIN 为 **`123456`**，支持在桌面控制台或网页设置抽屉一键热修改为 4~64 位大小写字母+数字+符号强口令（`0600` 权限持久化于 `data/hub-auth.json`）。
 
 ### 4. 📱 Android 手机端满血版 (`KemiHolo-Mobile-1.0.0.apk` · [`android-clients/`](./android-clients/README.md))
-- **内置一键拉取手环 `AuthKey` + 免 AstroBox 蓝牙直装 `.rpk` & 双模直连网关**：APK 内直接打包同源签名的 `KemiHolo-Band9Pro-1.0.0.rpk`（`~54 KB`），顶栏点击 **`⌚ 手环直装`** 即可通过官方小米账号网页登录自动拉取（或扫描蓝牙+读取本地日志/粘贴）手环 MAC 与 32 位 `AuthKey`，3 秒蓝牙直装到手环并自动唤醒应用；同时支持 **Direct Protobuf `Command Type 20` 蓝牙直连** 与 **小米运动健康 `XMS_WEARABLE_SERVICE`** 双模 `@system.interconnect` 互联（无需 Root、无需 AstroBox）。
-- **离线内置完整 WebGL2 3D 舞台 + 桌面支架 `👁️ 常亮` 时钟模式 + 自签局域网 TLS TOFU 直连**：APK 内置流萤 3.0 `.pmx` 与 15 组 60FPS `.vrma` 资产（虚拟安全源 `https://kemiholo.local/`），支持桌面支架屏幕常亮数字时钟监控与自签 HTTPS 证书按主机指纹锁定（TOFU）。
-- **Android 10+ 48kHz 8192-FFT 128 段系统内录频谱 & 借麦语音中继**：基于 `AudioPlaybackCaptureConfiguration` 零分配纯 Kotlin Radix-2 8192 点 FFT 驱动 20Hz–20kHz 128 段真音频律动；集成手环借麦 `SpeechRecognizer` (`zh-CN`) 语音转文字与经严格验证的主会话完成/报错震动提醒。
+- **内置双穿戴 `.rpk` 固件选择 + 一键取 Key 蓝牙直装 + 《小米运动健康》100% 官方共存**：APK 内同时内置同源签名的 **`KemiHolo-Band9Pro-1.0.0.rpk`（手环极简额度版 · `~18 KB` · 默认推荐）** 与 **`KemiHolo-Watch-Full-1.0.0.rpk`（智能手表完全体版 · `~57 KB`）**。**《小米运动健康》绝对无需卸载**——仅刷包这 2 秒临时借用蓝牙并在 `100%` 刷完后自动归还蓝牙，日常双向同步 100% 走《小米运动健康》官方 `XMS_WEARABLE_SERVICE` 共存通道（内置一键「授权并重连小米运动健康」）。
+- **手环一键唤醒手机前台语音提问 + 离线 WebGL2 3D 舞台 + 桌面支架 `👁️ 常亮` 时钟**：手环点击 `[语音发至手机]` 即可直接拉起手机前台 `SpeechRecognizer` 并将识别文字实时填入手机快问框自动派发，会话内容直接在手机端大屏查看（手环零文本卡顿）；内置流萤 3.0 `.pmx` 与 15 组 60FPS `.vrma` 资产与自签局域网 TLS TOFU 直连。
+- **Android 10+ 48kHz 8192-FFT 128 段系统内录频谱 & 状态震动提醒**：基于 `AudioPlaybackCaptureConfiguration` 零分配纯 Kotlin Radix-2 8192 点 FFT 驱动 20Hz–20kHz 128 段真音频律动，集成主会话完成/等待确认/报错腕上震动提醒。
 
 ### 5. 📺 REDMI TV / Android TV 4K 大屏版 (`KemiHolo-TV-1.0.0.apk` · [`android-clients/`](./android-clients/README.md))
 - **32/64 位全架构通用兼容 (`minSdk 26`)**：纯通用 DEX 零 ABI 壁垒，完美适配 **REDMI TV X 65 2026**（32 位澎湃 OS TV `armeabi-v7a`）及各类 64 位 Android TV / 电视盒子，内置 `LEANBACK_LAUNCHER` 高清横幅。
 - **零 Root 蓝牙语音遥控器近场语音直输 + 3 米高对比 D-Pad 分屏 HUD**：底部原生输入框自动获焦承接电视遥控器语音键输入法听写，按一次遥控器 **`OK` 键**即刻发送（可选 `1.5s` 自动发送）+ `/` 快捷指令胶囊；右侧 3 米视距青色焦点光晕卡片支持多设备会话切换、`5h/周` 额度监控、归档恢复与两步防误触删除。
 
-### 6. ⌚ 小米手环 9 Pro 极轻 Vela 快应用 (`KemiHolo-Band9Pro-1.0.0.rpk` · [`xiaomi-band-vela/`](./xiaomi-band-vela/README.md))
-- **`~54 KB` 赛博表盘常亮看板 · `336×480` 60fps 纯黑 AMOLED 腕上中枢**：与 `KemiHolo-Mobile-1.0.0.apk` 采用**同一组 RSA-2048 签名证书**（包名同为 `com.kemiholo.companion`），首页集成实时大号数字时钟 `HH:MM`、日期星期、手环电量、`👁️ 常亮:开/关` 表盘常亮监控开关，以及 **`🖥️ 设备` 一键单机/全局状态切换器**。
-- **秒开离线缓存与全功能腕上操控**：`< 50ms` 本地缓存首屏秒开，支持实时 `🪐 多代理 ×N` 状态徽章、`Gemini / Claude` 双进度额度条、按设备筛选活跃/已归档会话、查看最新对话气泡、一键快捷胶囊（`继续` / `批准执行` / `/compact` / `/上线` / `/plan`）、借麦腕上语音派单/追问，以及 `5s` 冷却防重震动提醒。
+### 6. ⌚ 小米手环 9 Pro 单页极简额度版 & 智能手表完全体版 (`KemiHolo-Band9Pro-1.0.0.rpk` / `KemiHolo-Watch-Full-1.0.0.rpk`)
+- **`~18 KB` 手环极简额度版 (`xiaomi-band-vela/` · Band 9 Pro 真机专属调优)**：专为手环小 MCU 打造**单页面零路由、`< 20` 个原生 DOM 节点**极速架构，全量净除 Emoji 与生僻 Unicode 符号（真机 100% 零 `□` 豆腐块乱码）！一屏大字呈现实时时间 `HH:MM`、电量、`[常亮:关/开]`、单行运行状态，以及 **`Gemini` & `Claude` 的 `5小时` / `周额度` 剩余百分比与原生双进度条**，底部配备 **`[刷新额度]`**（`< 180B` 超薄报文秒回）与 **`[语音发至手机]`**（语音转文字直达手机端查看会话详情）。
+- **`~57 KB` 智能手表完全体版 (`xiaomi-watch-vela-full/` · 未来换高性能智能手表可用)**：完整保留五页面腕上操控台（表盘看板、多设备会话列表、对话气泡预览、四档模型新开会话、腕上语音面板），同样全量净除特殊符号确保零 `□` 乱码，与手机端 APK 共用同源 RSA-2048 签名证书。
 
 ---
 
@@ -90,9 +90,10 @@ flowchart LR
 | **`KemiHolo-1.0.0-portable.exe`** | Windows 10/11 x64 | 免安装单文件便携版裸眼 3D / 2D 全息桌宠与控制台（双击即运行，托盘常驻） |
 | **`AGY-Holo-Hub-Plugin.zip`** | Windows / macOS / Linux | Antigravity 纯中文桥接插件包（含生命周期 Hooks、MCP 服务与 `/上线` 斜杠技能） |
 | **`KemiHolo-Web-Hub-v1.0.0.zip`** | Linux / Windows / Docker | 24/7 WebGL2 3D 全息语音中枢独立部署包（内置流萤 3.0 PMX + 15 组 60FPS VRMA + 一键脚本，零 npm 依赖） |
-| **`KemiHolo-Mobile-1.0.0.apk`** | Android 10+ (`API 29+`) | 手机端满血版（内置 `.rpk` 一键取 Key 蓝牙直装 + 离线 3D 舞台 + 128 段内录频谱 + 常亮时钟 + 手环双模网关） |
+| **`KemiHolo-Mobile-1.0.0.apk`** | Android 10+ (`API 29+`) | 手机端满血版（同时内置手环极简版与手表完全体双 `.rpk` 一键直装 + 与《小米运动健康》官方共存网关 + 离线 3D 舞台 + 128 段内录频谱） |
 | **`KemiHolo-TV-1.0.0.apk`** | Android TV 8.0+ (`API 26+`) | REDMI TV X 65 2026 / Android TV 4K 大屏版（蓝牙语音遥控器直输 + D-Pad 分屏 HUD，32/64 位通用） |
-| **`KemiHolo-Band9Pro-1.0.0.rpk`** | 小米手环 9 Pro (Xiaomi Vela) | `~54 KB` 赛博表盘常亮腕上中枢（已内置于 `KemiHolo-Mobile.apk` 支持手机一键蓝牙直装，亦可独立导出侧载） |
+| **`KemiHolo-Band9Pro-1.0.0.rpk`** | 小米手环 9 Pro (Xiaomi Vela) | `~18 KB` 手环极简额度版（单页零卡顿 · 零豆腐块乱码 · 大字显示 Gemini/Claude 额度 + 语音发至手机，已内置于手机 APK 默认项） |
+| **`KemiHolo-Watch-Full-1.0.0.rpk`** | 小米 Vela 智能手表 | `~57 KB` 智能手表五页完全体版（完整会话列表/对话预览/快捷开单，零乱码，已内置于手机 APK 可随时切换刷入） |
 
 ### 快速接入指南
 - **安装 AGY 插件（二选一）**：
@@ -169,7 +170,8 @@ KemiHolo/
 ├── agy-plugin/                # Antigravity 纯中文桥接插件源码与跨平台安装脚本 (kemi-holo-bridge)
 ├── mobile-remote/             # 零依赖单端口 HTTPS/HTTP 24/7 WebGL2 网页中枢 + <4KB 穿戴快同步 API
 ├── android-clients/           # Kotlin 多模块 Android 手机满血版 (:mobile) 与 REDMI TV 4K 大屏版 (:tv) 工程
-├── xiaomi-band-vela/          # 小米手环 9 Pro Xiaomi Vela 快应用工程 (336x480 60fps AMOLED)
+├── xiaomi-band-vela/          # 小米手环 9 Pro 单页极简额度版 Vela 快应用工程 (<20 DOM 节点 · ~18KB · 零乱码)
+├── xiaomi-watch-vela-full/    # 小米 Vela 智能手表五页完全体快应用归档工程 (~57KB · 零乱码)
 └── docs/
     ├── companion1-render-spec.md                # Companion 1 (OPC-0157-25) 40视点光场渲染技术规范
     └── DeepSeek-Harness-语音遥控插件设计方案.md  # 单端口 TLS 分流、单向 NAT 心跳穿透与安全鉴权架构设计

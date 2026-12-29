@@ -5,11 +5,11 @@
       <text class="ctx-tag">{{contextLabel}}</text>
     </div>
 
-    <!-- Pulsing Neon Cyan Recording Ring -->
+    <!-- Recording Control Stage -->
     <div class="mic-stage" @click="toggleListening">
       <div class="mic-halo {{listening ? 'halo-pulse' : 'halo-idle'}}">
         <div class="mic-core {{listening ? 'core-active' : 'core-paused'}}">
-          <text class="mic-emoji">{{listening ? '🎙️' : '⏸️'}}</text>
+          <text class="mic-label">{{listening ? '收音' : '暂停'}}</text>
         </div>
       </div>
       <text class="status-line {{errorText ? 'txt-rose' : listening ? 'txt-cyan' : 'txt-emerald'}}">{{statusLabel}}</text>
@@ -24,14 +24,14 @@
     <!-- Action Controls: Confirm Send / Retry / Cancel -->
     <div class="actions-wrap">
       <div class="send-btn {{hasTranscript ? 'send-ready' : 'send-dim'}}" @click="confirmSend">
-        <text class="send-txt">✅ 确认发送</text>
+        <text class="send-txt">[确认发送]</text>
       </div>
       <div class="sub-actions">
         <div class="sub-btn sub-retry" @click="retryVoice">
-          <text class="sub-txt txt-cyan">🔄 重新说</text>
+          <text class="sub-txt txt-cyan">重新说</text>
         </div>
         <div class="sub-btn sub-cancel" @click="cancelVoice">
-          <text class="sub-txt txt-rose">✖ 取消</text>
+          <text class="sub-txt txt-rose">取消</text>
         </div>
       </div>
     </div>
@@ -40,7 +40,7 @@
 
 <script>
 import router from '@system.router'
-import { getBridge, formatDeviceLabel } from '../../common/bridge'
+import { getBridge, formatDeviceLabel, sanitizeVelaText } from '../../common/bridge'
 
 const FAMILY_LABELS = {
   hydrogen: '氢 极速',
@@ -66,8 +66,8 @@ export default {
     recognizedText: '',
     errorText: '',
     hasTranscript: false,
-    statusLabel: '🎙️ 正在唤醒手机/耳机麦克风…',
-    placeholderText: '请对着手机或蓝牙耳机说话，识别文字实时上屏…',
+    statusLabel: '正在唤醒手机/耳机麦克风...',
+    placeholderText: '请对着手机或蓝牙耳机说话，识别文字实时上屏...',
     sentOrCancelled: false,
     unsub: null
   },
@@ -76,11 +76,12 @@ export default {
     const isReply = this.mode === 'reply'
     if (isReply) {
       const dv = formatDeviceLabel(this.dev)
-      this.contextLabel = `追问 · [${dv}] ${this.title || '当前会话'}`
+      const ttl = sanitizeVelaText(this.title) || '当前会话'
+      this.contextLabel = `追问 | [${dv}] ${ttl}`
     } else {
       const famName = FAMILY_LABELS[this.family] || '氦 均衡'
       const roleFlag = this.useRoleCard !== '0' ? '角色卡开' : '角色卡关'
-      this.contextLabel = `新会话 · ${famName} · ${roleFlag}`
+      this.contextLabel = `新会话 | ${famName} | ${roleFlag}`
     }
 
     const bridge = getBridge(this)
@@ -134,10 +135,10 @@ export default {
   syncVoiceState(v) {
     if (!v) return
     this.listening = !!v.listening
-    this.errorText = v.error || ''
+    this.errorText = sanitizeVelaText(v.error || '')
 
-    const finalPart = String(v.final || '').trim()
-    const partialPart = String(v.partial || '').trim()
+    const finalPart = sanitizeVelaText(v.final || '')
+    const partialPart = sanitizeVelaText(v.partial || '')
     let combined = finalPart
     if (partialPart && partialPart !== finalPart) {
       combined = combined ? `${combined}${partialPart}` : partialPart
@@ -148,13 +149,13 @@ export default {
     }
 
     if (this.errorText) {
-      this.statusLabel = `⚠️ ${this.errorText}`
+      this.statusLabel = `提示: ${this.errorText}`
     } else if (this.listening) {
-      this.statusLabel = '🎙️ 正在聆听手机/耳机麦克风…'
+      this.statusLabel = '正在聆听手机/耳机麦克风...'
     } else if (this.hasTranscript) {
-      this.statusLabel = '✅ 识别就绪 · 轻触确认发送'
+      this.statusLabel = '识别就绪 | 轻触确认发送'
     } else {
-      this.statusLabel = '⏸️ 已暂停 · 点击圆环继续说话'
+      this.statusLabel = '已暂停 | 点击圆环继续说话'
     }
   },
 
@@ -207,7 +208,7 @@ export default {
 
     if (ok) {
       this.sentOrCancelled = true
-      bridge.toast('🚀 语音指令已发送!')
+      bridge.toast('语音指令已发送!')
       setTimeout(() => {
         bridge.requestSnapshot(true)
       }, 1200)
@@ -289,10 +290,6 @@ export default {
 .halo-pulse {
   background-color: #082f49;
   border-color: #38bdf8;
-  animation-name: pulseRing;
-  animation-duration: 1100ms;
-  animation-iteration-count: infinite;
-  animation-timing-function: ease-in-out;
 }
 
 .halo-idle {
@@ -316,8 +313,10 @@ export default {
   background-color: #1e293b;
 }
 
-.mic-emoji {
-  font-size: 32px;
+.mic-label {
+  font-size: 20px;
+  font-weight: bold;
+  color: #f8fafc;
 }
 
 .status-line {
@@ -437,20 +436,5 @@ export default {
 
 .txt-rose {
   color: #fb7185;
-}
-
-@keyframes pulseRing {
-  0% {
-    transform: scale(0.96);
-    opacity: 0.82;
-  }
-  50% {
-    transform: scale(1.08);
-    opacity: 1;
-  }
-  100% {
-    transform: scale(0.96);
-    opacity: 0.82;
-  }
 }
 </style>

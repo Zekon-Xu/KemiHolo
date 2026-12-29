@@ -143,7 +143,7 @@ class XiaomiBandDirectClient(
         macAddress: String,
         authKeyHex: String,
         rpkBytes: ByteArray = loadBundledRpkBytes(context),
-        keepInterconnectAlive: Boolean = true,
+        keepInterconnectAlive: Boolean = false,
         onProgress: (InstallProgressUpdate) -> Unit
     ) {
         val normMac = XiaomiWearProtoCodec.normalizeBluetoothMac(macAddress)
@@ -363,12 +363,16 @@ class XiaomiBandDirectClient(
                 stepIndex = 4,
                 percent = 100,
                 title = "✅ 安装完成，已在手环启动！",
-                detail = "${rpkMeta.appName} v${rpkMeta.versionName} 已刷入 $activeDeviceName 并唤醒腕上表盘看板！"
+                detail = if (keepInterconnectAlive) {
+                    "${rpkMeta.appName} v${rpkMeta.versionName} 已刷入 $activeDeviceName 并保持调试蓝牙直连！"
+                } else {
+                    "${rpkMeta.appName} v${rpkMeta.versionName} 已刷入 $activeDeviceName！正在自动释放临时刷机蓝牙，请打开《小米运动健康》恢复日常共存连接。"
+                }
             )
         )
 
         if (!keepInterconnectAlive) {
-            Thread.sleep(300)
+            Thread.sleep(1500)
             disconnect("install_complete_release_for_mifitness")
         }
     }
@@ -1252,6 +1256,7 @@ class XiaomiBandDirectClient(
     companion object {
         const val COMPANION_PKG = "com.kemiholo.companion"
         const val BUNDLED_RPK_ASSET_PATH = "wear/KemiHolo-Band9Pro-1.0.0.rpk"
+        const val BUNDLED_WATCH_FULL_RPK_ASSET_PATH = "wear/KemiHolo-Watch-Full-1.0.0.rpk"
 
         val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb")
         val BLE_V2_SERVICE_UUID: UUID = UUID.fromString("0000fe95-0000-1000-8000-00805f9b34fb")
@@ -1259,8 +1264,11 @@ class XiaomiBandDirectClient(
         val BLE_V2_TX_UUID: UUID = UUID.fromString("0000005f-0000-1000-8000-00805f9b34fb")
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
-        fun loadBundledRpkBytes(context: Context): ByteArray {
-            return context.assets.open(BUNDLED_RPK_ASSET_PATH).use { it.readBytes() }
+        fun loadBundledRpkBytes(
+            context: Context,
+            assetPath: String = BUNDLED_RPK_ASSET_PATH
+        ): ByteArray {
+            return context.assets.open(assetPath).use { it.readBytes() }
         }
     }
 }

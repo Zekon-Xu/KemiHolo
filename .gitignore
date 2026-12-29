@@ -17,12 +17,21 @@ android-clients/**/build/
 *.keystore
 *.p12
 
-# Xiaomi Smart Band 9 Pro Vela QuickApp Build & Signing Certs
+# Xiaomi Smart Band 9 Pro & Watch Vela QuickApp Build & Signing Certs
 xiaomi-band-vela/node_modules/
 xiaomi-band-vela/dist/
 xiaomi-band-vela/build/
 xiaomi-band-vela/sign/private.pem
 xiaomi-band-vela/sign/certificate.pem
+xiaomi-band-vela/sign/release/
+xiaomi-watch-vela-full/node_modules
+xiaomi-watch-vela-full/node_modules/
+xiaomi-watch-vela-full/dist/
+xiaomi-watch-vela-full/build/
+xiaomi-watch-vela-full/sign/private.pem
+xiaomi-watch-vela-full/sign/certificate.pem
+xiaomi-watch-vela-full/sign/release/
+release/*.idsig
 
 # Runtime & Local Logs / Secrets
 *.log

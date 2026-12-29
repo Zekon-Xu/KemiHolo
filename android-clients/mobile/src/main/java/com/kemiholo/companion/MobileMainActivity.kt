@@ -51,7 +51,8 @@ import java.util.concurrent.Executors
 
 class MobileMainActivity : AppCompatActivity(),
     HoloWebStageHost.HostCallbacks,
-    HoloAudioCaptureBus.Listener {
+    HoloAudioCaptureBus.Listener,
+    VelaInterconnectGateway.ForegroundUiBridge {
 
     private lateinit var prefs: HoloPrefsStore
     private lateinit var hubClient: HubApiClient
@@ -61,8 +62,12 @@ class MobileMainActivity : AppCompatActivity(),
     private val bgExecutor = Executors.newCachedThreadPool()
     private val uiHandler = Handler(Looper.getMainLooper())
     private var pendingVoiceTarget: String = "qa"
+    private var pendingBandVoiceAutoSubmit: Boolean = false
+    private var pendingBandVoiceOnDenied: (() -> Unit)? = null
+    private var pendingIntentBandVoiceStart: Boolean = false
     private var companionService: HoloCompanionService? = null
     private var serviceBound = false
+    private var activityResumed = false
     private var activeSetupDialog: Dialog? = null
     private var bandInstallerDialog: BandInstallerDialog? = null
     private var deskClockPill: TextView? = null
@@ -85,9 +90,19 @@ class MobileMainActivity : AppCompatActivity(),
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             companionService = (service as? HoloCompanionService.LocalBinder)?.getService()
             serviceBound = true
+            val gw = companionService?.velaGateway
+            gw?.attachForegroundUiBridge(this@MobileMainActivity)
+            if (activityResumed) {
+                gw?.onForegroundActivityResumed()
+            }
+            if (pendingIntentBandVoiceStart) {
+                pendingIntentBandVoiceStart = false
+                triggerBandVoiceAfterPermCheck(pendingBandVoiceAutoSubmit)
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            companionService?.velaGateway?.detachForegroundUiBridge(this@MobileMainActivity)
             companionService = null
             serviceBound = false
         }
@@ -112,10 +127,26 @@ class MobileMainActivity : AppCompatActivity(),
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        val bandDeniedCb = pendingBandVoiceOnDenied
+        pendingBandVoiceOnDenied = null
         if (granted) {
-            startVoiceForTarget(pendingVoiceTarget)
+            if (pendingVoiceTarget == "band_qa") {
+                pendingVoiceTarget = "qa"
+                val gw = companionService?.velaGateway
+                if (gw != null) {
+                    gw.startMainThreadBandSpeechSession(
+                        phoneOnly = true,
+                        autoSubmit = pendingBandVoiceAutoSubmit
+                    )
+                } else {
+                    startVoiceForTarget("qa")
+                }
+            } else {
+                startVoiceForTarget(pendingVoiceTarget)
+            }
         } else {
-            Toast.makeText(this, "需要麦克风权限才能使用原生语音听写与手环借麦语音", Toast.LENGTH_LONG).show()
+            bandDeniedCb?.invoke()
+            Toast.makeText(this, "需要麦克风权限才能使用原生语音听写与手环语音发至手机", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -133,7 +164,7 @@ class MobileMainActivity : AppCompatActivity(),
         if (granted) {
             next?.invoke()
         } else {
-            Toast.makeText(this, "需要授予「附近设备 / 蓝牙连接」权限才能直连小米手环", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "需要授予「附近设备 / 蓝牙连接」权限才能临时刷入小米手环固件", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -169,7 +200,7 @@ class MobileMainActivity : AppCompatActivity(),
 
         prefs = HoloPrefsStore(applicationContext)
         hubClient = HubApiClient(prefs)
-        speechHelper = NativeSpeechHelper(applicationContext)
+        speechHelper = NativeSpeechHelper(this)
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#03060C"))
@@ -183,7 +214,7 @@ class MobileMainActivity : AppCompatActivity(),
             )
         )
 
-        // Sleek Top-Center Desk-Stand Keep-Screen-On Digital Clock Pill (`👁️ 常亮时钟模式`)
+        // Sleek Desk-Stand Keep-Screen-On Digital Clock Pill (`👁️ 常亮时钟模式`)
         val clockPill = TextView(this).apply {
             setTextColor(Color.parseColor("#E0F2FE"))
             textSize = 13.5f
@@ -235,6 +266,8 @@ class MobileMainActivity : AppCompatActivity(),
             }
         })
 
+        handleBandVoiceIntentIfPresent(intent)
+
         // Prompt sleek non-intrusive first-launch server setup / offline figurine mode selector once
         if (!prefs.hasShownFirstLaunchSetup && !prefs.isHubConfigured) {
             prefs.hasShownFirstLaunchSetup = true
@@ -246,7 +279,29 @@ class MobileMainActivity : AppCompatActivity(),
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleBandVoiceIntentIfPresent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        activityResumed = true
+        companionService?.velaGateway?.let { gw ->
+            gw.attachForegroundUiBridge(this)
+            gw.onForegroundActivityResumed()
+        }
+    }
+
+    override fun onPause() {
+        activityResumed = false
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        activityResumed = false
+        companionService?.velaGateway?.detachForegroundUiBridge(this)
         uiHandler.removeCallbacksAndMessages(null)
         bandInstallerDialog?.dismiss()
         bandInstallerDialog = null
@@ -264,6 +319,81 @@ class MobileMainActivity : AppCompatActivity(),
         }
         stageHost.destroy()
         super.onDestroy()
+    }
+
+    private fun handleBandVoiceIntentIfPresent(incoming: Intent?) {
+        if (incoming == null) return
+        if (!incoming.getBooleanExtra(VelaInterconnectGateway.EXTRA_BAND_VOICE_TRIGGER, false)) return
+        val autoSubmit = incoming.getBooleanExtra(VelaInterconnectGateway.EXTRA_BAND_VOICE_AUTO_SUBMIT, true)
+        val needPermOnly = incoming.getBooleanExtra(VelaInterconnectGateway.EXTRA_BAND_VOICE_NEED_MIC_PERM, false)
+        incoming.removeExtra(VelaInterconnectGateway.EXTRA_BAND_VOICE_TRIGGER)
+        incoming.removeExtra(VelaInterconnectGateway.EXTRA_BAND_VOICE_NEED_MIC_PERM)
+
+        stageHost.deliverBandVoiceToQuickAsk("", isFinal = false, listening = true, autoSubmit = false)
+        if (needPermOnly || ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingBandVoiceAutoSubmit = autoSubmit
+            if (companionService?.velaGateway != null) {
+                triggerBandVoiceAfterPermCheck(autoSubmit)
+            } else {
+                pendingIntentBandVoiceStart = true
+            }
+        }
+    }
+
+    private fun triggerBandVoiceAfterPermCheck(autoSubmit: Boolean) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            companionService?.velaGateway?.startMainThreadBandSpeechSession(
+                phoneOnly = true,
+                autoSubmit = autoSubmit
+            )
+        } else {
+            requestMicPermissionAndStartBandVoice(autoSubmit) {}
+        }
+    }
+
+    // =========================================================================
+    // VelaInterconnectGateway.ForegroundUiBridge Implementation
+    // =========================================================================
+
+    override fun getForegroundActivity(): Activity = this
+
+    override fun isActivityResumed(): Boolean = activityResumed && !isFinishing && !isDestroyed
+
+    override fun requestMicPermissionAndStartBandVoice(autoSubmit: Boolean, onDenied: () -> Unit) {
+        pendingVoiceTarget = "band_qa"
+        pendingBandVoiceAutoSubmit = autoSubmit
+        pendingBandVoiceOnDenied = onDenied
+        stageHost.deliverBandVoiceToQuickAsk("", isFinal = false, listening = false, autoSubmit = false)
+        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    override fun onBandVoiceListeningStarted() {
+        stageHost.deliverBandVoiceToQuickAsk("", isFinal = false, listening = true, autoSubmit = false)
+        Toast.makeText(this, "🎙️ 手环已唤醒手机麦克风，请直接对着手机或耳机说话…", Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onBandVoicePartial(partialText: String) {
+        stageHost.deliverBandVoiceToQuickAsk(partialText, isFinal = false, listening = true, autoSubmit = false)
+    }
+
+    override fun onBandVoiceFinal(finalText: String, autoSubmit: Boolean): Boolean {
+        if (isFinishing || isDestroyed) return false
+        stageHost.deliverBandVoiceToQuickAsk(finalText, isFinal = true, listening = false, autoSubmit = autoSubmit)
+        if (autoSubmit && finalText.isNotBlank()) {
+            Toast.makeText(this, "🚀 已通过手环语音发送：$finalText", Toast.LENGTH_SHORT).show()
+        }
+        return true
+    }
+
+    override fun onBandVoiceStoppedOrError(errorMsg: String?) {
+        stageHost.deliverBandVoiceToQuickAsk("", isFinal = true, listening = false, autoSubmit = false)
+        if (!errorMsg.isNullOrBlank()) {
+            Toast.makeText(this, errorMsg, Toast.LENGTH_SHORT).show()
+        }
     }
 
     override fun onRequestOpenSetupDialog() {
@@ -401,25 +531,28 @@ class MobileMainActivity : AppCompatActivity(),
     }
 
     private fun startVoiceForTarget(target: String) {
-        speechHelper.startListening(object : NativeSpeechHelper.Callback {
-            override fun onListeningStarted() {
-                stageHost.deliverNativeVoiceResult(target, "", isFinal = false, listening = true)
-                Toast.makeText(this@MobileMainActivity, "🎙️ 请说话（支持中文连续听写）…", Toast.LENGTH_SHORT).show()
-            }
+        speechHelper.startListening(
+            callback = object : NativeSpeechHelper.Callback {
+                override fun onListeningStarted() {
+                    stageHost.deliverNativeVoiceResult(target, "", isFinal = false, listening = true)
+                    Toast.makeText(this@MobileMainActivity, "🎙️ 请说话（支持中文连续听写）…", Toast.LENGTH_SHORT).show()
+                }
 
-            override fun onPartialText(partial: String) {
-                stageHost.deliverNativeVoiceResult(target, partial, isFinal = false, listening = true)
-            }
+                override fun onPartialText(partial: String) {
+                    stageHost.deliverNativeVoiceResult(target, partial, isFinal = false, listening = true)
+                }
 
-            override fun onFinalText(finalText: String) {
-                stageHost.deliverNativeVoiceResult(target, finalText, isFinal = true, listening = false)
-            }
+                override fun onFinalText(finalText: String) {
+                    stageHost.deliverNativeVoiceResult(target, finalText, isFinal = true, listening = false)
+                }
 
-            override fun onError(message: String) {
-                stageHost.deliverNativeVoiceResult(target, "", isFinal = true, listening = false)
-                Toast.makeText(this@MobileMainActivity, message, Toast.LENGTH_SHORT).show()
-            }
-        })
+                override fun onError(message: String) {
+                    stageHost.deliverNativeVoiceResult(target, "", isFinal = true, listening = false)
+                    Toast.makeText(this@MobileMainActivity, message, Toast.LENGTH_SHORT).show()
+                }
+            },
+            hostContext = this
+        )
     }
 
     private fun startAndBindCompanionService() {
@@ -447,8 +580,6 @@ class MobileMainActivity : AppCompatActivity(),
 
     /**
      * Native Glassmorphic Setup Dialog (`⚙️ 服务器连接与离线手办模式`)
-     * Configures Hub HTTPS/HTTP URL (with Self-Signed LAN TLS TOFU trust), PIN secret,
-     * Standalone Offline Figurine Mode, Mobile System Audio Loopback, and Xiaomi Band 9 Pro status.
      */
     private fun showServerSetupDialog() {
         activeSetupDialog?.dismiss()
@@ -469,7 +600,7 @@ class MobileMainActivity : AppCompatActivity(),
         scroll.addView(box)
 
         val titleView = TextView(this).apply {
-            text = "⚙️ 服务器连接与离线手办模式"
+            text = "⚙️ 服务器连接与手环共存网关"
             setTextColor(Color.parseColor("#F0F9FF"))
             textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
@@ -477,7 +608,7 @@ class MobileMainActivity : AppCompatActivity(),
         box.addView(titleView)
 
         val descView = TextView(this).apply {
-            text = "提示：手机自身不运行 AGY。连接你的后端全息中枢服务器（支持局域网/隧道自签 HTTPS 证书自动 TOFU 信任）即可跨设备查看额度、操控会话并同步小米手环 9 Pro；未连接时可作为纯离线 3D 手办与手机音乐真内录频谱运行。"
+            text = "提示：连接你的后端全息中枢服务器即可跨设备查看额度、操控会话，并通过《小米运动健康》官方共存通道同步小米手环 9 Pro（绝对无需卸载小米运动健康！）。"
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 12.5f
             setPadding(0, dp(6), 0, dp(12))
@@ -576,7 +707,6 @@ class MobileMainActivity : AppCompatActivity(),
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(10) })
 
-        // Primary Connect & TOFU Trust Button
         val connectBtn = makeActionBtn("🔍 测试连接并启用全设备中枢操控", "#0284C7", "#F8FAFC")
         connectBtn.setOnClickListener {
             val candidateUrl = urlEdit.text.toString().trim()
@@ -615,7 +745,6 @@ class MobileMainActivity : AppCompatActivity(),
             dp(44)
         ).apply { topMargin = dp(12) })
 
-        // Secondary Row: Offline Figurine Mode & Reset TLS TOFU
         val modeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
@@ -641,7 +770,6 @@ class MobileMainActivity : AppCompatActivity(),
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(8) })
 
-        // Mobile Internal Audio Loopback Quick Button
         val audioBtnLabel = if (HoloAudioCaptureBus.isCapturing) {
             "⏹️ 停止手机音乐真内录（当前正在采集 48kHz 频谱）"
         } else {
@@ -658,14 +786,14 @@ class MobileMainActivity : AppCompatActivity(),
             dp(42)
         ).apply { topMargin = dp(10) })
 
-        // Xiaomi Smart Band 9 Pro 1-Click Direct Installer & Interconnect Card
-        val bandTitle = makeFieldLabel("⌚ 小米手环 9 Pro 一键直装与互联网关 (com.kemiholo.companion)")
+        // Xiaomi Smart Band 9 Pro & Mi Fitness Coexistence Card
+        val bandTitle = makeFieldLabel("⌚ 小米手环 9 Pro 直装与《小米运动健康》共存网关")
         bandTitle.setPadding(0, dp(12), 0, dp(4))
         box.addView(bandTitle)
 
         val bandStatusView = TextView(this).apply {
             text = companionService?.velaGateway?.getStatusText()
-                ?: "🟡 正在初始化小米穿戴互联服务…"
+                ?: "🟡 正在初始化小米运动健康穿戴互联服务…"
             setTextColor(Color.parseColor("#A7F3D0"))
             textSize = 12f
             setPadding(dp(10), dp(8), dp(10), dp(8))
@@ -677,7 +805,7 @@ class MobileMainActivity : AppCompatActivity(),
         box.addView(bandStatusView)
 
         val openDirectInstallerBtn = makeActionBtn(
-            "⌚ 一键拉取手环 AuthKey & 蓝牙直装 KemiHolo (.rpk 内置免 AstroBox)",
+            "⌚ 手环固件选择与一键蓝牙直装 (Band 9 Pro 极简版 / 手表完全体)",
             "#0D9488",
             "#F8FAFC"
         ).apply {
@@ -694,19 +822,29 @@ class MobileMainActivity : AppCompatActivity(),
         val bottomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-        val resyncBandBtn = makeActionBtn("⌚ 重新握手同步手环", "#1E293B", "#A7F3D0").apply {
+        val resyncBandBtn = makeActionBtn("🔗 授权并重连小米运动健康", "#065F46", "#ECFDF5").apply {
             setOnClickListener {
-                companionService?.velaGateway?.refreshBandConnection()
-                bandStatusView.postDelayed({
-                    bandStatusView.text = companionService?.velaGateway?.getStatusText() ?: "已触发重新扫描"
-                }, 400)
+                val gw = companionService?.velaGateway
+                if (gw == null) {
+                    bandStatusView.text = "⏳ 后台伴侣服务正在启动，请稍候再试…"
+                    return@setOnClickListener
+                }
+                isEnabled = false
+                bandStatusView.text = "⏳ 正在向《小米运动健康》发起授权与节点绑定…"
+                gw.requestMiFitnessAuthorization { ok, msg ->
+                    isEnabled = true
+                    bandStatusView.setTextColor(
+                        if (ok) Color.parseColor("#86EFAC") else Color.parseColor("#FDE68A")
+                    )
+                    bandStatusView.text = msg
+                }
             }
         }
         val closeBtn = makeActionBtn("关闭", "#1E293B", "#94A3B8").apply {
             setOnClickListener { dialog.dismiss() }
         }
-        bottomRow.addView(resyncBandBtn, LinearLayout.LayoutParams(0, dp(40), 1.3f))
-        bottomRow.addView(closeBtn, LinearLayout.LayoutParams(0, dp(40), 0.7f).apply { marginStart = dp(8) })
+        bottomRow.addView(resyncBandBtn, LinearLayout.LayoutParams(0, dp(40), 1.45f))
+        bottomRow.addView(closeBtn, LinearLayout.LayoutParams(0, dp(40), 0.55f).apply { marginStart = dp(8) })
         box.addView(bottomRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT

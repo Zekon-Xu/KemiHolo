@@ -9,9 +9,6 @@ import com.xiaomi.xms.wearable.Status;
 
 import java.util.List;
 
-/**
- * @author user
- */
 public class NodeApi extends BaseApi {
     public NodeApi(Context context) {
         super(context);
@@ -22,16 +19,22 @@ public class NodeApi extends BaseApi {
             apiClient.proxyHandle.getConnectedNodes(new INodeCallback.Stub() {
                 @Override
                 public void onNodesConnected(List<Node> devices) throws RemoteException {
-                    callback.onSuccess(devices);
+                    if (callback != null) {
+                        callback.onSuccess(devices);
+                    }
                 }
 
                 @Override
                 public void onFailure(Status status) throws RemoteException {
-                    callback.onFailure(status);
+                    if (callback != null) {
+                        callback.onFailure(status);
+                    }
                 }
             });
         } catch (Throwable e) {
-            e.printStackTrace();
+            if (callback != null) {
+                callback.onFailure(Status.RESULT_DISCONNECTED);
+            }
         }
     }
 
@@ -40,16 +43,22 @@ public class NodeApi extends BaseApi {
             apiClient.proxyHandle.isWearAppInstalled(packageName, new IWearAppInstalledCallback.Stub() {
                 @Override
                 public void onWearAppInstalled(boolean result) throws RemoteException {
-                    callback.onSuccess(result);
+                    if (callback != null) {
+                        callback.onSuccess(result);
+                    }
                 }
 
                 @Override
                 public void onFailure(Status status) throws RemoteException {
-                    callback.onFailure(status);
+                    if (callback != null) {
+                        callback.onFailure(status);
+                    }
                 }
             });
         } catch (Throwable e) {
-            e.printStackTrace();
+            if (callback != null) {
+                callback.onFailure(Status.RESULT_DISCONNECTED);
+            }
         }
     }
 
@@ -58,11 +67,15 @@ public class NodeApi extends BaseApi {
             apiClient.proxyHandle.launchWearApp(id, packageName, new IWearAppLaunchedCallback.Stub() {
                 @Override
                 public void onWearAppLaunched(Status status) throws RemoteException {
-                    result.onResult(status);
+                    if (result != null) {
+                        result.onResult(status);
+                    }
                 }
             });
         } catch (Throwable e) {
-            e.printStackTrace();
+            if (result != null) {
+                result.onResult(Status.RESULT_DISCONNECTED);
+            }
         }
     }
 
@@ -72,27 +85,37 @@ public class NodeApi extends BaseApi {
                 @Override
                 public void onResult(DataItem item, Bundle bundle) throws RemoteException {
                     DataQueryResult result = new DataQueryResult();
-                    if (item.getType() == DataItem.ITEM_CONNECTION.getType()) {
-                        result.isConnected = bundle.getInt(DataItem.KEY_CONNECTION_STATUS, 0) == 1;
-                    } else if (item.getType() == DataItem.ITEM_CHARGING.getType()) {
-                        result.isCharging = bundle.getBoolean(DataItem.KEY_CHARGING_STATUS);
-                    } else if (item.getType() == DataItem.ITEM_SLEEP.getType()) {
-                        result.isSleeping = bundle.getBoolean(DataItem.KEY_SLEEP_STATUS);
-                    } else if (item.getType() == DataItem.ITEM_WEARING.getType()) {
-                        result.isWearing = bundle.getBoolean(DataItem.KEY_WEARING_STATUS);
-                    } else if (item.getType() == DataItem.ITEM_BATTERY.getType()) {
-                        result.battery = bundle.getInt(DataItem.KEY_BATTERY_STATUS);
+                    if (item != null && bundle != null) {
+                        int type = item.getType();
+                        if (type == DataItem.ITEM_CONNECTION.getType()) {
+                            result.isConnected = bundle.getInt(DataItem.KEY_CONNECTION_STATUS, 0) > 0
+                                    || bundle.getBoolean(DataItem.KEY_CONNECTION_STATUS, false);
+                        } else if (type == DataItem.ITEM_CHARGING.getType()) {
+                            result.isCharging = bundle.getBoolean(DataItem.KEY_CHARGING_STATUS);
+                        } else if (type == DataItem.ITEM_SLEEP.getType()) {
+                            result.isSleeping = bundle.getBoolean(DataItem.KEY_SLEEP_STATUS);
+                        } else if (type == DataItem.ITEM_WEARING.getType()) {
+                            result.isWearing = bundle.getBoolean(DataItem.KEY_WEARING_STATUS);
+                        } else if (type == DataItem.ITEM_BATTERY.getType()) {
+                            result.battery = bundle.getInt(DataItem.KEY_BATTERY_STATUS);
+                        }
                     }
-                    callback.onSuccess(result);
+                    if (callback != null) {
+                        callback.onSuccess(result);
+                    }
                 }
 
                 @Override
                 public void onFailure(Status status) throws RemoteException {
-                    callback.onFailure(status);
+                    if (callback != null) {
+                        callback.onFailure(status);
+                    }
                 }
             });
         } catch (Throwable e) {
-            e.printStackTrace();
+            if (callback != null) {
+                callback.onFailure(Status.RESULT_DISCONNECTED);
+            }
         }
     }
 
@@ -100,8 +123,7 @@ public class NodeApi extends BaseApi {
         try {
             apiClient.onDataChangedListener.put(data.getType(), listener);
             apiClient.proxyHandle.subscribe(id, data, apiClient.dataListener);
-        } catch (Throwable e) {
-            e.printStackTrace();
+        } catch (Throwable ignored) {
         }
     }
 
@@ -109,8 +131,7 @@ public class NodeApi extends BaseApi {
         try {
             apiClient.onDataChangedListener.remove(data.getType());
             apiClient.proxyHandle.unsubscribe(id, data);
-        } catch (Throwable e) {
-            e.printStackTrace();
+        } catch (Throwable ignored) {
         }
     }
 }

@@ -6,7 +6,7 @@
         <div class="back-btn" @click="goBack">
           <text class="back-txt">&lt;</text>
         </div>
-        <text class="header-title">➕ 新开全息会话</text>
+        <text class="header-title">+ 新开全息会话</text>
       </div>
 
       <!-- Gemini Model Tier 2x2 Selector -->
@@ -34,16 +34,16 @@
 
       <!-- Role Card Toggle -->
       <div class="role-toggle {{useRoleCard ? 'role-on' : 'role-off'}}" @click="toggleRoleCard">
-        <text class="role-txt {{useRoleCard ? 'txt-pink' : 'txt-muted'}}">🎭 角色卡 ({{useRoleCard ? '开 · 流萤口吻' : '关 · 纯净直答'}})</text>
+        <text class="role-txt {{useRoleCard ? 'txt-pink' : 'txt-muted'}}">角色卡 ({{useRoleCard ? '开 | 流萤口吻' : '关 | 纯净直答'}})</text>
       </div>
 
       <!-- Primary Borrowed-Mic Voice First Message -->
       <div class="voice-start-btn" @click="startVoiceNewSession">
-        <text class="voice-start-txt">🎙️ 语音说首句</text>
+        <text class="voice-start-txt">[语音说首句]</text>
       </div>
 
       <!-- Built-in 1-Tap Quick Prompts -->
-      <text class="sec-label">⚡ 一键快捷开单</text>
+      <text class="sec-label">一键快捷开单</text>
       <div class="prompt-btn" @click="sendPresetPrompt('汇报当前所有任务进度')">
         <text class="prompt-txt">汇报当前所有任务进度</text>
       </div>
@@ -110,7 +110,7 @@ export default {
       text: promptText
     })
     if (ok) {
-      bridge.toast(`🚀 已发起: ${promptText}`)
+      bridge.toast(`已发起: ${promptText}`)
       setTimeout(() => {
         bridge.requestSnapshot(true)
       }, 1200)

@@ -1,0 +1,13 @@
+{
+  "name": "kemiholo-watch-full",
+  "version": "1.0.0",
+  "private": true,
+  "description": "KemiHolo 完全体 - Xiaomi Vela Smartwatch Full 5-Page Console",
+  "scripts": {
+    "build": "aiot build",
+    "release": "aiot release"
+  },
+  "devDependencies": {
+    "aiot-toolkit": "2.0.5"
+  }
+}

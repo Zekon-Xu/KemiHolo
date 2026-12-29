@@ -8,7 +8,7 @@ export default {
     this.bridge.init()
   },
   onDestroy() {
-    // Keep cache intact for <50ms cold start on next launch
+    // Keep lightweight quota cache intact for fast cold start
   }
 }
 </script>

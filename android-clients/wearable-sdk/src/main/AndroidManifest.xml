@@ -3,6 +3,7 @@
     <queries>
         <package android:name="com.mi.health" />
         <package android:name="com.xiaomi.wearable" />
+        <package android:name="hk.xiaomi.wearable" />
         <intent>
             <action android:name="com.xiaomi.wearable.XMS_WEARABLE_SERVICE" />
         </intent>

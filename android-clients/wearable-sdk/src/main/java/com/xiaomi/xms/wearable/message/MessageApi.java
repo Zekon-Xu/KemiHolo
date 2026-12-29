@@ -14,15 +14,7 @@ public class MessageApi extends BaseApi {
     public void addListener(String id, OnMessageReceivedListener listener, Result<Status> result) {
         try {
             apiClient.onMessageReceivedListener = listener;
-            apiClient.proxyHandle.addListener(id, new IMessageListener.Stub() {
-                @Override
-                public void onMessageReceived(String nodeId, byte[] message) throws RemoteException {
-                    OnMessageReceivedListener active = apiClient.onMessageReceivedListener;
-                    if (active != null) {
-                        active.onMessageReceived(nodeId, message);
-                    }
-                }
-            }, new IMessageCallback.Stub() {
+            apiClient.proxyHandle.addListener(id, apiClient.messageListenerStub, new IMessageCallback.Stub() {
                 @Override
                 public void onMessageSent(Status status) throws RemoteException {
                     if (result != null) {
@@ -31,6 +23,9 @@ public class MessageApi extends BaseApi {
                 }
             });
         } catch (Throwable ignored) {
+            if (result != null) {
+                result.onResult(Status.RESULT_DISCONNECTED);
+            }
         }
     }
 
@@ -46,6 +41,9 @@ public class MessageApi extends BaseApi {
                 }
             });
         } catch (Throwable ignored) {
+            if (result != null) {
+                result.onResult(Status.RESULT_DISCONNECTED);
+            }
         }
     }
 
@@ -60,6 +58,9 @@ public class MessageApi extends BaseApi {
                 }
             });
         } catch (Throwable ignored) {
+            if (result != null) {
+                result.onResult(Status.RESULT_DISCONNECTED);
+            }
         }
     }
 }

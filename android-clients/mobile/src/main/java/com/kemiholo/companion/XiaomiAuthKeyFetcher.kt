@@ -125,8 +125,11 @@ object XiaomiAuthKeyFetcher {
     private const val KEY_BAND_NAME = "band_name"
     private const val KEY_BAND_MODEL = "band_model"
     private const val KEY_AUTH_ENC = "band_auth_key_enc"
-    private const val KEY_DIRECT_INTERCONNECT = "band_direct_interconnect_enabled"
+    private const val KEY_DIRECT_INTERCONNECT = "band_direct_interconnect_manual_v2"
+    private const val KEY_SELECTED_RPK_EDITION = "band_selected_rpk_edition_v1"
     private const val KEY_SAVED_LOG_TREE_URI = "band_wearable_log_tree_uri"
+    const val RPK_EDITION_BAND_LITE = "band_lite"
+    const val RPK_EDITION_WATCH_FULL = "watch_full"
     private const val KEYSTORE_ALIAS = "kemiholo_band_auth_aes_v1"
 
     private const val HEALTH_SID = "miothealth"
@@ -202,6 +205,17 @@ object XiaomiAuthKeyFetcher {
     fun setDirectInterconnectEnabled(context: Context, enabled: Boolean) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().putBoolean(KEY_DIRECT_INTERCONNECT, enabled).apply()
+    }
+
+    fun loadSelectedRpkEdition(context: Context): String {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getString(KEY_SELECTED_RPK_EDITION, RPK_EDITION_BAND_LITE)
+            ?: RPK_EDITION_BAND_LITE
+    }
+
+    fun saveSelectedRpkEdition(context: Context, edition: String) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(KEY_SELECTED_RPK_EDITION, edition).apply()
     }
 
     fun saveLogTreeUri(context: Context, uri: Uri) {

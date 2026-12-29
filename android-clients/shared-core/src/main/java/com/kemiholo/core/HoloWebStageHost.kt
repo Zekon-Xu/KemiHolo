@@ -158,6 +158,41 @@ class HoloWebStageHost(
         evalJs("window.__kemiOnNativeVoice&&window.__kemiOnNativeVoice($payload);")
     }
 
+    /**
+     * Opens the Quick-Ask window on the phone screen, streams recognized text live into `#qaInput`,
+     * and auto-submits once final speech is recognized so the user views the full session on the phone!
+     */
+    fun deliverBandVoiceToQuickAsk(
+        text: String,
+        isFinal: Boolean,
+        listening: Boolean,
+        autoSubmit: Boolean
+    ) {
+        val quotedText = JSONObject.quote(text)
+        val script = """
+            (function(){
+              var app = window.__agyWebApp;
+              var win = document.getElementById('quickAskWindow');
+              if (app && typeof app.openQuickAskWindow === 'function' && (!win || win.classList.contains('hidden'))) {
+                app.openQuickAskWindow();
+              }
+              var btn = document.getElementById('qaVoiceBtn');
+              if (btn) btn.classList.toggle('listening', $listening);
+              var inp = document.getElementById('qaInput');
+              var txt = $quotedText;
+              if (inp && txt.length > 0) {
+                inp.value = txt;
+                inp.dispatchEvent(new Event('input', { bubbles: true }));
+              }
+              if ($isFinal && $autoSubmit && txt.trim().length > 0 && app && typeof app.sendQuickAskPrompt === 'function') {
+                inp.value = '';
+                app.sendQuickAskPrompt(txt.trim());
+              }
+            })();
+        """.trimIndent()
+        evalJs(script)
+    }
+
     fun triggerRandomMotionShowcase() {
         evalJs("window.__webHoloStage&&window.__webHoloStage.triggerRandomShowcase();")
     }

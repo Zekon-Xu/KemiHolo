@@ -10,9 +10,9 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 
 /**
- * Main-thread Android [SpeechRecognizer] bridge (zh-CN free-form dictation with live partial streaming).
- * Works across Xiaomi HyperOS / Android phones, Bluetooth earbuds (Borrowed-Mic PTT for Band 9 Pro),
- * and Android TV far-field mic arrays without relying on Google WebView Speech APIs.
+ * Strictly Main-Thread Android [SpeechRecognizer] bridge (zh-CN free-form dictation with live partial streaming).
+ * Guarantees all [SpeechRecognizer] lifecycle operations (`createSpeechRecognizer`, `startListening`,
+ * `stopListening`, `cancel`, `destroy`) execute strictly on [Looper.getMainLooper].
  */
 class NativeSpeechHelper(private val context: Context) {
 
@@ -21,6 +21,9 @@ class NativeSpeechHelper(private val context: Context) {
         fun onPartialText(partial: String)
         fun onFinalText(finalText: String)
         fun onError(message: String)
+        fun onErrorCode(errorCode: Int, message: String) {
+            onError(message)
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -32,22 +35,50 @@ class NativeSpeechHelper(private val context: Context) {
     var isListening: Boolean = false
         private set
 
-    fun startListening(callback: Callback, language: String = "zh-CN") {
-        mainHandler.post {
-            stopInternal(notifyCancel = false)
-            if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-                callback.onError("当前系统未安装原生语音识别引擎，请使用遥控器语音键或输入法语音听写")
-                return@post
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    fun startListening(
+        callback: Callback,
+        language: String = "zh-CN",
+        hostContext: Context = context
+    ) {
+        runOnMain {
+            stopInternalOnMain(notifyCancel = false)
+
+            val recognizerAvailable = try {
+                SpeechRecognizer.isRecognitionAvailable(hostContext)
+            } catch (_: Throwable) {
+                true
+            }
+            if (!recognizerAvailable) {
+                callback.onErrorCode(
+                    SpeechRecognizer.ERROR_CLIENT,
+                    "当前系统未安装原生语音识别引擎，请检查系统语音识别服务"
+                )
+                return@runOnMain
             }
 
             activeCallback = callback
             lastPartial = ""
 
             val sr = try {
-                SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
+                SpeechRecognizer.createSpeechRecognizer(hostContext)
             } catch (e: Throwable) {
-                callback.onError("语音引擎初始化失败: ${e.message ?: "未知错误"}")
-                return@post
+                try {
+                    SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
+                } catch (e2: Throwable) {
+                    callback.onErrorCode(
+                        SpeechRecognizer.ERROR_CLIENT,
+                        "语音引擎初始化失败: ${e2.message ?: "未知错误"}"
+                    )
+                    return@runOnMain
+                }
             }
             recognizer = sr
 
@@ -69,7 +100,6 @@ class NativeSpeechHelper(private val context: Context) {
 
                 override fun onError(error: Int) {
                     isListening = false
-                    // If user already spoke partial text before speech timeout/end, deliver it gracefully!
                     if ((error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) &&
                         lastPartial.isNotBlank()
                     ) {
@@ -79,9 +109,9 @@ class NativeSpeechHelper(private val context: Context) {
                         return
                     }
                     val reason = when (error) {
-                        SpeechRecognizer.ERROR_AUDIO -> "麦克风音频采集异常"
+                        SpeechRecognizer.ERROR_AUDIO -> "麦克风音频采集异常（请确认手机在前台解锁状态）"
                         SpeechRecognizer.ERROR_CLIENT -> "语音会话已结束"
-                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "请授予麦克风录音权限"
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "请解锁手机屏幕并授予麦克风录音权限"
                         SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "语音识别网络连接超时"
                         SpeechRecognizer.ERROR_NO_MATCH -> "未听清语音内容，请重试"
                         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "语音引擎正忙，请稍候"
@@ -89,7 +119,7 @@ class NativeSpeechHelper(private val context: Context) {
                         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "未检测到说话声音"
                         else -> "语音识别中断 ($error)"
                     }
-                    callback.onError(reason)
+                    callback.onErrorCode(error, reason)
                 }
 
                 override fun onResults(results: Bundle?) {
@@ -101,7 +131,7 @@ class NativeSpeechHelper(private val context: Context) {
                     if (best.isNotEmpty()) {
                         callback.onFinalText(best)
                     } else {
-                        callback.onError("未识别到有效文字")
+                        callback.onErrorCode(SpeechRecognizer.ERROR_NO_MATCH, "未识别到有效文字")
                     }
                 }
 
@@ -131,13 +161,16 @@ class NativeSpeechHelper(private val context: Context) {
                 sr.startListening(intent)
             } catch (e: Throwable) {
                 isListening = false
-                callback.onError("无法启动语音听写: ${e.message ?: "服务不可用"}")
+                callback.onErrorCode(
+                    SpeechRecognizer.ERROR_CLIENT,
+                    "无法启动语音听写: ${e.message ?: "服务不可用"}"
+                )
             }
         }
     }
 
     fun stopListening() {
-        mainHandler.post {
+        runOnMain {
             isListening = false
             try {
                 recognizer?.stopListening()
@@ -147,18 +180,18 @@ class NativeSpeechHelper(private val context: Context) {
     }
 
     fun cancelListening() {
-        mainHandler.post {
-            stopInternal(notifyCancel = true)
+        runOnMain {
+            stopInternalOnMain(notifyCancel = true)
         }
     }
 
     fun destroy() {
-        mainHandler.post {
-            stopInternal(notifyCancel = false)
+        runOnMain {
+            stopInternalOnMain(notifyCancel = false)
         }
     }
 
-    private fun stopInternal(notifyCancel: Boolean) {
+    private fun stopInternalOnMain(notifyCancel: Boolean) {
         isListening = false
         lastPartial = ""
         val cb = activeCallback
@@ -170,7 +203,7 @@ class NativeSpeechHelper(private val context: Context) {
         }
         recognizer = null
         if (notifyCancel) {
-            cb?.onError("已取消语音输入")
+            cb?.onErrorCode(SpeechRecognizer.ERROR_CLIENT, "已取消语音输入")
         }
     }
 }
