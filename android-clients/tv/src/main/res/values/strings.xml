@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">KemiHolo TV 全息中枢</string>
+    <item name="tvVoicePromptEdit" type="id" />
+</resources>

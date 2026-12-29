@@ -1,0 +1,60 @@
+{
+  "package": "com.kemiholo.companion",
+  "name": "KemiHolo 腕上中枢",
+  "versionName": "1.0.0",
+  "versionCode": 1,
+  "minPlatformVersion": 1000,
+  "icon": "/common/logo.png",
+  "deviceTypeList": [
+    "watch"
+  ],
+  "features": [
+    {
+      "name": "system.interconnect"
+    },
+    {
+      "name": "system.vibrator"
+    },
+    {
+      "name": "system.storage"
+    },
+    {
+      "name": "system.prompt"
+    },
+    {
+      "name": "system.router"
+    },
+    {
+      "name": "system.brightness"
+    }
+  ],
+  "config": {
+    "logLevel": "info",
+    "designWidth": 336
+  },
+  "display": {
+    "backgroundColor": "#000000",
+    "fullScreen": true,
+    "titleBar": false
+  },
+  "router": {
+    "entry": "pages/index",
+    "pages": {
+      "pages/index": {
+        "component": "index"
+      },
+      "pages/sessions": {
+        "component": "index"
+      },
+      "pages/detail": {
+        "component": "index"
+      },
+      "pages/new": {
+        "component": "index"
+      },
+      "pages/voice": {
+        "component": "index"
+      }
+    }
+  }
+}

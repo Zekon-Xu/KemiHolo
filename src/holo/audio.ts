@@ -130,6 +130,7 @@ export class HoloAudioEngine {
 
   private lastPlayedKind: ChimeKind | null = null;
   private lastPlayedAt = 0;
+  private lastChimeAtByKind: Record<string, number> = {};
   private playCountByKind: Record<ChimeKind, number> = {
     main_celebrate: 0,
     subagent_progress: 0,
@@ -604,7 +605,7 @@ export class HoloAudioEngine {
    * Plays non-completion state chimes (`waiting_input`, `error`), or `celebrate` fallback.
    * Normal focus states (`idle`, `thinking`, `working`, `subagents`) play ZERO sound.
    */
-  public playStateChime(state: string): void {
+  public playStateChime(state: string, force = false): void {
     if (!this.soundEnabled) return;
     if (state === 'celebrate') {
       this.playCelebrateChime();
@@ -613,9 +614,16 @@ export class HoloAudioEngine {
     if (state !== 'waiting_input' && state !== 'error') {
       return;
     }
-    this.recordPlayed(state);
+    const nowPerf = performance.now();
+    const lastChimeAt = this.lastChimeAtByKind[state];
+    if (!force && lastChimeAt !== undefined && nowPerf - lastChimeAt < 4500) {
+      return;
+    }
     const ctx = this.ensureContext();
     if (!ctx) return;
+
+    this.lastChimeAtByKind[state] = nowPerf;
+    this.recordPlayed(state);
 
     const now = ctx.currentTime;
     if (state === 'waiting_input') {

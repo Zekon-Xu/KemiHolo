@@ -1,0 +1,603 @@
+<template>
+  <scroll class="page-scroll" scroll-y="true" bounces="true">
+    <div class="container">
+      <!-- Header: Back < + Device Badge + Session Title -->
+      <div class="header-row">
+        <div class="back-btn" @click="goBack">
+          <text class="back-txt">&lt;</text>
+        </div>
+        <div class="header-info">
+          <div class="header-badges">
+            <text class="dev-badge {{devBadgeClass}}">[{{devLabel}}]</text>
+            <text class="arch-pill" if="{{isArchived}}">[📦已归档]</text>
+            <text class="run-pill" else>{{runStateLabel}}</text>
+          </div>
+          <text class="header-title">{{displayTitle}}</text>
+        </div>
+      </div>
+
+      <!-- Latest 3-4 Conversation Messages Preview -->
+      <div class="thread-box">
+        <div class="thread-head" @click="refreshThread">
+          <text class="thread-kicker">最近对话预览</text>
+          <text class="thread-sync">↻ 刷新</text>
+        </div>
+
+        <div class="msg-bubble {{$item.isUser ? 'msg-user' : 'msg-ai'}}" for="{{messages}}" tid="idx">
+          <text class="msg-role {{$item.isUser ? 'txt-cyan' : 'txt-violet'}}">{{$item.speaker}}</text>
+          <text class="msg-text">{{$item.text}}</text>
+        </div>
+
+        <div class="msg-empty" if="{{messages.length === 0}}">
+          <text class="msg-empty-txt">{{loadingHint}}</text>
+        </div>
+      </div>
+
+      <!-- Primary Action: Borrowed-Mic Wrist Voice Follow-up -->
+      <div class="voice-reply-btn" @click="openVoiceReply">
+        <text class="voice-reply-txt">🎙️ 腕上语音输入追问</text>
+      </div>
+
+      <!-- Quick Command Capsules (1-Tap Send) -->
+      <text class="sec-label">⚡ 快捷指令 (轻触即发)</text>
+      <div class="caps-row">
+        <div class="cap-btn cap-primary" @click="sendQuickCmd('继续')">
+          <text class="cap-txt txt-cyan">继续</text>
+        </div>
+        <div class="cap-btn cap-emerald" @click="sendQuickCmd('批准执行')">
+          <text class="cap-txt txt-emerald">批准执行</text>
+        </div>
+      </div>
+      <div class="caps-row caps-row-bottom">
+        <div class="cap-btnMini" @click="sendQuickCmd('/compact')">
+          <text class="cap-txtMini">/compact</text>
+        </div>
+        <div class="cap-btnMini" @click="sendQuickCmd('/上线')">
+          <text class="cap-txtMini">/上线</text>
+        </div>
+        <div class="cap-btnMini" @click="sendQuickCmd('/plan')">
+          <text class="cap-txtMini">/plan</text>
+        </div>
+      </div>
+
+      <!-- Lifecycle Management Row: Archive/Restore + 2-Tap Safe Delete -->
+      <text class="sec-label">🗂️ 会话管理</text>
+      <div class="manage-row">
+        <div class="mgr-btn mgr-arch" @click="toggleArchive">
+          <text class="mgr-txt txt-amber">{{isArchived ? '↩️ 恢复活跃' : '📦 归档会话'}}</text>
+        </div>
+        <div class="mgr-btn {{confirmDelete ? 'mgr-del-armed' : 'mgr-del'}}" @click="onDeleteTap">
+          <text class="mgr-txt {{confirmDelete ? 'txt-white' : 'txt-rose'}}">{{confirmDelete ? '确认删除?' : '🗑️ 删除'}}</text>
+        </div>
+      </div>
+    </div>
+  </scroll>
+</template>
+
+<script>
+import router from '@system.router'
+import {
+  getBridge,
+  resolveDeviceTone,
+  formatDeviceLabel,
+  resolveSessionStateLabel
+} from '../../common/bridge'
+
+export default {
+  protected: {
+    convId: '',
+    title: '',
+    dev: '',
+    archived: '0',
+    st: 'idle'
+  },
+
+  private: {
+    displayTitle: '会话详情',
+    devLabel: 'AI196',
+    devBadgeClass: 'dev-cyan',
+    isArchived: false,
+    runStateLabel: '✨ 待机',
+    messages: [],
+    loadingHint: '正在通过蓝牙拉取最新对话…',
+    confirmDelete: false,
+    deleteTimer: null,
+    refreshTimer: null,
+    unsub: null
+  },
+
+  onInit() {
+    this.displayTitle = this.title || '会话详情'
+    this.devLabel = formatDeviceLabel(this.dev)
+    this.devBadgeClass = `dev-${resolveDeviceTone(this.devLabel)}`
+    this.isArchived = this.archived === '1' || this.archived === true
+    this.runStateLabel = resolveSessionStateLabel(this.st, 0)
+
+    const bridge = getBridge(this)
+    bridge.init()
+    this.unsub = bridge.subscribe((state, evType) => {
+      this.syncThreadFromState(state, evType)
+    })
+  },
+
+  onShow() {
+    const bridge = getBridge(this)
+    this.syncThreadFromState(bridge.state, 'SHOW')
+    if (this.convId) {
+      bridge.requestThread(this.convId, this.dev)
+    }
+  },
+
+  onDestroy() {
+    if (this.deleteTimer) {
+      clearTimeout(this.deleteTimer)
+      this.deleteTimer = null
+    }
+    if (this.refreshTimer) {
+      clearTimeout(this.refreshTimer)
+      this.refreshTimer = null
+    }
+    if (typeof this.unsub === 'function') {
+      this.unsub()
+      this.unsub = null
+    }
+  },
+
+  syncThreadFromState(state) {
+    if (!this.convId) return
+    const thread = state.threads && state.threads[this.convId]
+    if (thread) {
+      if (thread.title) {
+        this.displayTitle = thread.title
+      }
+      if (thread.dev) {
+        this.devLabel = formatDeviceLabel(thread.dev)
+        this.devBadgeClass = `dev-${resolveDeviceTone(this.devLabel)}`
+      }
+      if (thread.runState) {
+        this.runStateLabel = resolveSessionStateLabel(thread.runState, 0)
+      }
+      this.messages = Array.isArray(thread.msgs) ? thread.msgs.slice(-4) : []
+      if (this.messages.length === 0) {
+        this.loadingHint = '该会话暂无消息记录'
+      }
+    } else if (!state.bleConnected) {
+      this.loadingHint = '等待手机网关连接后同步消息…'
+    }
+  },
+
+  refreshThread() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    if (this.convId) {
+      const ok = bridge.requestThread(this.convId, this.dev)
+      if (ok) {
+        bridge.toast('↻ 正在刷新对话消息…')
+      }
+    }
+  },
+
+  openVoiceReply() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    router.push({
+      uri: 'pages/voice',
+      params: {
+        mode: 'reply',
+        convId: this.convId,
+        dev: this.dev,
+        title: this.displayTitle
+      }
+    })
+  },
+
+  sendQuickCmd(cmdText) {
+    if (!this.convId) return
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    const ok = bridge.replySession({
+      convId: this.convId,
+      device: this.dev,
+      title: this.displayTitle,
+      text: cmdText
+    })
+    if (ok) {
+      bridge.toast(`⚡ 已发送: ${cmdText}`)
+      if (this.refreshTimer) clearTimeout(this.refreshTimer)
+      this.refreshTimer = setTimeout(() => {
+        bridge.requestThread(this.convId, this.dev)
+      }, 1800)
+    }
+  },
+
+  toggleArchive() {
+    if (!this.convId) return
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    if (this.isArchived) {
+      bridge.manageSession({
+        action: 'unarchive',
+        convId: this.convId,
+        device: this.dev
+      })
+      this.isArchived = false
+      bridge.toast('↩️ 已恢复为活跃会话')
+    } else {
+      bridge.manageSession({
+        action: 'archive',
+        convId: this.convId,
+        device: this.dev
+      })
+      this.isArchived = true
+      bridge.toast('📦 会话已归档')
+      router.back()
+    }
+  },
+
+  onDeleteTap() {
+    if (!this.convId) return
+    const bridge = getBridge(this)
+    if (!this.confirmDelete) {
+      bridge.hapticTap('short')
+      this.confirmDelete = true
+      if (this.deleteTimer) clearTimeout(this.deleteTimer)
+      this.deleteTimer = setTimeout(() => {
+        this.confirmDelete = false
+        this.deleteTimer = null
+      }, 3000)
+      return
+    }
+
+    // 2nd tap within 3s -> execute delete
+    if (this.deleteTimer) {
+      clearTimeout(this.deleteTimer)
+      this.deleteTimer = null
+    }
+    this.confirmDelete = false
+    bridge.hapticTap('long')
+    bridge.manageSession({
+      action: 'delete',
+      convId: this.convId,
+      device: this.dev
+    })
+    bridge.toast('🗑️ 会话已删除')
+    router.back()
+  },
+
+  goBack() {
+    router.back()
+  }
+}
+</script>
+
+<style>
+.page-scroll {
+  width: 336px;
+  height: 480px;
+  background-color: #000000;
+}
+
+.container {
+  width: 336px;
+  padding-top: 12px;
+  padding-bottom: 26px;
+  padding-left: 12px;
+  padding-right: 12px;
+  flex-direction: column;
+}
+
+.header-row {
+  width: 312px;
+  flex-direction: row;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.back-btn {
+  width: 42px;
+  height: 42px;
+  border-radius: 14px;
+  background-color: #111a2e;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #1e293b;
+  justify-content: center;
+  align-items: center;
+  margin-right: 10px;
+}
+
+.back-txt {
+  font-size: 22px;
+  font-weight: bold;
+  color: #e2e8f0;
+}
+
+.header-info {
+  width: 260px;
+  flex-direction: column;
+}
+
+.header-badges {
+  flex-direction: row;
+  align-items: center;
+  margin-bottom: 4px;
+}
+
+.dev-badge {
+  font-size: 16px;
+  font-weight: bold;
+  padding-left: 8px;
+  padding-right: 8px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  border-radius: 8px;
+  border-width: 1px;
+  border-style: solid;
+  lines: 1;
+}
+
+.dev-cyan {
+  background-color: #082f49;
+  border-color: #38bdf8;
+  color: #38bdf8;
+}
+
+.dev-emerald {
+  background-color: #052e16;
+  border-color: #34d399;
+  color: #34d399;
+}
+
+.dev-violet {
+  background-color: #2e1065;
+  border-color: #a78bfa;
+  color: #c4b5fd;
+}
+
+.arch-pill {
+  font-size: 16px;
+  font-weight: bold;
+  color: #fbbf24;
+  margin-left: 6px;
+}
+
+.run-pill {
+  font-size: 16px;
+  font-weight: bold;
+  color: #7dd3fc;
+  margin-left: 8px;
+}
+
+.header-title {
+  width: 260px;
+  font-size: 20px;
+  font-weight: bold;
+  color: #f8fafc;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.thread-box {
+  width: 312px;
+  background-color: #0b1220;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #1e293b;
+  border-radius: 18px;
+  padding-top: 10px;
+  padding-bottom: 10px;
+  padding-left: 10px;
+  padding-right: 10px;
+  flex-direction: column;
+  margin-bottom: 10px;
+}
+
+.thread-head {
+  width: 290px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.thread-kicker {
+  font-size: 16px;
+  color: #94a3b8;
+}
+
+.thread-sync {
+  font-size: 16px;
+  font-weight: bold;
+  color: #38bdf8;
+}
+
+.msg-bubble {
+  width: 290px;
+  border-radius: 12px;
+  padding-top: 7px;
+  padding-bottom: 7px;
+  padding-left: 10px;
+  padding-right: 10px;
+  margin-bottom: 6px;
+  flex-direction: column;
+  border-left-width: 3px;
+  border-style: solid;
+}
+
+.msg-user {
+  background-color: #082034;
+  border-color: #38bdf8;
+}
+
+.msg-ai {
+  background-color: #121a2d;
+  border-color: #a78bfa;
+}
+
+.msg-role {
+  font-size: 16px;
+  font-weight: bold;
+  margin-bottom: 2px;
+}
+
+.msg-text {
+  width: 266px;
+  font-size: 18px;
+  color: #e2e8f0;
+  lines: 3;
+  text-overflow: ellipsis;
+}
+
+.msg-empty {
+  width: 290px;
+  height: 70px;
+  justify-content: center;
+  align-items: center;
+}
+
+.msg-empty-txt {
+  font-size: 18px;
+  color: #64748b;
+  text-align: center;
+}
+
+.voice-reply-btn {
+  width: 312px;
+  height: 58px;
+  border-radius: 18px;
+  background-color: #082f49;
+  border-width: 2px;
+  border-style: solid;
+  border-color: #38bdf8;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.voice-reply-txt {
+  font-size: 21px;
+  font-weight: bold;
+  color: #f0f9ff;
+}
+
+.sec-label {
+  font-size: 17px;
+  color: #94a3b8;
+  margin-bottom: 6px;
+  margin-left: 2px;
+}
+
+.caps-row {
+  width: 312px;
+  flex-direction: row;
+  justify-content: space-between;
+}
+
+.caps-row-bottom {
+  margin-top: 8px;
+  margin-bottom: 14px;
+}
+
+.cap-btn {
+  width: 152px;
+  height: 46px;
+  border-radius: 14px;
+  justify-content: center;
+  align-items: center;
+  border-width: 1px;
+  border-style: solid;
+}
+
+.cap-primary {
+  background-color: #0b253c;
+  border-color: #0284c7;
+}
+
+.cap-emerald {
+  background-color: #06291b;
+  border-color: #10b981;
+}
+
+.cap-txt {
+  font-size: 19px;
+  font-weight: bold;
+}
+
+.cap-btnMini {
+  width: 99px;
+  height: 44px;
+  border-radius: 14px;
+  background-color: #111a2e;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #28364f;
+  justify-content: center;
+  align-items: center;
+}
+
+.cap-txtMini {
+  font-size: 18px;
+  font-weight: bold;
+  color: #cbd5e1;
+}
+
+.manage-row {
+  width: 312px;
+  flex-direction: row;
+  justify-content: space-between;
+}
+
+.mgr-btn {
+  width: 152px;
+  height: 50px;
+  border-radius: 16px;
+  justify-content: center;
+  align-items: center;
+  border-width: 2px;
+  border-style: solid;
+}
+
+.mgr-arch {
+  background-color: #241808;
+  border-color: #d97706;
+}
+
+.mgr-del {
+  background-color: #230c14;
+  border-color: #e11d48;
+}
+
+.mgr-del-armed {
+  background-color: #b91c1c;
+  border-color: #fecdd3;
+}
+
+.mgr-txt {
+  font-size: 19px;
+  font-weight: bold;
+}
+
+.txt-cyan {
+  color: #38bdf8;
+}
+
+.txt-emerald {
+  color: #34d399;
+}
+
+.txt-violet {
+  color: #c084fc;
+}
+
+.txt-amber {
+  color: #fbbf24;
+}
+
+.txt-rose {
+  color: #fb7185;
+}
+
+.txt-white {
+  color: #ffffff;
+}
+</style>

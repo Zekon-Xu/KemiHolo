@@ -5,6 +5,24 @@ node_modules/
 dist/
 dist-electron/
 release/
+release/*.apk
+release/*.rpk
+
+# Android Clients & Signing Keys (Never Commit Secrets or Build Artifacts)
+android-clients/.gradle/
+android-clients/.kotlin/
+android-clients/local.properties
+android-clients/**/build/
+*.jks
+*.keystore
+*.p12
+
+# Xiaomi Smart Band 9 Pro Vela QuickApp Build & Signing Certs
+xiaomi-band-vela/node_modules/
+xiaomi-band-vela/dist/
+xiaomi-band-vela/build/
+xiaomi-band-vela/sign/private.pem
+xiaomi-band-vela/sign/certificate.pem
 
 # Runtime & Local Logs / Secrets
 *.log

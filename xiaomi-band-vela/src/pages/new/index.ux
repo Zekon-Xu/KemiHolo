@@ -1,0 +1,340 @@
+<template>
+  <scroll class="page-scroll" scroll-y="true" bounces="true">
+    <div class="container">
+      <!-- Header -->
+      <div class="header-row">
+        <div class="back-btn" @click="goBack">
+          <text class="back-txt">&lt;</text>
+        </div>
+        <text class="header-title">➕ 新开全息会话</text>
+      </div>
+
+      <!-- Gemini Model Tier 2x2 Selector -->
+      <text class="sec-label">选择模型档位</text>
+      <div class="tier-row">
+        <div class="tier-card {{family === 'hydrogen' ? 'tier-cyan-on' : 'tier-off'}}" @click="selectTier('hydrogen', 'low')">
+          <text class="tier-name {{family === 'hydrogen' ? 'txt-cyan' : 'txt-light'}}">氢 极速</text>
+          <text class="tier-sub">Hydrogen</text>
+        </div>
+        <div class="tier-card {{family === 'helium' ? 'tier-emerald-on' : 'tier-off'}}" @click="selectTier('helium', 'medium')">
+          <text class="tier-name {{family === 'helium' ? 'txt-emerald' : 'txt-light'}}">氦 均衡</text>
+          <text class="tier-sub">Helium</text>
+        </div>
+      </div>
+      <div class="tier-row tier-row-bottom">
+        <div class="tier-card {{family === 'neon' ? 'tier-violet-on' : 'tier-off'}}" @click="selectTier('neon', 'high')">
+          <text class="tier-name {{family === 'neon' ? 'txt-violet' : 'txt-light'}}">氖 编码</text>
+          <text class="tier-sub">Neon</text>
+        </div>
+        <div class="tier-card {{family === 'carbon' ? 'tier-amber-on' : 'tier-off'}}" @click="selectTier('carbon', 'high')">
+          <text class="tier-name {{family === 'carbon' ? 'txt-amber' : 'txt-light'}}">碳 旗舰</text>
+          <text class="tier-sub">Carbon</text>
+        </div>
+      </div>
+
+      <!-- Role Card Toggle -->
+      <div class="role-toggle {{useRoleCard ? 'role-on' : 'role-off'}}" @click="toggleRoleCard">
+        <text class="role-txt {{useRoleCard ? 'txt-pink' : 'txt-muted'}}">🎭 角色卡 ({{useRoleCard ? '开 · 流萤口吻' : '关 · 纯净直答'}})</text>
+      </div>
+
+      <!-- Primary Borrowed-Mic Voice First Message -->
+      <div class="voice-start-btn" @click="startVoiceNewSession">
+        <text class="voice-start-txt">🎙️ 语音说首句</text>
+      </div>
+
+      <!-- Built-in 1-Tap Quick Prompts -->
+      <text class="sec-label">⚡ 一键快捷开单</text>
+      <div class="prompt-btn" @click="sendPresetPrompt('汇报当前所有任务进度')">
+        <text class="prompt-txt">汇报当前所有任务进度</text>
+      </div>
+      <div class="prompt-btn" @click="sendPresetPrompt('排查最新报错并修复')">
+        <text class="prompt-txt">排查最新报错并修复</text>
+      </div>
+      <div class="prompt-btn prompt-btn-online" @click="sendPresetPrompt('/上线')">
+        <text class="prompt-txt txt-cyan">/上线</text>
+      </div>
+    </div>
+  </scroll>
+</template>
+
+<script>
+import router from '@system.router'
+import { getBridge } from '../../common/bridge'
+
+export default {
+  private: {
+    family: 'helium',
+    effort: 'medium',
+    useRoleCard: true
+  },
+
+  onInit() {
+    const bridge = getBridge(this)
+    bridge.init()
+  },
+
+  selectTier(fam, eff) {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    this.family = fam
+    this.effort = eff
+  },
+
+  toggleRoleCard() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    this.useRoleCard = !this.useRoleCard
+  },
+
+  startVoiceNewSession() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    router.push({
+      uri: 'pages/voice',
+      params: {
+        mode: 'new',
+        family: this.family,
+        effort: this.effort,
+        useRoleCard: this.useRoleCard ? '1' : '0'
+      }
+    })
+  },
+
+  sendPresetPrompt(promptText) {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    const ok = bridge.createNewSession({
+      family: this.family,
+      effort: this.effort,
+      useRoleCard: this.useRoleCard,
+      text: promptText
+    })
+    if (ok) {
+      bridge.toast(`🚀 已发起: ${promptText}`)
+      setTimeout(() => {
+        bridge.requestSnapshot(true)
+      }, 1200)
+      router.back()
+    }
+  },
+
+  goBack() {
+    router.back()
+  }
+}
+</script>
+
+<style>
+.page-scroll {
+  width: 336px;
+  height: 480px;
+  background-color: #000000;
+}
+
+.container {
+  width: 336px;
+  padding-top: 12px;
+  padding-bottom: 26px;
+  padding-left: 12px;
+  padding-right: 12px;
+  flex-direction: column;
+}
+
+.header-row {
+  width: 312px;
+  height: 42px;
+  flex-direction: row;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.back-btn {
+  width: 42px;
+  height: 40px;
+  border-radius: 14px;
+  background-color: #111a2e;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #1e293b;
+  justify-content: center;
+  align-items: center;
+  margin-right: 12px;
+}
+
+.back-txt {
+  font-size: 22px;
+  font-weight: bold;
+  color: #e2e8f0;
+}
+
+.header-title {
+  font-size: 22px;
+  font-weight: bold;
+  color: #f8fafc;
+}
+
+.sec-label {
+  font-size: 17px;
+  color: #94a3b8;
+  margin-bottom: 6px;
+  margin-left: 2px;
+}
+
+.tier-row {
+  width: 312px;
+  flex-direction: row;
+  justify-content: space-between;
+}
+
+.tier-row-bottom {
+  margin-top: 8px;
+  margin-bottom: 10px;
+}
+
+.tier-card {
+  width: 152px;
+  height: 60px;
+  border-radius: 16px;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  border-width: 2px;
+  border-style: solid;
+}
+
+.tier-off {
+  background-color: #0c1322;
+  border-color: #1e293b;
+}
+
+.tier-cyan-on {
+  background-color: #082f49;
+  border-color: #38bdf8;
+}
+
+.tier-emerald-on {
+  background-color: #052e16;
+  border-color: #34d399;
+}
+
+.tier-violet-on {
+  background-color: #24104d;
+  border-color: #a855f7;
+}
+
+.tier-amber-on {
+  background-color: #331a05;
+  border-color: #f59e0b;
+}
+
+.tier-name {
+  font-size: 20px;
+  font-weight: bold;
+}
+
+.tier-sub {
+  font-size: 15px;
+  color: #64748b;
+  margin-top: 2px;
+}
+
+.role-toggle {
+  width: 312px;
+  height: 46px;
+  border-radius: 16px;
+  justify-content: center;
+  align-items: center;
+  border-width: 2px;
+  border-style: solid;
+  margin-bottom: 10px;
+}
+
+.role-on {
+  background-color: #250e2b;
+  border-color: #ec4899;
+}
+
+.role-off {
+  background-color: #0c1322;
+  border-color: #1e293b;
+}
+
+.role-txt {
+  font-size: 18px;
+  font-weight: bold;
+}
+
+.voice-start-btn {
+  width: 312px;
+  height: 58px;
+  border-radius: 18px;
+  background-color: #082f49;
+  border-width: 2px;
+  border-style: solid;
+  border-color: #38bdf8;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 14px;
+}
+
+.voice-start-txt {
+  font-size: 22px;
+  font-weight: bold;
+  color: #f0f9ff;
+}
+
+.prompt-btn {
+  width: 312px;
+  height: 50px;
+  border-radius: 16px;
+  background-color: #0d1628;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #25344d;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 8px;
+  padding-left: 12px;
+  padding-right: 12px;
+}
+
+.prompt-btn-online {
+  background-color: #091e32;
+  border-color: #0284c7;
+}
+
+.prompt-txt {
+  font-size: 19px;
+  font-weight: bold;
+  color: #e2e8f0;
+  lines: 1;
+}
+
+.txt-cyan {
+  color: #38bdf8;
+}
+
+.txt-emerald {
+  color: #34d399;
+}
+
+.txt-violet {
+  color: #c084fc;
+}
+
+.txt-amber {
+  color: #fbbf24;
+}
+
+.txt-pink {
+  color: #f472b6;
+}
+
+.txt-light {
+  color: #cbd5e1;
+}
+
+.txt-muted {
+  color: #94a3b8;
+}
+</style>

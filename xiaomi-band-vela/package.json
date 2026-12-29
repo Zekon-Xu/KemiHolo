@@ -1,0 +1,13 @@
+{
+  "name": "kemiholo-band9pro",
+  "version": "1.0.0",
+  "private": true,
+  "description": "KemiHolo 腕上中枢 - Xiaomi Smart Band 9 Pro Vela QuickApp (336x480 AMOLED)",
+  "scripts": {
+    "build": "aiot build",
+    "release": "aiot release"
+  },
+  "devDependencies": {
+    "aiot-toolkit": "2.0.5"
+  }
+}

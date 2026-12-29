@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Holographic Diamond Frame -->
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="3.2"
+        android:fillColor="#162DD4BF"
+        android:pathData="M54,22 L82,54 L54,86 L26,54 Z" />
+    <!-- Inner Firefly Core -->
+    <path
+        android:fillColor="#2DD4BF"
+        android:pathData="M54,34 L70,54 L54,74 L38,54 Z" />
+    <!-- Spectrum Bars Accent -->
+    <path
+        android:fillColor="#FDE047"
+        android:pathData="M51,45h6v18h-6z" />
+    <path
+        android:fillColor="#BAE6FD"
+        android:pathData="M43,49h4v10h-4zM61,49h4v10h-4z" />
+</vector>

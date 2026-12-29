@@ -1171,6 +1171,69 @@ function isSystemSwarmDaemonConversation(convId) {
   return false;
 }
 
+function isSubagentWaitingOnBackgroundTask(subId, nowTs = Date.now()) {
+  if (!subId || !CONVERSATION_ID_RE.test(subId)) return false;
+  const candidates = [
+    path.join(BRAIN_DIR, subId, '.system_generated', 'logs', 'transcript.jsonl'),
+    path.join(CLI_APP_DATA_DIR, 'brain', subId, '.system_generated', 'logs', 'transcript.jsonl'),
+  ];
+  for (const fp of candidates) {
+    try {
+      if (!fs.existsSync(fp)) continue;
+      const st = fs.statSync(fp);
+      if (st.size <= 0 || nowTs - st.mtimeMs > 10 * 60 * 1000) continue;
+      const readLen = Math.min(4096, st.size);
+      const fd = fs.openSync(fp, 'r');
+      const buf = Buffer.alloc(readLen);
+      const bytesRead = fs.readSync(fd, buf, 0, readLen, st.size - readLen);
+      fs.closeSync(fd);
+      if (bytesRead <= 0) continue;
+      const lines = buf
+        .subarray(0, bytesRead)
+        .toString('utf8')
+        .split(/\r?\n/)
+        .filter((l) => l.trim().startsWith('{'));
+      const entries = [];
+      for (const line of lines) {
+        try {
+          entries.push(JSON.parse(line));
+        } catch {}
+      }
+      let bgIdx = -1;
+      let taskId = '';
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const c = typeof entries[i]?.content === 'string' ? entries[i].content : '';
+        if (c.includes('Tool is running as a background task')) {
+          bgIdx = i;
+          const m = /Tool is running as a background task with task id:\s*(\S+)/.exec(c);
+          taskId = m ? m[1] : '';
+          break;
+        }
+      }
+      if (bgIdx < 0) return false;
+      for (let j = bgIdx + 1; j < entries.length; j++) {
+        const e = entries[j];
+        const c = typeof e?.content === 'string' ? e.content : '';
+        const tcs = Array.isArray(e?.tool_calls) ? e.tool_calls : [];
+        if ((taskId && c.includes(taskId)) || /Task id "[^"]+" finished/i.test(c)) {
+          return false;
+        }
+        if (tcs.some((tc) => tc?.name === 'swarm_wait')) {
+          return false;
+        }
+        if (
+          c.includes('[done]') ||
+          tcs.some((tc) => JSON.stringify(tc?.arguments ?? tc?.args ?? '').includes('[done]'))
+        ) {
+          return false;
+        }
+      }
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
 async function countRunningChildSubagents(rootId) {
   if (!rootId) return 0;
   try {
@@ -1180,17 +1243,45 @@ async function countRunningChildSubagents(rootId) {
       includeArchived: false,
     });
     if (!childRes.ok || !Array.isArray(childRes.data?.conversations)) return 0;
-    return childRes.data.conversations.filter((ch) => {
+    const nowTs = Date.now();
+    const activeIds = new Set();
+    const directActiveIds = [];
+    for (const ch of childRes.data.conversations) {
       const cid = String(ch?.id || '').trim();
       const tags = Array.isArray(ch?.metadata?.tags) ? ch.metadata.tags : [];
-      return (
-        cid &&
-        cid !== rootId &&
-        !tags.includes('kemi-quick-ask') &&
-        ch?.state?.runState === 'RUN_STATE_RUNNING' &&
-        !isSystemSwarmDaemonConversation(cid)
+      if (!cid || cid === rootId || tags.includes('kemi-quick-ask') || isSystemSwarmDaemonConversation(cid)) {
+        continue;
+      }
+      if (ch?.state?.runState === 'RUN_STATE_RUNNING' || isSubagentWaitingOnBackgroundTask(cid, nowTs)) {
+        activeIds.add(cid);
+        directActiveIds.push(cid);
+      }
+    }
+    if (directActiveIds.length > 0) {
+      const nestedLists = await Promise.all(
+        directActiveIds.slice(0, 6).map((parentId) =>
+          callConversationService('ListConversations', {
+            pageSize: 30,
+            parentConversationId: parentId,
+            includeArchived: false,
+          })
+        )
       );
-    }).length;
+      for (const nr of nestedLists) {
+        const grandChildren = nr.ok && Array.isArray(nr.data?.conversations) ? nr.data.conversations : [];
+        for (const gc of grandChildren) {
+          const gcid = String(gc?.id || '').trim();
+          const tags = Array.isArray(gc?.metadata?.tags) ? gc.metadata.tags : [];
+          if (!gcid || gcid === rootId || tags.includes('kemi-quick-ask') || isSystemSwarmDaemonConversation(gcid)) {
+            continue;
+          }
+          if (gc?.state?.runState === 'RUN_STATE_RUNNING' || isSubagentWaitingOnBackgroundTask(gcid, nowTs)) {
+            activeIds.add(gcid);
+          }
+        }
+      }
+    }
+    return activeIds.size;
   } catch {
     return 0;
   }
@@ -1211,7 +1302,7 @@ async function getLocalSessions() {
         const isArchived = Boolean(conv.annotations?.archived);
         const isCandidateActive =
           !isArchived &&
-          (idx < 3 ||
+          (idx < 8 ||
             conv.state?.runState === 'RUN_STATE_RUNNING' ||
             conversationHookMap.has(conv.id));
         const [brainInfo, activeSubCount] = await Promise.all([
@@ -1276,6 +1367,8 @@ async function getLocalSessions() {
           } else if (attached.liveActivity) {
             attached.liveActivity.subagentCount = activeSubCount;
           }
+        } else if (attached.liveActivity && attached.liveActivity.event === 'AutoStateSync') {
+          attached.liveActivity.subagentCount = 0;
         }
         return attached;
       })
@@ -1991,6 +2084,34 @@ async function handleApi(req, res, urlObj) {
       return sendJson(res, 200, { ok: true, ignored: 'system_swarm_daemon' });
     }
     const evName = String(body.event || body.hookEventName || '');
+    const rawToolName = String(body.toolName || '').trim();
+    if (rawToolName === 'update_focus' || rawToolName === 'update_steps') {
+      return sendJson(res, 200, { ok: true, ignored: 'metadata_tool' });
+    }
+    const nowHookTs = Date.now();
+    const prevHookRec = convId ? conversationHookMap.get(convId) : null;
+    if (actorRole === 'main' && prevHookRec) {
+      if (
+        (evName === 'PostToolUse' && rawToolName === 'ask_question') ||
+        evName === 'PreInvocation' ||
+        evName === 'Stop'
+      ) {
+        prevHookRec.waitingEnteredAt = 0;
+      } else if (
+        prevHookRec.state === 'waiting_input' &&
+        nowHookTs - (prevHookRec.waitingEnteredAt || prevHookRec.updatedAt || 0) < 2500 &&
+        (evName === 'PreToolUse' || evName === 'PostToolUse') &&
+        rawToolName !== 'ask_question' &&
+        (state === 'thinking' || state === 'working')
+      ) {
+        return sendJson(res, 200, {
+          ok: true,
+          badge: formatActivityBadge(prevHookRec),
+          state: prevHookRec.state,
+          stickyWaiting: true,
+        });
+      }
+    }
     if (actorRole === 'main' && convId) {
       if (evName === 'PreInvocation') {
         mainTurnDelegatedMap.delete(convId);
@@ -2028,7 +2149,13 @@ async function handleApi(req, res, urlObj) {
       subagentCount: effectiveSubCount,
       icon: state === 'subagents' ? '🐝' : body.icon ? String(body.icon) : null,
       message: effectiveMsg,
-      updatedAt: Date.now(),
+      waitingEnteredAt:
+        state === 'waiting_input'
+          ? prevHookRec?.state === 'waiting_input' && prevHookRec.waitingEnteredAt
+            ? prevHookRec.waitingEnteredAt
+            : nowHookTs
+          : 0,
+      updatedAt: nowHookTs,
     };
 
     if (!(actorRole === 'subagent' && state === 'celebrate')) {

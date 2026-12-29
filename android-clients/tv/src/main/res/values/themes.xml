@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.KemiHolo.TV" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">#03060C</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="colorPrimary">#38BDF8</item>
+        <item name="colorAccent">#2DD4BF</item>
+    </style>
+</resources>

@@ -547,6 +547,9 @@ function mapHookToUnifiedEvent(input, roleInfo) {
       };
 
     case 'PreToolUse': {
+      if (toolName === 'update_focus' || toolName === 'update_steps') {
+        return null;
+      }
       if (toolName === 'ask_question') {
         return {
           ...base,
@@ -582,6 +585,9 @@ function mapHookToUnifiedEvent(input, roleInfo) {
     }
 
     case 'PostToolUse': {
+      if (toolName === 'update_focus' || toolName === 'update_steps') {
+        return null;
+      }
       const rawErr =
         typeof input.error === 'string' && input.error.trim().length > 0
           ? input.error.trim()

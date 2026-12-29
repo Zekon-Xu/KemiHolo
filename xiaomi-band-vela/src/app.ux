@@ -1,0 +1,14 @@
+<script>
+import { getBridge } from './common/bridge'
+
+export default {
+  bridge: null,
+  onCreate() {
+    this.bridge = getBridge(null)
+    this.bridge.init()
+  },
+  onDestroy() {
+    // Keep cache intact for <50ms cold start on next launch
+  }
+}
+</script>

@@ -1,0 +1,15 @@
+.gradle/
+build/
+*/build/
+local.properties
+*.apk
+*.aab
+*.idsig
+*.jks
+*.p12
+*.keystore
+*.pem
+mobile/src/main/assets/webhub/
+tv/src/main/assets/webhub/
+.idea/
+*.iml

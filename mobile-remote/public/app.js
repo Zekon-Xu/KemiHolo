@@ -1137,6 +1137,7 @@ function renderSessionStatePill(s) {
 
 let lastAppliedStageSubagentCount = -1;
 let lastCelebrateEnteredAt = 0;
+let lastStageWaitingInputAt = 0;
 let stageCelebrateReturnTimer = null;
 
 function clearStageCelebrateReturnTimer() {
@@ -1164,18 +1165,70 @@ function scheduleStageCelebrateAutoReturn() {
 
 function syncStageWithLiveAgentActivity() {
   if (state.qaBusy) return; // Quick-Ask keeps character in focused thinking until answer lands
-  const runningSess = state.sessions.find((s) => {
+  const STAGE_PRIORITY = {
+    error: 6,
+    waiting_input: 5,
+    subagents: 4,
+    working: 3,
+    thinking: 2,
+    celebrate: 1,
+    idle: 0,
+  };
+
+  let runningSess = null;
+  let bestPrio = -1;
+  let liveSubCount = 0;
+
+  for (const s of state.sessions) {
+    if (!s || s.archived || s.cachedOffline) continue;
     const act = normalizeLiveActivity(s);
-    return act || s.runState === 'RUN_STATE_RUNNING';
-  });
+    const isRunning = Boolean(act) || s.runState === 'RUN_STATE_RUNNING';
+    if (!isRunning) continue;
+
+    const sessSub = Math.max(
+      0,
+      Math.round(Number(s?.liveActivity?.subagentCount ?? s?.subagentCount ?? 0)),
+    );
+    if (!act || (act.state !== 'idle' && act.state !== 'celebrate')) {
+      liveSubCount += sessSub;
+    }
+
+    const effState =
+      act?.state === 'error' || act?.state === 'waiting_input'
+        ? act.state
+        : sessSub > 0
+          ? 'subagents'
+          : act?.state || (s.runState === 'RUN_STATE_RUNNING' ? 'thinking' : 'idle');
+    const prio = STAGE_PRIORITY[effState] ?? 0;
+    if (prio > bestPrio) {
+      bestPrio = prio;
+      runningSess = s;
+    }
+  }
 
   if (runningSess) {
+    const now = Date.now();
     const act = normalizeLiveActivity(runningSess);
-    const liveSubCount = Math.max(
-      0,
-      Math.round(Number(runningSess?.liveActivity?.subagentCount ?? runningSess?.subagentCount ?? 0)),
-    );
-    const st = liveSubCount > 0 && (!act || act.state !== 'waiting_input') ? 'subagents' : (act?.state || 'thinking');
+    if (act?.state === 'waiting_input') {
+      if (holoStage.getPetState() !== 'waiting_input' || lastStageWaitingInputAt === 0) {
+        lastStageWaitingInputAt = now;
+      }
+    }
+    const holdStickyWaiting =
+      lastStageWaitingInputAt > 0 &&
+      now - lastStageWaitingInputAt < 2500 &&
+      act?.state !== 'error' &&
+      act?.state !== 'celebrate';
+    const st = holdStickyWaiting
+      ? 'waiting_input'
+      : act?.state === 'error' || act?.state === 'waiting_input'
+        ? act.state
+        : liveSubCount > 0
+          ? 'subagents'
+          : act?.state || 'thinking';
+    if (st !== 'waiting_input') {
+      lastStageWaitingInputAt = 0;
+    }
     const validStates = new Set(['idle', 'thinking', 'working', 'subagents', 'waiting_input', 'error', 'celebrate']);
     const mapped = validStates.has(st) ? st : 'working';
     if (mapped === 'celebrate' && holoStage.getPetState() === 'celebrate' && lastCelebrateEnteredAt > 0 && Date.now() - lastCelebrateEnteredAt >= 5300) {

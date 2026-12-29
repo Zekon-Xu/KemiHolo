@@ -781,8 +781,8 @@ function renderShell(): void {
       <section class="card span-2">
         <div class="card-header">
           <div class="card-title"><span class="accent">✦</span> Kemi 哈基米状态 (7 种全息演出+自动识别)</div>
-          <div class="pill active-state" title="自动同步统计当前响应项目的活动中 Subagents 总数">
-            <span>🪐 当前响应项目活跃 Subagents：<strong id="val-live-subagents">0</strong> 个（自动实时统计）</span>
+          <div class="pill active-state" title="自动实时汇总所有正在运行会话的活跃 Subagents 总数">
+            <span>🪐 所有运行会话活跃 Subagents：<strong id="val-live-subagents">0</strong> 个（自动实时汇总）</span>
           </div>
         </div>
         <div class="state-grid" id="state-buttons">

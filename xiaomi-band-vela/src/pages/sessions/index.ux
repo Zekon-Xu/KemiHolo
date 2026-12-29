@@ -1,0 +1,544 @@
+<template>
+  <div class="page">
+    <!-- Top Segmented Switcher Bar -->
+    <div class="top-row">
+      <div class="back-btn" @click="goBack">
+        <text class="back-txt">&lt;</text>
+      </div>
+      <div class="seg-tab {{isArchivedTab ? 'seg-off' : 'seg-active-on'}}" @click="switchTab('active')">
+        <text class="seg-txt {{isArchivedTab ? 'txt-muted' : 'txt-cyan'}}">💬 活跃 ({{activeTotal}})</text>
+      </div>
+      <div class="seg-tab {{isArchivedTab ? 'seg-arch-on' : 'seg-off'}}" @click="switchTab('archived')">
+        <text class="seg-txt {{isArchivedTab ? 'txt-amber' : 'txt-muted'}}">📦 已归档 ({{archivedTotal}})</text>
+      </div>
+    </div>
+
+    <!-- Cycling Device Filter Pill + Refresh -->
+    <div class="filter-row">
+      <div class="filter-pill" @click="cycleDeviceFilter">
+        <text class="filter-prefix">设备:</text>
+        <text class="filter-val">{{currentFilterLabel}}</text>
+        <text class="filter-arrow">▾</text>
+      </div>
+      <div class="mini-refresh" @click="onRefresh">
+        <text class="mini-refresh-txt">↻</text>
+      </div>
+    </div>
+
+    <!-- Sessions List -->
+    <list class="session-list" bounces="true">
+      <list-item type="session" class="sess-item" for="{{filteredList}}" tid="id" @click="openDetail($item)">
+        <div class="sess-card {{isArchivedTab ? 'sess-card-arch' : 'sess-card-act'}}">
+          <div class="sess-meta-row">
+            <div class="badge-group">
+              <text class="dev-badge {{$item.devBadgeClass}}">[{{$item.devLabel}}]</text>
+              <text class="arch-badge" if="{{isArchivedTab}}">[📦已归档]</text>
+            </div>
+            <text class="state-txt {{$item.stateColorClass}}" if="{{!isArchivedTab}}">{{$item.stateLabel}}</text>
+          </div>
+          <text class="sess-title">{{$item.displayTitle}}</text>
+        </div>
+      </list-item>
+
+      <list-item type="empty" class="empty-item" if="{{filteredList.length === 0}}">
+        <div class="empty-box">
+          <text class="empty-title">{{emptyMessage}}</text>
+          <div class="empty-action" @click="goNewSession" if="{{!isArchivedTab}}">
+            <text class="empty-action-txt">➕ 新开全息会话</text>
+          </div>
+        </div>
+      </list-item>
+    </list>
+  </div>
+</template>
+
+<script>
+import router from '@system.router'
+import {
+  getBridge,
+  resolveDeviceTone,
+  formatDeviceLabel,
+  resolveSessionStateLabel
+} from '../../common/bridge'
+
+const PRESET_FILTERS = ['全部设备', 'AI196', '性能本', '迷你机']
+
+function resolveStateColor(st) {
+  const s = String(st || 'idle').toLowerCase()
+  if (s === 'error') return 'txt-rose'
+  if (s === 'waiting_input' || s === 'waiting') return 'txt-amber'
+  if (s === 'subagents' || s === 'multi_agent') return 'txt-magenta'
+  if (s === 'thinking') return 'txt-violet'
+  if (s === 'coding' || s === 'executing' || s === 'running') return 'txt-emerald'
+  return 'txt-cyan'
+}
+
+export default {
+  protected: {
+    tab: 'active'
+  },
+
+  private: {
+    isArchivedTab: false,
+    activeTotal: 0,
+    archivedTotal: 0,
+    filterOptions: ['全部设备', 'AI196', '性能本', '迷你机'],
+    filterIndex: 0,
+    currentFilterLabel: '全部设备',
+    filteredList: [],
+    emptyMessage: '暂无活跃会话',
+    unsub: null
+  },
+
+  onInit() {
+    this.isArchivedTab = this.tab === 'archived'
+    const bridge = getBridge(this)
+    bridge.init()
+    this.unsub = bridge.subscribe(st => {
+      this.rebuildList(st)
+    })
+  },
+
+  onShow() {
+    const bridge = getBridge(this)
+    this.rebuildList(bridge.state)
+    bridge.requestSnapshot(true)
+  },
+
+  onDestroy() {
+    if (typeof this.unsub === 'function') {
+      this.unsub()
+      this.unsub = null
+    }
+  },
+
+  rebuildList(st) {
+    const activeRaw = Array.isArray(st.active) ? st.active : []
+    const archivedRaw = Array.isArray(st.archived) ? st.archived : []
+    this.activeTotal = typeof st.activeCount === 'number' ? Math.max(st.activeCount, activeRaw.length) : activeRaw.length
+    this.archivedTotal = typeof st.archivedCount === 'number' ? Math.max(st.archivedCount, archivedRaw.length) : archivedRaw.length
+
+    // Build dynamic cycling device filter list preserving preset order + live discovered devices
+    const seen = {}
+    const opts = []
+    for (let i = 0; i < PRESET_FILTERS.length; i++) {
+      const p = PRESET_FILTERS[i]
+      seen[p.toLowerCase()] = true
+      opts.push(p)
+    }
+    const devArr = Array.isArray(st.devices) ? st.devices : []
+    for (let i = 0; i < devArr.length; i++) {
+      const nm = formatDeviceLabel(typeof devArr[i] === 'string' ? devArr[i] : devArr[i] && devArr[i].name)
+      if (nm && !seen[nm.toLowerCase()]) {
+        seen[nm.toLowerCase()] = true
+        opts.push(nm)
+      }
+    }
+    const allItems = activeRaw.concat(archivedRaw)
+    for (let i = 0; i < allItems.length; i++) {
+      const nm = formatDeviceLabel(allItems[i] && allItems[i].dev)
+      if (nm && !seen[nm.toLowerCase()]) {
+        seen[nm.toLowerCase()] = true
+        opts.push(nm)
+      }
+    }
+    this.filterOptions = opts
+    if (this.filterIndex >= this.filterOptions.length) {
+      this.filterIndex = 0
+    }
+    this.currentFilterLabel = this.filterOptions[this.filterIndex] || '全部设备'
+
+    const source = this.isArchivedTab ? archivedRaw : activeRaw
+    const filterKey = this.filterIndex === 0 ? '' : this.currentFilterLabel.toLowerCase()
+
+    const mapped = []
+    for (let i = 0; i < source.length; i++) {
+      const item = source[i] || {}
+      const devLabel = formatDeviceLabel(item.dev)
+      if (filterKey && devLabel.toLowerCase() !== filterKey) {
+        continue
+      }
+      const tone = resolveDeviceTone(devLabel)
+      mapped.push({
+        id: String(item.id || `sess_${i}`),
+        rawId: String(item.id || ''),
+        dev: String(item.dev || devLabel),
+        devLabel,
+        devBadgeClass: `dev-${tone}`,
+        displayTitle: String(item.title || '未命名会话'),
+        st: String(item.st || 'idle'),
+        sub: Number(item.sub) || 0,
+        stateLabel: resolveSessionStateLabel(item.st, item.sub),
+        stateColorClass: resolveStateColor(item.st)
+      })
+    }
+
+    this.filteredList = mapped
+    if (this.isArchivedTab) {
+      this.emptyMessage = filterKey ? `「${this.currentFilterLabel}」无归档会话` : '暂无已归档会话'
+    } else {
+      this.emptyMessage = filterKey ? `「${this.currentFilterLabel}」无活跃会话` : '当前暂无活跃会话'
+    }
+  },
+
+  switchTab(targetTab) {
+    const nextArch = targetTab === 'archived'
+    if (this.isArchivedTab === nextArch) return
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    this.isArchivedTab = nextArch
+    this.rebuildList(bridge.state)
+  },
+
+  cycleDeviceFilter() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    this.filterIndex = (this.filterIndex + 1) % this.filterOptions.length
+    this.rebuildList(bridge.state)
+  },
+
+  onRefresh() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    bridge.requestSnapshot(true)
+    bridge.toast('↻ 正在同步会话列表…')
+  },
+
+  openDetail(item) {
+    if (!item || !item.rawId) return
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    router.push({
+      uri: 'pages/detail',
+      params: {
+        convId: item.rawId,
+        title: item.displayTitle,
+        dev: item.dev,
+        archived: this.isArchivedTab ? '1' : '0',
+        st: item.st || 'idle'
+      }
+    })
+  },
+
+  goNewSession() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    router.push({ uri: 'pages/new' })
+  },
+
+  goBack() {
+    router.back()
+  }
+}
+</script>
+
+<style>
+.page {
+  width: 336px;
+  height: 480px;
+  background-color: #000000;
+  padding-top: 12px;
+  padding-bottom: 10px;
+  padding-left: 12px;
+  padding-right: 12px;
+  flex-direction: column;
+}
+
+.top-row {
+  width: 312px;
+  height: 42px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.back-btn {
+  width: 40px;
+  height: 38px;
+  border-radius: 14px;
+  background-color: #111a2e;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #1e293b;
+  justify-content: center;
+  align-items: center;
+}
+
+.back-txt {
+  font-size: 22px;
+  font-weight: bold;
+  color: #e2e8f0;
+}
+
+.seg-tab {
+  width: 131px;
+  height: 38px;
+  border-radius: 14px;
+  justify-content: center;
+  align-items: center;
+  border-width: 2px;
+  border-style: solid;
+}
+
+.seg-active-on {
+  background-color: #082f49;
+  border-color: #38bdf8;
+}
+
+.seg-arch-on {
+  background-color: #361905;
+  border-color: #f59e0b;
+}
+
+.seg-off {
+  background-color: #0c1322;
+  border-color: #1e293b;
+}
+
+.seg-txt {
+  font-size: 18px;
+  font-weight: bold;
+  lines: 1;
+}
+
+.filter-row {
+  width: 312px;
+  height: 38px;
+  margin-top: 8px;
+  margin-bottom: 8px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.filter-pill {
+  width: 264px;
+  height: 36px;
+  background-color: #0d1628;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #28364f;
+  border-radius: 18px;
+  padding-left: 14px;
+  padding-right: 14px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.filter-prefix {
+  font-size: 17px;
+  color: #94a3b8;
+}
+
+.filter-val {
+  font-size: 18px;
+  font-weight: bold;
+  color: #38bdf8;
+  lines: 1;
+}
+
+.filter-arrow {
+  font-size: 18px;
+  color: #7dd3fc;
+}
+
+.mini-refresh {
+  width: 40px;
+  height: 36px;
+  border-radius: 18px;
+  background-color: #111d33;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #1e293b;
+  justify-content: center;
+  align-items: center;
+}
+
+.mini-refresh-txt {
+  font-size: 20px;
+  font-weight: bold;
+  color: #7dd3fc;
+}
+
+.session-list {
+  width: 312px;
+  flex: 1;
+  flex-direction: column;
+}
+
+.sess-item {
+  width: 312px;
+  margin-bottom: 8px;
+}
+
+.sess-card {
+  width: 312px;
+  border-radius: 18px;
+  padding-top: 10px;
+  padding-bottom: 10px;
+  padding-left: 12px;
+  padding-right: 12px;
+  flex-direction: column;
+  border-width: 1px;
+  border-style: solid;
+}
+
+.sess-card-act {
+  background-color: #0c1426;
+  border-color: #1e293b;
+}
+
+.sess-card-arch {
+  background-color: #13121a;
+  border-color: #33271a;
+}
+
+.sess-meta-row {
+  width: 286px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.badge-group {
+  flex-direction: row;
+  align-items: center;
+}
+
+.dev-badge {
+  font-size: 17px;
+  font-weight: bold;
+  padding-left: 8px;
+  padding-right: 8px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  border-radius: 8px;
+  border-width: 1px;
+  border-style: solid;
+  lines: 1;
+}
+
+.dev-cyan {
+  background-color: #082f49;
+  border-color: #38bdf8;
+  color: #38bdf8;
+}
+
+.dev-emerald {
+  background-color: #052e16;
+  border-color: #34d399;
+  color: #34d399;
+}
+
+.dev-violet {
+  background-color: #2e1065;
+  border-color: #a78bfa;
+  color: #c4b5fd;
+}
+
+.arch-badge {
+  font-size: 16px;
+  font-weight: bold;
+  color: #fbbf24;
+  background-color: #451a03;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #f59e0b;
+  border-radius: 8px;
+  padding-left: 6px;
+  padding-right: 6px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  margin-left: 6px;
+  lines: 1;
+}
+
+.state-txt {
+  font-size: 17px;
+  font-weight: bold;
+  lines: 1;
+}
+
+.sess-title {
+  width: 286px;
+  font-size: 21px;
+  font-weight: bold;
+  color: #f1f5f9;
+  lines: 2;
+  text-overflow: ellipsis;
+}
+
+.empty-item {
+  width: 312px;
+}
+
+.empty-box {
+  width: 312px;
+  height: 220px;
+  background-color: #0b1220;
+  border-radius: 20px;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #1e293b;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  padding-left: 16px;
+  padding-right: 16px;
+}
+
+.empty-title {
+  font-size: 20px;
+  color: #94a3b8;
+  text-align: center;
+}
+
+.empty-action {
+  margin-top: 16px;
+  width: 210px;
+  height: 48px;
+  border-radius: 24px;
+  background-color: #082f49;
+  border-width: 2px;
+  border-style: solid;
+  border-color: #38bdf8;
+  justify-content: center;
+  align-items: center;
+}
+
+.empty-action-txt {
+  font-size: 19px;
+  font-weight: bold;
+  color: #e0f2fe;
+}
+
+.txt-cyan {
+  color: #38bdf8;
+}
+
+.txt-emerald {
+  color: #34d399;
+}
+
+.txt-violet {
+  color: #c084fc;
+}
+
+.txt-magenta {
+  color: #f0abfc;
+}
+
+.txt-amber {
+  color: #fbbf24;
+}
+
+.txt-rose {
+  color: #fb7185;
+}
+
+.txt-muted {
+  color: #94a3b8;
+}
+</style>

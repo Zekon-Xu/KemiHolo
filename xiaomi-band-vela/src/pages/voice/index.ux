@@ -1,0 +1,456 @@
+<template>
+  <div class="page">
+    <!-- Context Header -->
+    <div class="top-bar">
+      <text class="ctx-tag">{{contextLabel}}</text>
+    </div>
+
+    <!-- Pulsing Neon Cyan Recording Ring -->
+    <div class="mic-stage" @click="toggleListening">
+      <div class="mic-halo {{listening ? 'halo-pulse' : 'halo-idle'}}">
+        <div class="mic-core {{listening ? 'core-active' : 'core-paused'}}">
+          <text class="mic-emoji">{{listening ? '🎙️' : '⏸️'}}</text>
+        </div>
+      </div>
+      <text class="status-line {{errorText ? 'txt-rose' : listening ? 'txt-cyan' : 'txt-emerald'}}">{{statusLabel}}</text>
+    </div>
+
+    <!-- Live Recognized Chinese Transcript Box -->
+    <div class="transcript-box">
+      <text class="transcript-main" if="{{hasTranscript}}">{{recognizedText}}</text>
+      <text class="transcript-placeholder" else>{{placeholderText}}</text>
+    </div>
+
+    <!-- Action Controls: Confirm Send / Retry / Cancel -->
+    <div class="actions-wrap">
+      <div class="send-btn {{hasTranscript ? 'send-ready' : 'send-dim'}}" @click="confirmSend">
+        <text class="send-txt">✅ 确认发送</text>
+      </div>
+      <div class="sub-actions">
+        <div class="sub-btn sub-retry" @click="retryVoice">
+          <text class="sub-txt txt-cyan">🔄 重新说</text>
+        </div>
+        <div class="sub-btn sub-cancel" @click="cancelVoice">
+          <text class="sub-txt txt-rose">✖ 取消</text>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script>
+import router from '@system.router'
+import { getBridge, formatDeviceLabel } from '../../common/bridge'
+
+const FAMILY_LABELS = {
+  hydrogen: '氢 极速',
+  helium: '氦 均衡',
+  neon: '氖 编码',
+  carbon: '碳 旗舰'
+}
+
+export default {
+  protected: {
+    mode: 'new',
+    convId: '',
+    dev: '',
+    title: '',
+    family: 'helium',
+    effort: 'medium',
+    useRoleCard: '1'
+  },
+
+  private: {
+    contextLabel: '腕上借麦语音',
+    listening: false,
+    recognizedText: '',
+    errorText: '',
+    hasTranscript: false,
+    statusLabel: '🎙️ 正在唤醒手机/耳机麦克风…',
+    placeholderText: '请对着手机或蓝牙耳机说话，识别文字实时上屏…',
+    sentOrCancelled: false,
+    unsub: null
+  },
+
+  onInit() {
+    const isReply = this.mode === 'reply'
+    if (isReply) {
+      const dv = formatDeviceLabel(this.dev)
+      this.contextLabel = `追问 · [${dv}] ${this.title || '当前会话'}`
+    } else {
+      const famName = FAMILY_LABELS[this.family] || '氦 均衡'
+      const roleFlag = this.useRoleCard !== '0' ? '角色卡开' : '角色卡关'
+      this.contextLabel = `新会话 · ${famName} · ${roleFlag}`
+    }
+
+    const bridge = getBridge(this)
+    bridge.init()
+    bridge.setKeepScreenOn(true)
+    this.unsub = bridge.subscribe(state => {
+      this.syncVoiceState(state.voice)
+    })
+  },
+
+  onReady() {
+    this.beginPtt()
+  },
+
+  onBackPress() {
+    if (!this.sentOrCancelled) {
+      const bridge = getBridge(this)
+      bridge.cancelVoicePtt()
+      this.sentOrCancelled = true
+    }
+    return false
+  },
+
+  onDestroy() {
+    const bridge = getBridge(this)
+    bridge.setKeepScreenOn(false)
+    if (!this.sentOrCancelled && this.listening) {
+      bridge.cancelVoicePtt()
+    }
+    if (typeof this.unsub === 'function') {
+      this.unsub()
+      this.unsub = null
+    }
+  },
+
+  beginPtt() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    this.recognizedText = ''
+    this.errorText = ''
+    this.hasTranscript = false
+    bridge.startVoicePtt({
+      mode: this.mode === 'reply' ? 'reply' : 'new',
+      convId: this.convId,
+      device: this.dev,
+      family: this.family || 'helium',
+      useRoleCard: this.useRoleCard !== '0'
+    })
+  },
+
+  syncVoiceState(v) {
+    if (!v) return
+    this.listening = !!v.listening
+    this.errorText = v.error || ''
+
+    const finalPart = String(v.final || '').trim()
+    const partialPart = String(v.partial || '').trim()
+    let combined = finalPart
+    if (partialPart && partialPart !== finalPart) {
+      combined = combined ? `${combined}${partialPart}` : partialPart
+    }
+    if (combined) {
+      this.recognizedText = combined
+      this.hasTranscript = true
+    }
+
+    if (this.errorText) {
+      this.statusLabel = `⚠️ ${this.errorText}`
+    } else if (this.listening) {
+      this.statusLabel = '🎙️ 正在聆听手机/耳机麦克风…'
+    } else if (this.hasTranscript) {
+      this.statusLabel = '✅ 识别就绪 · 轻触确认发送'
+    } else {
+      this.statusLabel = '⏸️ 已暂停 · 点击圆环继续说话'
+    }
+  },
+
+  toggleListening() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    if (this.listening) {
+      bridge.stopVoicePtt()
+    } else {
+      bridge.startVoicePtt({
+        mode: this.mode === 'reply' ? 'reply' : 'new',
+        convId: this.convId,
+        device: this.dev,
+        family: this.family || 'helium',
+        useRoleCard: this.useRoleCard !== '0'
+      })
+    }
+  },
+
+  confirmSend() {
+    const bridge = getBridge(this)
+    const text = String(this.recognizedText || '').trim()
+    if (!text) {
+      bridge.hapticTap('short')
+      bridge.toast('请先说出语音内容再发送')
+      return
+    }
+
+    if (this.listening) {
+      bridge.stopVoicePtt()
+    }
+
+    bridge.hapticTap('short')
+    let ok = false
+    if (this.mode === 'reply' && this.convId) {
+      ok = bridge.replySession({
+        convId: this.convId,
+        device: this.dev,
+        title: this.title,
+        text
+      })
+    } else {
+      ok = bridge.createNewSession({
+        family: this.family || 'helium',
+        effort: this.effort || 'medium',
+        useRoleCard: this.useRoleCard !== '0',
+        text
+      })
+    }
+
+    if (ok) {
+      this.sentOrCancelled = true
+      bridge.toast('🚀 语音指令已发送!')
+      setTimeout(() => {
+        bridge.requestSnapshot(true)
+      }, 1200)
+      router.back()
+    }
+  },
+
+  retryVoice() {
+    const bridge = getBridge(this)
+    bridge.cancelVoicePtt()
+    this.beginPtt()
+  },
+
+  cancelVoice() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    this.sentOrCancelled = true
+    bridge.cancelVoicePtt()
+    router.back()
+  }
+}
+</script>
+
+<style>
+.page {
+  width: 336px;
+  height: 480px;
+  background-color: #000000;
+  padding-top: 12px;
+  padding-bottom: 14px;
+  padding-left: 12px;
+  padding-right: 12px;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.top-bar {
+  width: 312px;
+  height: 34px;
+  background-color: #0c1424;
+  border-radius: 17px;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #1e293b;
+  padding-left: 12px;
+  padding-right: 12px;
+  justify-content: center;
+  align-items: center;
+}
+
+.ctx-tag {
+  width: 286px;
+  font-size: 17px;
+  font-weight: bold;
+  color: #94a3b8;
+  text-align: center;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.mic-stage {
+  width: 312px;
+  height: 140px;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+
+.mic-halo {
+  width: 98px;
+  height: 98px;
+  border-radius: 49px;
+  justify-content: center;
+  align-items: center;
+  border-width: 3px;
+  border-style: solid;
+}
+
+.halo-pulse {
+  background-color: #082f49;
+  border-color: #38bdf8;
+  animation-name: pulseRing;
+  animation-duration: 1100ms;
+  animation-iteration-count: infinite;
+  animation-timing-function: ease-in-out;
+}
+
+.halo-idle {
+  background-color: #0f172a;
+  border-color: #334155;
+}
+
+.mic-core {
+  width: 72px;
+  height: 72px;
+  border-radius: 36px;
+  justify-content: center;
+  align-items: center;
+}
+
+.core-active {
+  background-color: #0284c7;
+}
+
+.core-paused {
+  background-color: #1e293b;
+}
+
+.mic-emoji {
+  font-size: 32px;
+}
+
+.status-line {
+  margin-top: 8px;
+  font-size: 17px;
+  font-weight: bold;
+  text-align: center;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.transcript-box {
+  width: 312px;
+  height: 132px;
+  background-color: #0b1322;
+  border-width: 2px;
+  border-style: solid;
+  border-color: #1e3a5f;
+  border-radius: 18px;
+  padding-top: 10px;
+  padding-bottom: 10px;
+  padding-left: 12px;
+  padding-right: 12px;
+  justify-content: center;
+  align-items: center;
+}
+
+.transcript-main {
+  width: 284px;
+  font-size: 21px;
+  font-weight: bold;
+  color: #f8fafc;
+  lines: 4;
+  text-overflow: ellipsis;
+}
+
+.transcript-placeholder {
+  width: 280px;
+  font-size: 18px;
+  color: #64748b;
+  text-align: center;
+  lines: 3;
+}
+
+.actions-wrap {
+  width: 312px;
+  height: 112px;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.send-btn {
+  width: 312px;
+  height: 54px;
+  border-radius: 18px;
+  justify-content: center;
+  align-items: center;
+  border-width: 2px;
+  border-style: solid;
+}
+
+.send-ready {
+  background-color: #064e3b;
+  border-color: #34d399;
+}
+
+.send-dim {
+  background-color: #0f1f24;
+  border-color: #1e3a3a;
+}
+
+.send-txt {
+  font-size: 21px;
+  font-weight: bold;
+  color: #ecfdf5;
+}
+
+.sub-actions {
+  width: 312px;
+  height: 50px;
+  flex-direction: row;
+  justify-content: space-between;
+}
+
+.sub-btn {
+  width: 152px;
+  height: 50px;
+  border-radius: 16px;
+  justify-content: center;
+  align-items: center;
+  border-width: 1px;
+  border-style: solid;
+}
+
+.sub-retry {
+  background-color: #0a2239;
+  border-color: #0284c7;
+}
+
+.sub-cancel {
+  background-color: #260d16;
+  border-color: #e11d48;
+}
+
+.sub-txt {
+  font-size: 19px;
+  font-weight: bold;
+}
+
+.txt-cyan {
+  color: #38bdf8;
+}
+
+.txt-emerald {
+  color: #34d399;
+}
+
+.txt-rose {
+  color: #fb7185;
+}
+
+@keyframes pulseRing {
+  0% {
+    transform: scale(0.96);
+    opacity: 0.82;
+  }
+  50% {
+    transform: scale(1.08);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(0.96);
+    opacity: 0.82;
+  }
+}
+</style>

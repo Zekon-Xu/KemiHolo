@@ -1,0 +1,588 @@
+<template>
+  <div class="page">
+    <!-- Top BLE & Online AGY Devices Pill -->
+    <div class="top-pill">
+      <div class="ble-row" @click="onRefresh">
+        <text class="ble-label {{bleOnline ? 'txt-green' : 'txt-amber'}}">{{bleText}}</text>
+        <text class="sep-dot">·</text>
+        <text class="dev-count">{{onlineCountText}}</text>
+      </div>
+      <div class="refresh-btn" @click="onRefresh">
+        <text class="refresh-icon">↻</text>
+      </div>
+    </div>
+
+    <!-- Hero Kemi Hologram Status Card -->
+    <div class="hero-card {{heroCardClass}}" @click="openActiveSessions">
+      <div class="hero-top-row">
+        <text class="hero-kicker">KEMIHOLO · 腕上中枢</text>
+        <text class="hero-sub-pill" if="{{subagents > 0}}">×{{subagents}} 协同</text>
+      </div>
+      <text class="hero-badge {{heroTextClass}}">{{petBadge}}</text>
+      <text class="hero-sub">{{petSub}}</text>
+    </div>
+
+    <!-- Compact Gemini & Claude 5h / Weekly Quota Card -->
+    <div class="quota-card">
+      <!-- Gemini Row -->
+      <div class="quota-block">
+        <div class="quota-head">
+          <text class="quota-name txt-cyan">Gemini</text>
+          <text class="quota-nums">5h {{geminiH5}}% · 周 {{geminiW}}%</text>
+        </div>
+        <div class="quota-bars-row">
+          <div class="bar-track">
+            <div class="bar-fill {{geminiH5Class}}" style="width: {{geminiH5Px}}px;"></div>
+          </div>
+          <div class="bar-track bar-track-right">
+            <div class="bar-fill {{geminiWClass}}" style="width: {{geminiWPx}}px;"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Claude Row -->
+      <div class="quota-block quota-block-bottom">
+        <div class="quota-head">
+          <text class="quota-name txt-violet">Claude</text>
+          <text class="quota-nums">5h {{claudeH5}}% · 周 {{claudeW}}%</text>
+        </div>
+        <div class="quota-bars-row">
+          <div class="bar-track">
+            <div class="bar-fill {{claudeH5Class}}" style="width: {{claudeH5Px}}px;"></div>
+          </div>
+          <div class="bar-track bar-track-right">
+            <div class="bar-fill {{claudeWClass}}" style="width: {{claudeWPx}}px;"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom 2x2 Thumb Action Grid -->
+    <div class="grid-wrap">
+      <div class="grid-row">
+        <div class="tile tile-voice" @click="openQuickVoice">
+          <text class="tile-title txt-white">🎙️ 语音快问</text>
+          <text class="tile-hint txt-cyan-soft">借麦即说即发</text>
+        </div>
+        <div class="tile tile-new" @click="openNewSession">
+          <text class="tile-title txt-white">➕ 新开会话</text>
+          <text class="tile-hint txt-violet-soft">氢/氦/氖/碳</text>
+        </div>
+      </div>
+      <div class="grid-row grid-row-bottom">
+        <div class="tile tile-active" @click="openActiveSessions">
+          <text class="tile-title txt-emerald">💬 活跃会话 ({{activeCount}})</text>
+          <text class="tile-hint txt-muted">跨端实时操控</text>
+        </div>
+        <div class="tile tile-archived" @click="openArchivedSessions">
+          <text class="tile-title txt-amber">📦 已归档 ({{archivedCount}})</text>
+          <text class="tile-hint txt-muted">历史恢复/清理</text>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script>
+import router from '@system.router'
+import { getBridge, resolvePetVisual } from '../../common/bridge'
+
+const BAR_MAX_PX = 136
+
+function quotaFillClass(pct, defaultClass) {
+  if (pct <= 15) return 'fill-rose'
+  if (pct <= 35) return 'fill-amber'
+  return defaultClass
+}
+
+export default {
+  private: {
+    bleOnline: false,
+    bleText: '🟡 等待手机网关',
+    onlineCountText: '0端在线',
+    petBadge: '✨ 待机中',
+    petSub: '全端就绪 · 轻触即刻派单',
+    subagents: 0,
+    heroCardClass: 'hero-cyan',
+    heroTextClass: 'txt-cyan',
+    geminiH5: 100,
+    geminiW: 100,
+    geminiH5Px: BAR_MAX_PX,
+    geminiWPx: BAR_MAX_PX,
+    geminiH5Class: 'fill-cyan',
+    geminiWClass: 'fill-cyan',
+    claudeH5: 100,
+    claudeW: 100,
+    claudeH5Px: BAR_MAX_PX,
+    claudeWPx: BAR_MAX_PX,
+    claudeH5Class: 'fill-violet',
+    claudeWClass: 'fill-violet',
+    activeCount: 0,
+    archivedCount: 0,
+    unsub: null
+  },
+
+  onInit() {
+    const bridge = getBridge(this)
+    bridge.init()
+    this.unsub = bridge.subscribe(st => {
+      this.syncState(st)
+    })
+  },
+
+  onShow() {
+    const bridge = getBridge(this)
+    this.syncState(bridge.state)
+    bridge.requestSnapshot(true)
+  },
+
+  onDestroy() {
+    if (typeof this.unsub === 'function') {
+      this.unsub()
+      this.unsub = null
+    }
+  },
+
+  syncState(st) {
+    const connected = !!(st.bleConnected && (st.online || st.hubConnected || st.lastSyncTs > 0))
+    this.bleOnline = connected
+    this.bleText = connected ? '🟢 手机已联机' : '🟡 等待手机网关'
+    this.onlineCountText = `${Number(st.onlineDevicesCount) || 0}端在线`
+    this.subagents = Number(st.subagents) || 0
+
+    const vis = resolvePetVisual(st.petState, this.subagents)
+    this.petBadge = vis.badge
+    this.petSub = vis.sub
+    this.heroCardClass = `hero-${vis.tone}`
+    this.heroTextClass = `txt-${vis.tone}`
+
+    const qList = Array.isArray(st.quotas) ? st.quotas : []
+    const g = qList[0] || { h5: 100, w: 100 }
+    const c = qList[1] || { h5: 100, w: 100 }
+
+    this.geminiH5 = Number(g.h5 !== undefined ? g.h5 : 100)
+    this.geminiW = Number(g.w !== undefined ? g.w : 100)
+    this.geminiH5Px = Math.max(6, Math.round((this.geminiH5 / 100) * BAR_MAX_PX))
+    this.geminiWPx = Math.max(6, Math.round((this.geminiW / 100) * BAR_MAX_PX))
+    this.geminiH5Class = quotaFillClass(this.geminiH5, 'fill-cyan')
+    this.geminiWClass = quotaFillClass(this.geminiW, 'fill-cyan')
+
+    this.claudeH5 = Number(c.h5 !== undefined ? c.h5 : 100)
+    this.claudeW = Number(c.w !== undefined ? c.w : 100)
+    this.claudeH5Px = Math.max(6, Math.round((this.claudeH5 / 100) * BAR_MAX_PX))
+    this.claudeWPx = Math.max(6, Math.round((this.claudeW / 100) * BAR_MAX_PX))
+    this.claudeH5Class = quotaFillClass(this.claudeH5, 'fill-violet')
+    this.claudeWClass = quotaFillClass(this.claudeW, 'fill-violet')
+
+    const actLen = Array.isArray(st.active) ? st.active.length : 0
+    const archLen = Array.isArray(st.archived) ? st.archived.length : 0
+    this.activeCount = typeof st.activeCount === 'number' ? Math.max(st.activeCount, actLen) : actLen
+    this.archivedCount = typeof st.archivedCount === 'number' ? Math.max(st.archivedCount, archLen) : archLen
+  },
+
+  onRefresh() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    bridge.ping()
+    const ok = bridge.requestSnapshot(true)
+    if (ok) {
+      bridge.toast('↻ 正在刷新全息快照…')
+    }
+  },
+
+  openQuickVoice() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    router.push({
+      uri: 'pages/voice',
+      params: {
+        mode: 'new',
+        family: 'helium',
+        effort: 'medium',
+        useRoleCard: '1'
+      }
+    })
+  },
+
+  openNewSession() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    router.push({
+      uri: 'pages/new'
+    })
+  },
+
+  openActiveSessions() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    router.push({
+      uri: 'pages/sessions',
+      params: { tab: 'active' }
+    })
+  },
+
+  openArchivedSessions() {
+    const bridge = getBridge(this)
+    bridge.hapticTap('short')
+    router.push({
+      uri: 'pages/sessions',
+      params: { tab: 'archived' }
+    })
+  }
+}
+</script>
+
+<style>
+.page {
+  width: 336px;
+  height: 480px;
+  background-color: #000000;
+  padding-top: 12px;
+  padding-bottom: 14px;
+  padding-left: 12px;
+  padding-right: 12px;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.top-pill {
+  width: 312px;
+  height: 40px;
+  background-color: #0c1322;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #1e293b;
+  border-radius: 20px;
+  padding-left: 12px;
+  padding-right: 6px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ble-row {
+  flex-direction: row;
+  align-items: center;
+}
+
+.ble-label {
+  font-size: 18px;
+  font-weight: bold;
+  lines: 1;
+}
+
+.sep-dot {
+  font-size: 18px;
+  color: #475569;
+  margin-left: 5px;
+  margin-right: 5px;
+}
+
+.dev-count {
+  font-size: 18px;
+  font-weight: bold;
+  color: #38bdf8;
+  lines: 1;
+}
+
+.refresh-btn {
+  width: 32px;
+  height: 30px;
+  border-radius: 15px;
+  background-color: #162238;
+  justify-content: center;
+  align-items: center;
+}
+
+.refresh-icon {
+  font-size: 20px;
+  font-weight: bold;
+  color: #7dd3fc;
+}
+
+.hero-card {
+  width: 312px;
+  height: 108px;
+  border-radius: 20px;
+  padding-top: 10px;
+  padding-bottom: 10px;
+  padding-left: 14px;
+  padding-right: 14px;
+  flex-direction: column;
+  justify-content: space-between;
+  border-width: 2px;
+  border-style: solid;
+}
+
+.hero-cyan {
+  background-color: #07192b;
+  border-color: #0ea5e9;
+}
+
+.hero-violet {
+  background-color: #170d2e;
+  border-color: #a855f7;
+}
+
+.hero-teal {
+  background-color: #062224;
+  border-color: #14b8a6;
+}
+
+.hero-magenta {
+  background-color: #220b2c;
+  border-color: #e879f9;
+}
+
+.hero-amber {
+  background-color: #271705;
+  border-color: #f59e0b;
+}
+
+.hero-rose {
+  background-color: #2a0a14;
+  border-color: #f43f5e;
+}
+
+.hero-emerald {
+  background-color: #062417;
+  border-color: #22c55e;
+}
+
+.hero-top-row {
+  width: 280px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.hero-kicker {
+  font-size: 16px;
+  color: #94a3b8;
+  lines: 1;
+}
+
+.hero-sub-pill {
+  font-size: 16px;
+  font-weight: bold;
+  color: #f0abfc;
+  background-color: #3b0764;
+  padding-left: 8px;
+  padding-right: 8px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  border-radius: 10px;
+}
+
+.hero-badge {
+  font-size: 30px;
+  font-weight: bold;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.hero-sub {
+  font-size: 18px;
+  color: #cbd5e1;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.quota-card {
+  width: 312px;
+  height: 116px;
+  background-color: #0b1220;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #1e293b;
+  border-radius: 18px;
+  padding-top: 10px;
+  padding-bottom: 10px;
+  padding-left: 14px;
+  padding-right: 14px;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.quota-block {
+  width: 282px;
+  flex-direction: column;
+}
+
+.quota-block-bottom {
+  margin-top: 6px;
+}
+
+.quota-head {
+  width: 282px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.quota-name {
+  font-size: 19px;
+  font-weight: bold;
+}
+
+.quota-nums {
+  font-size: 18px;
+  color: #cbd5e1;
+}
+
+.quota-bars-row {
+  width: 282px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.bar-track {
+  width: 136px;
+  height: 10px;
+  background-color: #1e293b;
+  border-radius: 5px;
+  flex-direction: row;
+  align-items: center;
+}
+
+.bar-track-right {
+  margin-left: 10px;
+}
+
+.bar-fill {
+  height: 10px;
+  border-radius: 5px;
+}
+
+.fill-cyan {
+  background-color: #38bdf8;
+}
+
+.fill-violet {
+  background-color: #a78bfa;
+}
+
+.fill-amber {
+  background-color: #fbbf24;
+}
+
+.fill-rose {
+  background-color: #fb7185;
+}
+
+.grid-wrap {
+  width: 312px;
+  height: 158px;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.grid-row {
+  width: 312px;
+  height: 75px;
+  flex-direction: row;
+  justify-content: space-between;
+}
+
+.grid-row-bottom {
+  margin-top: 8px;
+}
+
+.tile {
+  width: 152px;
+  height: 75px;
+  border-radius: 18px;
+  padding-top: 10px;
+  padding-bottom: 10px;
+  padding-left: 10px;
+  padding-right: 10px;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  border-width: 2px;
+  border-style: solid;
+}
+
+.tile-voice {
+  background-color: #082f49;
+  border-color: #38bdf8;
+}
+
+.tile-new {
+  background-color: #1e103c;
+  border-color: #a855f7;
+}
+
+.tile-active {
+  background-color: #0c192c;
+  border-color: #1e3a5f;
+}
+
+.tile-archived {
+  background-color: #18141c;
+  border-color: #3f2e21;
+}
+
+.tile-title {
+  font-size: 20px;
+  font-weight: bold;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.tile-hint {
+  font-size: 16px;
+  margin-top: 4px;
+  lines: 1;
+}
+
+.txt-white {
+  color: #f8fafc;
+}
+
+.txt-green {
+  color: #4ade80;
+}
+
+.txt-emerald {
+  color: #34d399;
+}
+
+.txt-amber {
+  color: #fbbf24;
+}
+
+.txt-cyan {
+  color: #38bdf8;
+}
+
+.txt-cyan-soft {
+  color: #7dd3fc;
+}
+
+.txt-violet {
+  color: #c084fc;
+}
+
+.txt-violet-soft {
+  color: #d8b4fe;
+}
+
+.txt-teal {
+  color: #2dd4bf;
+}
+
+.txt-magenta {
+  color: #f0abfc;
+}
+
+.txt-rose {
+  color: #fb7185;
+}
+
+.txt-muted {
+  color: #94a3b8;
+}
+</style>

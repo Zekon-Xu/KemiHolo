@@ -703,6 +703,8 @@ let mediaWatcherProc: ChildProcess | null = null;
 let completionSignalSeq = 0;
 let activeMainAgentState: PetState = 'idle';
 let activeMainAgentUpdatedAt = 0;
+let mainWaitingInputEnteredAt = 0;
+let mainAskQuestionResolvedAt = 0;
 let mainTurnDelegatedToSubagent = false;
 let mainHandoffGraceUntil = 0;
 let currentRespondingRootId: string | null = null;
@@ -864,10 +866,13 @@ function inspectMainTranscriptTail(rootId: string, nowTs: number): {
     if (lastEntry.source === 'MODEL' && lastEntry.type === 'PLANNER_RESPONSE') {
       const toolCalls = Array.isArray(lastEntry.tool_calls) ? lastEntry.tool_calls : [];
       if (toolCalls.some((tc) => tc?.name === 'ask_question')) {
-        out.waitingForUser = true;
+        const entryTs = Math.max(Date.parse(lastEntry.created_at || '') || 0, st.mtimeMs);
+        if (nowTs - entryTs >= 1500 && entryTs > mainAskQuestionResolvedAt) {
+          out.waitingForUser = true;
+        }
       } else if (
         (typeof lastEntry.content === 'string' && lastEntry.content.trim().length > 0) ||
-        toolCalls.some((tc) => tc?.name && tc.name !== 'update_focus')
+        toolCalls.some((tc) => tc?.name && tc.name !== 'update_focus' && tc.name !== 'update_steps')
       ) {
         out.hasStreamingOutput = true;
       }
@@ -5364,6 +5369,77 @@ function isSystemSwarmDaemonConversation(convId: string): boolean {
   return false;
 }
 
+function isSubagentWaitingOnBackgroundTask(subId: string, nowTs = Date.now()): boolean {
+  const clean = (subId || '').trim();
+  if (!CONVERSATION_UUID_RE.test(clean)) return false;
+  const candidates = [
+    path.join(os.homedir(), '.gemini', 'antigravity', 'brain', clean, '.system_generated', 'logs', 'transcript.jsonl'),
+    path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', clean, '.system_generated', 'logs', 'transcript.jsonl'),
+  ];
+  for (const fp of candidates) {
+    try {
+      if (!fs.existsSync(fp)) continue;
+      const st = fs.statSync(fp);
+      if (st.size <= 0 || nowTs - st.mtimeMs > 10 * 60_000) continue;
+      const readLen = Math.min(4096, st.size);
+      const fd = fs.openSync(fp, 'r');
+      const buf = Buffer.alloc(readLen);
+      const bytesRead = fs.readSync(fd, buf, 0, readLen, st.size - readLen);
+      fs.closeSync(fd);
+      if (bytesRead <= 0) continue;
+      const lines = buf
+        .subarray(0, bytesRead)
+        .toString('utf8')
+        .split(/\r?\n/)
+        .filter((l) => l.trim().startsWith('{'));
+      const entries: Array<{
+        content?: string;
+        tool_calls?: Array<{ name?: string; arguments?: unknown; args?: unknown }>;
+      }> = [];
+      for (const line of lines) {
+        try {
+          entries.push(JSON.parse(line));
+        } catch {
+          // ignore partial leading line
+        }
+      }
+      let bgIdx = -1;
+      let taskId = '';
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const c = typeof entries[i]?.content === 'string' ? entries[i].content! : '';
+        if (c.includes('Tool is running as a background task')) {
+          bgIdx = i;
+          const m = /Tool is running as a background task with task id:\s*(\S+)/.exec(c);
+          taskId = m ? m[1] : '';
+          break;
+        }
+      }
+      if (bgIdx < 0) return false;
+      for (let j = bgIdx + 1; j < entries.length; j++) {
+        const e = entries[j];
+        const c = typeof e?.content === 'string' ? e.content : '';
+        const tcs = Array.isArray(e?.tool_calls) ? e.tool_calls : [];
+        if ((taskId && c.includes(taskId)) || /Task id "[^"]+" finished/i.test(c)) {
+          return false;
+        }
+        if (tcs.some((tc) => tc?.name === 'swarm_wait')) {
+          return false;
+        }
+        if (
+          c.includes('[done]') ||
+          tcs.some((tc) => JSON.stringify(tc?.arguments ?? tc?.args ?? '').includes('[done]'))
+        ) {
+          return false;
+        }
+      }
+      return true;
+    } catch {
+      // ignore transient read error
+    }
+  }
+  return false;
+}
+
 function purgeIdFromAllSubagentMaps(convId: string): void {
   if (!convId) return;
   for (const subMap of activeSubagentsByRoot.values()) {
@@ -5375,7 +5451,7 @@ function pruneActiveSubagents(now: number): void {
   for (const [rootKey, subMap] of activeSubagentsByRoot.entries()) {
     for (const [subId, ts] of subMap.entries()) {
       if (
-        now - ts > 30_000 ||
+        (now - ts > 30_000 && !isSubagentWaitingOnBackgroundTask(subId, now)) ||
         subId === rootKey ||
         subId === currentRespondingRootId ||
         knownMainConversationIds.has(subId) ||
@@ -5402,8 +5478,15 @@ function getActiveSubagentMapForRoot(rootId: string | null, create = false): Map
 
 function getHookActiveSubagentCountForCurrentRoot(now: number): number {
   pruneActiveSubagents(now);
-  const key = (currentRespondingRootId || SUBAGENT_ROOT_FALLBACK_KEY).trim();
-  return activeSubagentsByRoot.get(key)?.size ?? 0;
+  const unionSubIds = new Set<string>();
+  for (const subMap of activeSubagentsByRoot.values()) {
+    for (const subId of subMap.keys()) {
+      if (!knownMainConversationIds.has(subId) && !isSystemSwarmDaemonConversation(subId)) {
+        unionSubIds.add(subId);
+      }
+    }
+  }
+  return unionSubIds.size;
 }
 
 interface LsConversationBrief {
@@ -5572,152 +5655,224 @@ async function reconcileLiveSubagentCountFromLs(force = false): Promise<number> 
       eventServer?.broadcast({ type: 'agy_status', payload: agyStatus });
     }
 
-    const runningRoots = topConvs.filter((c) => c.state?.runState === 'RUN_STATE_RUNNING');
-    let candidateRootIds: string[] = [];
+    const runningRoots = topConvs.filter((c) => {
+      const pid = String(c?.metadata?.parentConversationId || '').trim();
+      const rid = String(c?.metadata?.rootConversationId || '').trim();
+      const cid = String(c?.id || '').trim();
+      const isTopRoot = Boolean(cid) && !pid && (!rid || rid === cid);
+      return isTopRoot && c.state?.runState === 'RUN_STATE_RUNNING';
+    });
 
-    if (runningRoots.length > 0) {
+    const candidateRootSet = new Set<string>();
+    const pushCandidateRoot = (id: string | null | undefined) => {
+      const clean = String(id || '').trim();
       if (
-        currentRespondingRootId &&
-        runningRoots.some((r) => r.id === currentRespondingRootId)
+        clean &&
+        clean !== SUBAGENT_ROOT_FALLBACK_KEY &&
+        CONVERSATION_UUID_RE.test(clean) &&
+        !isSystemSwarmDaemonConversation(clean)
       ) {
-        candidateRootIds = [
-          currentRespondingRootId,
-          ...runningRoots.map((r) => String(r.id)).filter((id) => id !== currentRespondingRootId),
-        ];
-      } else {
-        candidateRootIds = runningRoots.map((r) => String(r.id));
+        candidateRootSet.add(clean);
       }
-    } else {
-      const topIds = topConvs.slice(0, 3).map((c) => String(c.id));
-      candidateRootIds = currentRespondingRootId
-        ? [currentRespondingRootId, ...topIds.filter((id) => id !== currentRespondingRootId)]
-        : topIds;
+    };
+
+    if (
+      currentRespondingRootId &&
+      runningRoots.some((r) => r.id === currentRespondingRootId)
+    ) {
+      pushCandidateRoot(currentRespondingRootId);
+    }
+    for (const r of runningRoots) {
+      pushCandidateRoot(r.id);
+    }
+    if (currentRespondingRootId) {
+      pushCandidateRoot(currentRespondingRootId);
+    }
+    for (const tc of topConvs.slice(0, 6)) {
+      const pid = String(tc?.metadata?.parentConversationId || '').trim();
+      const rid = String(tc?.metadata?.rootConversationId || '').trim();
+      const cid = String(tc?.id || '').trim();
+      if (!pid && (!rid || rid === cid)) {
+        pushCandidateRoot(cid);
+      }
+    }
+    for (const rootKey of activeSubagentsByRoot.keys()) {
+      pushCandidateRoot(rootKey);
     }
 
-    let chosenRootId: string | null = candidateRootIds[0] ?? currentRespondingRootId;
-    let chosenRootIsRunning = false;
+    const candidateRootIds = Array.from(candidateRootSet).slice(0, 8);
+    const checkTs = Date.now();
+
+    const perRootResults = await Promise.all(
+      candidateRootIds.map(async (rootId) => {
+        const childRes = await postLocalJson(
+          `http://${ls.address}/product.v1.ConversationService/ListConversations`,
+          { pageSize: 100, parentConversationId: rootId, includeArchived: false },
+          headers,
+          1600
+        );
+        const children: LsConversationBrief[] =
+          childRes.ok && Array.isArray(childRes.data?.conversations)
+            ? (childRes.data.conversations as LsConversationBrief[])
+            : [];
+
+        const activeForRoot: string[] = [];
+        const idleForRoot: string[] = [];
+        for (const ch of children) {
+          const cid = String(ch?.id || '').trim();
+          if (!cid || cid === rootId || knownMainConversationIds.has(cid)) continue;
+          const tags = Array.isArray(ch?.metadata?.tags) ? ch.metadata!.tags! : [];
+          if (tags.includes('kemi-quick-ask')) continue;
+          if (isSystemSwarmDaemonConversation(cid)) continue;
+          const pId = String(ch?.metadata?.parentConversationId || '').trim();
+          const rId = String(ch?.metadata?.rootConversationId || '').trim();
+          if (rId !== rootId && pId !== rootId) continue;
+          if (
+            ch?.state?.runState === 'RUN_STATE_RUNNING' ||
+            isSubagentWaitingOnBackgroundTask(cid, checkTs)
+          ) {
+            activeForRoot.push(cid);
+          } else {
+            idleForRoot.push(cid);
+          }
+        }
+
+        if (activeForRoot.length > 0) {
+          const directParents = [...activeForRoot];
+          const nestedLists = await Promise.all(
+            directParents.slice(0, 6).map((parentId) =>
+              postLocalJson(
+                `http://${ls.address}/product.v1.ConversationService/ListConversations`,
+                { pageSize: 30, parentConversationId: parentId, includeArchived: false },
+                headers,
+                1200
+              )
+            )
+          );
+          for (const nr of nestedLists) {
+            const grandChildren: LsConversationBrief[] =
+              nr.ok && Array.isArray(nr.data?.conversations)
+                ? (nr.data.conversations as LsConversationBrief[])
+                : [];
+            for (const gc of grandChildren) {
+              const gcid = String(gc?.id || '').trim();
+              const tags = Array.isArray(gc?.metadata?.tags) ? gc.metadata!.tags! : [];
+              if (
+                !gcid ||
+                gcid === rootId ||
+                knownMainConversationIds.has(gcid) ||
+                tags.includes('kemi-quick-ask') ||
+                isSystemSwarmDaemonConversation(gcid)
+              ) {
+                continue;
+              }
+              if (
+                gc?.state?.runState === 'RUN_STATE_RUNNING' ||
+                isSubagentWaitingOnBackgroundTask(gcid, checkTs)
+              ) {
+                activeForRoot.push(gcid);
+              } else {
+                idleForRoot.push(gcid);
+              }
+            }
+          }
+        }
+
+        const rootObj = topConvs.find((c) => c.id === rootId);
+        const isRootRunning = rootObj?.state?.runState === 'RUN_STATE_RUNNING';
+        return {
+          rootId,
+          isRootRunning: Boolean(isRootRunning),
+          activeForRoot,
+          idleForRoot,
+        };
+      })
+    );
+
     const runningSubIds = new Set<string>();
     const explicitlyIdleSubIds = new Set<string>();
+    const subCountByRoot = new Map<string, number>();
+    const curSyncTs = Date.now();
 
-    for (const rootId of candidateRootIds.slice(0, 3)) {
-      const childRes = await postLocalJson(
-        `http://${ls.address}/product.v1.ConversationService/ListConversations`,
-        { pageSize: 100, parentConversationId: rootId, includeArchived: false },
-        headers,
-        1600
-      );
-      const children: LsConversationBrief[] =
-        childRes.ok && Array.isArray(childRes.data?.conversations)
-          ? (childRes.data.conversations as LsConversationBrief[])
-          : [];
+    for (const res of perRootResults) {
+      knownMainConversationIds.add(res.rootId);
+      purgeIdFromAllSubagentMaps(res.rootId);
 
-      const activeDirectChildren: string[] = [];
-      const idleDirectChildren: string[] = [];
-      for (const ch of children) {
-        const cid = String(ch?.id || '').trim();
-        if (!cid || cid === rootId || knownMainConversationIds.has(cid)) continue;
-        const tags = Array.isArray(ch?.metadata?.tags) ? ch.metadata!.tags! : [];
-        if (tags.includes('kemi-quick-ask')) continue;
-        if (isSystemSwarmDaemonConversation(cid)) continue;
-        const pId = String(ch?.metadata?.parentConversationId || '').trim();
-        const rId = String(ch?.metadata?.rootConversationId || '').trim();
-        if (rId !== rootId && pId !== rootId) continue;
-        if (ch?.state?.runState === 'RUN_STATE_RUNNING') {
-          activeDirectChildren.push(cid);
-        } else {
-          idleDirectChildren.push(cid);
-        }
+      const rootSubSet = new Set<string>(res.activeForRoot);
+      for (const id of res.idleForRoot) {
+        explicitlyIdleSubIds.add(id);
       }
 
-      // Also check nested helper subagents under any active child (up to 6)
-      if (activeDirectChildren.length > 0) {
-        const nestedLists = await Promise.all(
-          activeDirectChildren.slice(0, 6).map((parentId) =>
-            postLocalJson(
-              `http://${ls.address}/product.v1.ConversationService/ListConversations`,
-              { pageSize: 30, parentConversationId: parentId, includeArchived: false },
-              headers,
-              1200
-            )
-          )
-        );
-        for (const nr of nestedLists) {
-          const grandChildren: LsConversationBrief[] =
-            nr.ok && Array.isArray(nr.data?.conversations)
-              ? (nr.data.conversations as LsConversationBrief[])
-              : [];
-          for (const gc of grandChildren) {
-            const gcid = String(gc?.id || '').trim();
-            const tags = Array.isArray(gc?.metadata?.tags) ? gc.metadata!.tags! : [];
-            if (
-              !gcid ||
-              gcid === rootId ||
-              knownMainConversationIds.has(gcid) ||
-              tags.includes('kemi-quick-ask') ||
-              isSystemSwarmDaemonConversation(gcid)
-            ) {
-              continue;
-            }
-            if (gc?.state?.runState === 'RUN_STATE_RUNNING') {
-              activeDirectChildren.push(gcid);
-            } else {
-              idleDirectChildren.push(gcid);
-            }
+      const hookMap = activeSubagentsByRoot.get(res.rootId);
+      if (hookMap) {
+        for (const [subId, ts] of hookMap.entries()) {
+          if (
+            subId === res.rootId ||
+            knownMainConversationIds.has(subId) ||
+            isSystemSwarmDaemonConversation(subId) ||
+            explicitlyIdleSubIds.has(subId)
+          ) {
+            hookMap.delete(subId);
+          } else if (curSyncTs - ts <= 15_000 || isSubagentWaitingOnBackgroundTask(subId, curSyncTs)) {
+            rootSubSet.add(subId);
           }
         }
       }
 
-      const rootObj = topConvs.find((c) => c.id === rootId);
-      const isRootRunning = rootObj?.state?.runState === 'RUN_STATE_RUNNING';
+      if (rootSubSet.size > 0) {
+        const syncMap = getActiveSubagentMapForRoot(res.rootId, true)!;
+        for (const id of rootSubSet) {
+          runningSubIds.add(id);
+          if (!syncMap.has(id)) {
+            syncMap.set(id, curSyncTs);
+          }
+        }
+      }
+      subCountByRoot.set(res.rootId, rootSubSet.size);
+    }
 
-      if (activeDirectChildren.length > 0 || isRootRunning || rootId === candidateRootIds[0]) {
-        chosenRootId = rootId;
-        chosenRootIsRunning = Boolean(isRootRunning);
-        runningSubIds.clear();
-        explicitlyIdleSubIds.clear();
-        for (const id of activeDirectChildren) runningSubIds.add(id);
-        for (const id of idleDirectChildren) explicitlyIdleSubIds.add(id);
-        if (activeDirectChildren.length > 0 || isRootRunning) {
-          break;
+    // Include any recent fallback hook subagents whose root wasn't in candidateRootIds
+    for (const [rootKey, hookMap] of activeSubagentsByRoot.entries()) {
+      if (subCountByRoot.has(rootKey)) continue;
+      for (const [subId, ts] of hookMap.entries()) {
+        if (
+          knownMainConversationIds.has(subId) ||
+          isSystemSwarmDaemonConversation(subId) ||
+          explicitlyIdleSubIds.has(subId)
+        ) {
+          hookMap.delete(subId);
+        } else if (curSyncTs - ts <= 15_000 || isSubagentWaitingOnBackgroundTask(subId, curSyncTs)) {
+          runningSubIds.add(subId);
         }
       }
     }
+
+    const anyMainRootIsRunning =
+      runningRoots.length > 0 || perRootResults.some((r) => r.isRootRunning);
+    let chosenRootId: string | null = null;
+    if (
+      currentRespondingRootId &&
+      perRootResults.some((r) => r.rootId === currentRespondingRootId && r.isRootRunning)
+    ) {
+      chosenRootId = currentRespondingRootId;
+    } else if (runningRoots.length > 0) {
+      chosenRootId = String(runningRoots[0].id);
+    } else if (
+      currentRespondingRootId &&
+      (subCountByRoot.get(currentRespondingRootId) ?? 0) > 0
+    ) {
+      chosenRootId = currentRespondingRootId;
+    } else {
+      const firstWithSubs = perRootResults.find((r) => (subCountByRoot.get(r.rootId) ?? 0) > 0);
+      chosenRootId = firstWithSubs?.rootId ?? candidateRootIds[0] ?? currentRespondingRootId;
+    }
+    const chosenRootIsRunning = anyMainRootIsRunning;
 
     if (chosenRootId) {
       currentRespondingRootId = chosenRootId;
       knownMainConversationIds.add(chosenRootId);
       purgeIdFromAllSubagentMaps(chosenRootId);
       runningSubIds.delete(chosenRootId);
-      const hookMap = activeSubagentsByRoot.get(chosenRootId);
-      if (hookMap) {
-        const curTs = Date.now();
-        for (const [subId, ts] of hookMap.entries()) {
-          if (
-            subId === chosenRootId ||
-            knownMainConversationIds.has(subId) ||
-            isSystemSwarmDaemonConversation(subId) ||
-            explicitlyIdleSubIds.has(subId)
-          ) {
-            hookMap.delete(subId);
-          } else if (curTs - ts <= 12_000) {
-            runningSubIds.add(subId);
-          }
-        }
-      }
-      if (runningSubIds.size > 0) {
-        const syncMap = getActiveSubagentMapForRoot(chosenRootId, true)!;
-        const curTs = Date.now();
-        for (const id of runningSubIds) {
-          if (
-            id !== chosenRootId &&
-            !knownMainConversationIds.has(id) &&
-            !isSystemSwarmDaemonConversation(id) &&
-            !syncMap.has(id)
-          ) {
-            syncMap.set(id, curTs);
-          }
-        }
-      }
     }
 
     const nextCount = runningSubIds.size;
@@ -5794,6 +5949,13 @@ async function reconcileLiveSubagentCountFromLs(force = false): Promise<number> 
           transcriptInspection.waitingForUser
         ) {
           // Rule 4: Waiting for user confirmation / question
+          if (
+            petState.state !== 'waiting_input' ||
+            activeMainAgentState !== 'waiting_input' ||
+            mainWaitingInputEnteredAt === 0
+          ) {
+            mainWaitingInputEnteredAt = nowTs;
+          }
           activeMainAgentState = 'waiting_input';
           nextState = 'waiting_input';
           nextIcon = 'question';
@@ -5832,7 +5994,7 @@ async function reconcileLiveSubagentCountFromLs(force = false): Promise<number> 
           nextIcon = 'star';
           nextMessage =
             nextCount > 0
-              ? `当前项目 ${nextCount} 个子智能体并行协同中`
+              ? `所有运行会话共 ${nextCount} 个子智能体并行协同中`
               : '主会话已完成交接，子智能体继续执行中…';
           if (effectiveSubs > nextCount) {
             liveProjectSubagentCount = effectiveSubs;
@@ -5852,6 +6014,10 @@ async function reconcileLiveSubagentCountFromLs(force = false): Promise<number> 
           nextMessage = 'Kemi ready';
         }
       }
+    }
+
+    if (!isManualControlLocked && nextState !== 'waiting_input') {
+      mainWaitingInputEnteredAt = 0;
     }
 
     const displayCount = Math.max(nextCount, !isManualControlLocked && nextState === 'subagents' && nowTs < mainHandoffGraceUntil ? 1 : 0);
@@ -5875,9 +6041,12 @@ async function reconcileLiveSubagentCountFromLs(force = false): Promise<number> 
       sendToAllWindows('kemi:pet-state-changed', petState);
       eventServer?.broadcast({ type: 'event', payload: petState });
       if (stateChanged && !isManualControlLocked) {
+        const perChosenSubCount = chosenRootId
+          ? (subCountByRoot.get(chosenRootId) ?? displayCount)
+          : displayCount;
         syncAutoStateToLocalNodeAgent(nextState, {
           conversationId: chosenRootId,
-          subagentCount: displayCount,
+          subagentCount: perChosenSubCount,
           icon: nextIcon,
           message: nextMessage,
         });
@@ -5928,6 +6097,40 @@ function handleEventPayload(payload: EventPayload): PetRuntimeState {
   if (payloadConvId && payload.source === 'agy-hook' && isSystemSwarmDaemonConversation(payloadConvId)) {
     return petState;
   }
+
+  const isManualControlClick = payload.source === 'control';
+  const isManualTestClick = payload.source === 'control-test';
+  const hookName = String(
+    payload.hookEventName || (payload as { event?: string }).event || ''
+  ).trim();
+  const toolName = String(payload.toolName || '').trim();
+
+  if (actorRole === 'main') {
+    if (
+      (hookName === 'PostToolUse' && toolName === 'ask_question') ||
+      hookName === 'PreInvocation' ||
+      hookName === 'Stop'
+    ) {
+      mainWaitingInputEnteredAt = 0;
+      mainAskQuestionResolvedAt = now;
+    } else if (
+      !isManualControlClick &&
+      !isManualTestClick &&
+      mainWaitingInputEnteredAt > 0 &&
+      now - mainWaitingInputEnteredAt < 2500 &&
+      (hookName === 'PreToolUse' ||
+        hookName === 'PostToolUse' ||
+        toolName === 'update_focus' ||
+        toolName === 'update_steps') &&
+      toolName !== 'ask_question' &&
+      (incomingState === 'thinking' || incomingState === 'working')
+    ) {
+      // Sticky `waiting_input` guard: ignore parallel non-ask_question PreToolUse/PostToolUse
+      // thinking/working hooks within 2500ms of entering `waiting_input`.
+      return petState;
+    }
+  }
+
   if (actorRole === 'main' && payloadConvId) {
     knownMainConversationIds.add(payloadConvId);
     purgeIdFromAllSubagentMaps(payloadConvId);
@@ -5963,8 +6166,6 @@ function handleEventPayload(payload: EventPayload): PetRuntimeState {
     }
   }
 
-  const isManualControlClick = payload.source === 'control';
-  const isManualTestClick = payload.source === 'control-test';
   if (isManualControlClick && (settings.stateControlMode ?? 'auto') !== 'manual') {
     applySettingsPatch({ stateControlMode: 'manual' });
   }
@@ -6065,6 +6266,7 @@ function handleEventPayload(payload: EventPayload): PetRuntimeState {
     } else {
       activeMainAgentState = 'idle';
       activeMainAgentUpdatedAt = now;
+      mainWaitingInputEnteredAt = 0;
       mainTranscriptWatch.wasMainRunning = false;
     }
 
@@ -6291,6 +6493,17 @@ function handleEventPayload(payload: EventPayload): PetRuntimeState {
 
   // 3. Main Agent (`actorRole === 'main'`) or Manual Control Panel Event
   if (actorRole === 'main' && !isManualControlClick) {
+    if (incomingState === 'waiting_input') {
+      if (
+        petState.state !== 'waiting_input' ||
+        activeMainAgentState !== 'waiting_input' ||
+        mainWaitingInputEnteredAt === 0
+      ) {
+        mainWaitingInputEnteredAt = now;
+      }
+    } else {
+      mainWaitingInputEnteredAt = 0;
+    }
     activeMainAgentState = incomingState;
     activeMainAgentUpdatedAt = now;
     mainTranscriptWatch.lastProgressAt = now;

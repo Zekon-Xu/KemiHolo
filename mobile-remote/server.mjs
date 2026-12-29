@@ -897,6 +897,35 @@ function recordHookActivity(body) {
   const hookEventName = String(body.hookEventName || body.event || '').trim().slice(0, 40);
   const convId = String(body.conversationId || '').trim();
   const rootConvId = String(body.rootConversationId || '').trim();
+  if (toolName === 'update_focus' || toolName === 'update_steps') {
+    return (
+      (convId && liveHookStates.get(convId)) ||
+      (rootConvId && liveHookStates.get(rootConvId)) ||
+      latestNodeHookActivity
+    );
+  }
+  const nowMs = Date.now();
+  const prevEntry =
+    (convId && liveHookStates.get(convId)) ||
+    (rootConvId && liveHookStates.get(rootConvId)) ||
+    null;
+  if (actorRole === 'main' && prevEntry) {
+    if (
+      (hookEventName === 'PostToolUse' && toolName === 'ask_question') ||
+      hookEventName === 'PreInvocation' ||
+      hookEventName === 'Stop'
+    ) {
+      prevEntry.waitingEnteredAtMs = 0;
+    } else if (
+      prevEntry.state === 'waiting_input' &&
+      nowMs - (prevEntry.waitingEnteredAtMs || prevEntry.updatedAtMs || 0) < 2500 &&
+      (hookEventName === 'PreToolUse' || hookEventName === 'PostToolUse') &&
+      toolName !== 'ask_question' &&
+      (state === 'thinking' || state === 'working')
+    ) {
+      return prevEntry;
+    }
+  }
   if (actorRole === 'main' && convId) {
     if (hookEventName === 'PreInvocation') {
       hubMainDelegatedTurns.delete(convId);
@@ -934,8 +963,14 @@ function recordHookActivity(body) {
     toolName,
     subagentCount,
     hookEventName,
-    updatedAtMs: Date.now(),
-    updatedAt: new Date().toISOString(),
+    waitingEnteredAtMs:
+      state === 'waiting_input'
+        ? prevEntry?.state === 'waiting_input' && prevEntry.waitingEnteredAtMs
+          ? prevEntry.waitingEnteredAtMs
+          : nowMs
+        : 0,
+    updatedAtMs: nowMs,
+    updatedAt: new Date(nowMs).toISOString(),
   };
 
   if (convId) liveHookStates.set(convId, entry);
@@ -1518,6 +1553,66 @@ function isSystemSwarmDaemonConversation(convId) {
   return false;
 }
 
+function isSubagentWaitingOnBackgroundTask(subId, nowTs = Date.now()) {
+  if (!subId || !CONVERSATION_ID_RE.test(subId)) return false;
+  for (const bDir of BRAIN_DIRS) {
+    const fp = path.join(bDir, subId, '.system_generated', 'logs', 'transcript.jsonl');
+    try {
+      if (!fs.existsSync(fp)) continue;
+      const st = fs.statSync(fp);
+      if (st.size <= 0 || nowTs - st.mtimeMs > 10 * 60 * 1000) continue;
+      const readLen = Math.min(4096, st.size);
+      const fd = fs.openSync(fp, 'r');
+      const buf = Buffer.alloc(readLen);
+      const bytesRead = fs.readSync(fd, buf, 0, readLen, st.size - readLen);
+      fs.closeSync(fd);
+      if (bytesRead <= 0) continue;
+      const lines = buf
+        .subarray(0, bytesRead)
+        .toString('utf8')
+        .split(/\r?\n/)
+        .filter((l) => l.trim().startsWith('{'));
+      const entries = [];
+      for (const line of lines) {
+        try {
+          entries.push(JSON.parse(line));
+        } catch {}
+      }
+      let bgIdx = -1;
+      let taskId = '';
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const c = typeof entries[i]?.content === 'string' ? entries[i].content : '';
+        if (c.includes('Tool is running as a background task')) {
+          bgIdx = i;
+          const m = /Tool is running as a background task with task id:\s*(\S+)/.exec(c);
+          taskId = m ? m[1] : '';
+          break;
+        }
+      }
+      if (bgIdx < 0) return false;
+      for (let j = bgIdx + 1; j < entries.length; j++) {
+        const e = entries[j];
+        const c = typeof e?.content === 'string' ? e.content : '';
+        const tcs = Array.isArray(e?.tool_calls) ? e.tool_calls : [];
+        if ((taskId && c.includes(taskId)) || /Task id "[^"]+" finished/i.test(c)) {
+          return false;
+        }
+        if (tcs.some((tc) => tc?.name === 'swarm_wait')) {
+          return false;
+        }
+        if (
+          c.includes('[done]') ||
+          tcs.some((tc) => JSON.stringify(tc?.arguments ?? tc?.args ?? '').includes('[done]'))
+        ) {
+          return false;
+        }
+      }
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
 async function countRunningChildSubagents(rootId) {
   if (!rootId) return 0;
   try {
@@ -1527,17 +1622,45 @@ async function countRunningChildSubagents(rootId) {
       includeArchived: false,
     });
     if (!childRes.ok || !Array.isArray(childRes.data?.conversations)) return 0;
-    return childRes.data.conversations.filter((ch) => {
+    const nowTs = Date.now();
+    const activeIds = new Set();
+    const directActiveIds = [];
+    for (const ch of childRes.data.conversations) {
       const cid = String(ch?.id || '').trim();
       const tags = Array.isArray(ch?.metadata?.tags) ? ch.metadata.tags : [];
-      return (
-        cid &&
-        cid !== rootId &&
-        !tags.includes('kemi-quick-ask') &&
-        ch?.state?.runState === 'RUN_STATE_RUNNING' &&
-        !isSystemSwarmDaemonConversation(cid)
+      if (!cid || cid === rootId || tags.includes('kemi-quick-ask') || isSystemSwarmDaemonConversation(cid)) {
+        continue;
+      }
+      if (ch?.state?.runState === 'RUN_STATE_RUNNING' || isSubagentWaitingOnBackgroundTask(cid, nowTs)) {
+        activeIds.add(cid);
+        directActiveIds.push(cid);
+      }
+    }
+    if (directActiveIds.length > 0) {
+      const nestedLists = await Promise.all(
+        directActiveIds.slice(0, 6).map((parentId) =>
+          callConversationService('ListConversations', {
+            pageSize: 30,
+            parentConversationId: parentId,
+            includeArchived: false,
+          }),
+        ),
       );
-    }).length;
+      for (const nr of nestedLists) {
+        const grandChildren = nr.ok && Array.isArray(nr.data?.conversations) ? nr.data.conversations : [];
+        for (const gc of grandChildren) {
+          const gcid = String(gc?.id || '').trim();
+          const tags = Array.isArray(gc?.metadata?.tags) ? gc.metadata.tags : [];
+          if (!gcid || gcid === rootId || tags.includes('kemi-quick-ask') || isSystemSwarmDaemonConversation(gcid)) {
+            continue;
+          }
+          if (gc?.state?.runState === 'RUN_STATE_RUNNING' || isSubagentWaitingOnBackgroundTask(gcid, nowTs)) {
+            activeIds.add(gcid);
+          }
+        }
+      }
+    }
+    return activeIds.size;
   } catch {
     return 0;
   }
@@ -1560,7 +1683,7 @@ async function getLocalSessions() {
         const isArchived = Boolean(conv.annotations?.archived);
         const isCandidateActive =
           !isArchived &&
-          (idx < 3 ||
+          (idx < 8 ||
             conv.state?.runState === 'RUN_STATE_RUNNING' ||
             Boolean(getFreshActivity(liveHookStates.get(conv.id))));
         const [brainInfo, activeSubCount] = await Promise.all([
@@ -1626,8 +1749,13 @@ async function getLocalSessions() {
     enriched.sort((a, b) => (Date.parse(b.updateTime || '') || 0) - (Date.parse(a.updateTime || '') || 0));
     const attached = attachLiveHookActivities(enriched);
     for (const s of attached) {
-      if (s.subagentCount > 0 && s.liveActivity) {
-        s.liveActivity.subagentCount = s.subagentCount;
+      if (s.liveActivity) {
+        const freshHandoff =
+          s.subagentCount === 0 &&
+          s.liveActivity.state === 'subagents' &&
+          s.liveActivity.hookEventName === 'Stop' &&
+          Date.now() - (Date.parse(s.liveActivity.updatedAt || '') || 0) < 8000;
+        s.liveActivity.subagentCount = freshHandoff ? Math.max(1, s.liveActivity.subagentCount || 1) : s.subagentCount;
       }
     }
     return { lsConnected: true, hasLocalAgy: true, sessions: attached };
@@ -3124,6 +3252,447 @@ async function appendToInbox(item) {
 }
 
 // ============================================================================
+// Multi-Device Snapshot, Wearable/TV Compact Formatter & Device Alias Helpers
+// ============================================================================
+
+function truncateWearSafe(rawText, maxLen = 28) {
+  const cleaned = String(rawText || '')
+    .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/g, ' ')
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, ' ')
+    .replace(/<\/?USER_REQUEST>/g, ' ')
+    .replace(/\[KEMI_ROLE_CARD_START\][\s\S]*?\[KEMI_ROLE_CARD_END\]\s*/g, ' ')
+    .replace(/\[KEMI_ROLE_CARD_START\][\s\S]*$/g, ' ')
+    .replace(/```[\s\S]*?```/g, '[代码]')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  let acc = '';
+  for (const ch of cleaned) {
+    if (acc.length + ch.length + 1 > maxLen) break;
+    acc += ch;
+  }
+  return `${acc}…`;
+}
+
+function compactWearDeviceName(rawName) {
+  let s = String(rawName || '').trim();
+  if (!s) return 'AGY';
+  const strippedParen = s.replace(/\s*(?:（[^）]*）|\([^)]*\))\s*$/g, '').trim();
+  if (strippedParen) s = strippedParen;
+  const possMatch = /^[^の]{1,10}の(.+)$/.exec(s);
+  if (possMatch && possMatch[1].trim()) {
+    s = possMatch[1].trim();
+  }
+  return truncateWearSafe(s, 12) || 'AGY';
+}
+
+function matchesLocalDeviceAlias(rawTarget) {
+  const t = String(rawTarget || '').trim();
+  if (!t) return false;
+  if (t === 'local' || t === NODE_UID) return true;
+  const tLow = t.toLowerCase();
+  return (
+    tLow === DEVICE_NAME.toLowerCase() ||
+    tLow === compactWearDeviceName(DEVICE_NAME).toLowerCase()
+  );
+}
+
+function findPeerByTarget(peers, rawTarget, fallbackConvId = '') {
+  if (!Array.isArray(peers) || peers.length === 0) return null;
+  const t = String(rawTarget || '').trim();
+  if (t) {
+    const tLow = t.toLowerCase();
+    const matched = peers.find(
+      (p) =>
+        p.id === t ||
+        p.nodeUid === t ||
+        String(p.name || '').trim().toLowerCase() === tLow ||
+        compactWearDeviceName(p.name || '').toLowerCase() === tLow,
+    );
+    if (matched) return matched;
+  }
+  if (fallbackConvId) {
+    const owner = peers.find(
+      (p) =>
+        Array.isArray(p.pushedSessions) &&
+        p.pushedSessions.some((s) => s.id === fallbackConvId),
+    );
+    if (owner) return owner;
+  }
+  return null;
+}
+
+function resolveTierModelId(rawModel, rawFamily, rawEffort) {
+  const explicit = String(rawModel || '').trim();
+  if (explicit) return explicit;
+  const fam = String(rawFamily || '').trim().toLowerCase();
+  const rawEff = String(rawEffort || 'medium').trim().toLowerCase();
+  const eff = ['low', 'medium', 'high', 'xhigh'].includes(rawEff) ? rawEff : 'medium';
+  if (fam === 'carbon') return `gemini-4-carbon-${eff === 'xhigh' ? 'high' : eff}`;
+  if (fam === 'hydrogen') return `gemini-4-hydrogen-${eff}`;
+  if (fam === 'neon') return `gemini-4-neon-${eff}`;
+  return `gemini-helium-${eff}`;
+}
+
+let cachedLocalQuotaFallback = { quotaGroups: [], planName: null, fetchedAt: 0 };
+
+async function getLocalQuotaGroupsFallback() {
+  const now = Date.now();
+  if (now - cachedLocalQuotaFallback.fetchedAt < 30_000) {
+    return cachedLocalQuotaFallback;
+  }
+  try {
+    const [qRes, uRes] = await Promise.all([
+      callLsRpc('/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary', {}, 1600),
+      callLsRpc('/exa.language_server_pb.LanguageServerService/GetUserStatus', {}, 1400),
+    ]);
+    const rawGroups = qRes.data?.response?.groups || qRes.data?.groups;
+    const quotaGroups = [];
+    if (qRes.ok && Array.isArray(rawGroups)) {
+      for (const grp of rawGroups) {
+        const rawTitle = String(grp?.displayName || '').trim();
+        const isGemini = /gemini/i.test(rawTitle);
+        const groupId = isGemini ? 'gemini' : 'claude_gpt';
+        const buckets = (Array.isArray(grp?.buckets) ? grp.buckets : []).map((b) => {
+          const bid = String(b?.bucketId || b?.window || '').trim();
+          const win = String(b?.window || (bid.includes('5h') ? '5h' : 'weekly')).trim();
+          const frac = typeof b?.remainingFraction === 'number' ? b.remainingFraction : 1;
+          const pct = Math.max(0, Math.min(100, Math.round(frac * 100)));
+          return {
+            bucketId: bid || `${groupId}-${win}`,
+            window: win,
+            shortLabel: win === '5h' ? '5h limit' : 'Weekly limit',
+            zhLabel: win === '5h' ? '5小时线' : '周线',
+            remainingFraction: frac,
+            remainingPercent: pct,
+            tier: pct > 50 ? 'high' : pct >= 20 ? 'medium' : 'low',
+            resetTime: b?.resetTime || null,
+          };
+        });
+        buckets.sort((a, b) => (a.window === 'weekly' ? -1 : b.window === 'weekly' ? 1 : 0));
+        if (buckets.length > 0) {
+          quotaGroups.push({
+            groupId,
+            title: rawTitle || (isGemini ? 'Gemini Models' : 'Claude and GPT models'),
+            zhSubtitle: isGemini ? 'Gemini 全系列共享额度' : 'Claude & GPT 第三方模型',
+            buckets,
+          });
+        }
+      }
+    }
+    const planName = uRes.ok ? (uRes.data?.userStatus?.planStatus?.planInfo?.planName || null) : null;
+    cachedLocalQuotaFallback = { quotaGroups, planName, fetchedAt: now };
+  } catch {
+    cachedLocalQuotaFallback = { ...cachedLocalQuotaFallback, fetchedAt: now };
+  }
+  return cachedLocalQuotaFallback;
+}
+
+function buildWearCompactQuotas(quotaGroups) {
+  if (!Array.isArray(quotaGroups) || quotaGroups.length === 0) return [];
+  const toPct = (bucket) => {
+    if (!bucket) return 100;
+    const raw =
+      bucket.remainingPercent !== undefined
+        ? Number(bucket.remainingPercent)
+        : typeof bucket.remainingFraction === 'number'
+          ? Math.round(bucket.remainingFraction * 100)
+          : 100;
+    return Number.isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw))) : 100;
+  };
+
+  return quotaGroups.map((grp) => {
+    const title = String(grp?.title || '');
+    const isGemini = grp?.groupId === 'gemini' || /gemini/i.test(title);
+    const isClaude = !isGemini && (grp?.groupId === 'claude_gpt' || /claude|gpt/i.test(title));
+    const name = isGemini
+      ? 'Gemini'
+      : isClaude
+        ? 'Claude'
+        : truncateWearSafe(title || grp?.groupId || 'Model', 10);
+    const buckets = Array.isArray(grp?.buckets) ? grp.buckets : [];
+    const weeklyBucket = buckets.find(
+      (b) => b?.window === 'weekly' || /week/i.test(String(b?.bucketId || b?.shortLabel || '')),
+    );
+    const h5Bucket = buckets.find(
+      (b) => b?.window === '5h' || /5h|hour/i.test(String(b?.bucketId || b?.shortLabel || '')),
+    );
+    return {
+      name,
+      w: toPct(weeklyBucket),
+      h5: toPct(h5Bucket),
+    };
+  });
+}
+
+function resolveWearSessionState(session) {
+  if (!session || session.cachedOffline) {
+    return { st: 'idle', sub: 0 };
+  }
+  const act = session.liveActivity;
+  let freshAct = null;
+  if (act && act.state && act.state !== 'idle') {
+    const updMs =
+      typeof act.updatedAt === 'number' ? act.updatedAt : Date.parse(String(act.updatedAt || ''));
+    const ageMs = Number.isFinite(updMs) ? Date.now() - updMs : 0;
+    const expired =
+      (act.state === 'celebrate' && ageMs > 8500) ||
+      ((act.state === 'thinking' || act.state === 'working' || act.state === 'subagents') &&
+        session.runState !== 'RUN_STATE_RUNNING' &&
+        ageMs > 180_000);
+    if (!expired) freshAct = act;
+  }
+
+  const rawSub = Math.max(
+    0,
+    Math.round(Number(freshAct?.subagentCount ?? session.subagentCount ?? 0)),
+  );
+
+  let st = 'idle';
+  if (freshAct) {
+    const rawSt = String(freshAct.state || '').trim().toLowerCase();
+    if (rawSt === 'error' || rawSt === 'waiting_input' || rawSt === 'celebrate') {
+      st = rawSt;
+    } else if (rawSub > 0) {
+      st = 'subagents';
+    } else if (VALID_HOLO_STATES.has(rawSt)) {
+      st = rawSt;
+    } else {
+      st = 'working';
+    }
+  } else if (session.runState === 'RUN_STATE_RUNNING') {
+    st = rawSub > 0 ? 'subagents' : 'thinking';
+  }
+
+  const sub = st === 'idle' || st === 'celebrate' ? 0 : rawSub;
+  return { st, sub };
+}
+
+async function collectMultiDeviceSnapshot({ localOnly = false } = {}) {
+  const [local, holo] = await Promise.all([
+    getLocalSessions(),
+    ROLE === 'hub' ? Promise.resolve({ holoOnline: false, holoState: null }) : getKemiHoloStatus(false),
+  ]);
+  const includeLocalWorkstation = ROLE !== 'hub' || local.hasLocalAgy;
+  const localActiveCount = local.sessions.filter((s) => !s.archived).length;
+  const localArchivedCount = local.sessions.filter((s) => Boolean(s.archived)).length;
+  const localNodeStatus = {
+    id: 'local',
+    nodeUid: NODE_UID,
+    name: DEVICE_NAME,
+    url: `http://127.0.0.1:${PORT}`,
+    isLocal: true,
+    isHubServer: ROLE === 'hub',
+    autoDiscovered: false,
+    discoveryMethod: 'local',
+    online: true,
+    hasLocalAgy: local.hasLocalAgy,
+    lsConnected: local.lsConnected,
+    holoOnline: holo.holoOnline,
+    holoState: holo.holoState,
+    activeSessionCount: localActiveCount,
+    archivedCount: localArchivedCount,
+  };
+
+  if (localOnly) {
+    return {
+      local,
+      holo,
+      includeLocalWorkstation,
+      localActiveCount,
+      localArchivedCount,
+      localNodeStatus,
+    };
+  }
+
+  const peerNodes = await getCombinedPeerNodes();
+  const peerResults = await Promise.all(peerNodes.map((node) => fetchPeerSessions(node)));
+  const allNodes = [
+    ...(includeLocalWorkstation ? [localNodeStatus] : []),
+    ...peerResults.map((r) => ({
+      ...r.nodeStatus,
+      activeSessionCount: r.sessions.filter((s) => !s.archived).length,
+      archivedCount: r.sessions.filter((s) => Boolean(s.archived)).length,
+    })),
+  ];
+  const allSessions = [
+    ...(includeLocalWorkstation ? local.sessions : []),
+    ...peerResults.flatMap((r) => r.sessions),
+  ].map((s) => ({
+    ...s,
+    archived: Boolean(s.archived),
+    deviceId: s.deviceId || 'local',
+    deviceName: s.deviceName || DEVICE_NAME,
+  }));
+
+  allSessions.sort((a, b) => {
+    const ta = Date.parse(a.updateTime || '') || 0;
+    const tb = Date.parse(b.updateTime || '') || 0;
+    return tb - ta;
+  });
+
+  const anyLsConnected = local.lsConnected || peerResults.some((r) => r.nodeStatus.lsConnected);
+  const anyHoloOnline = holo.holoOnline || peerResults.some((r) => r.nodeStatus.holoOnline);
+
+  const quotaDonor =
+    peerResults.find(
+      (r) =>
+        r.nodeStatus.online &&
+        r.nodeStatus.lsConnected &&
+        Array.isArray(r.nodeStatus.quotaGroups) &&
+        r.nodeStatus.quotaGroups.length > 0,
+    )?.nodeStatus ||
+    peerResults.find(
+      (r) => Array.isArray(r.nodeStatus.quotaGroups) && r.nodeStatus.quotaGroups.length > 0,
+    )?.nodeStatus ||
+    null;
+
+  let quotaGroups = quotaDonor?.quotaGroups || [];
+  let planName = quotaDonor?.planName || null;
+  let quotaSourceDevice = quotaDonor?.name || null;
+
+  if (quotaGroups.length === 0 && local.lsConnected) {
+    const localQuota = await getLocalQuotaGroupsFallback();
+    if (localQuota.quotaGroups.length > 0) {
+      quotaGroups = localQuota.quotaGroups;
+      planName = planName || localQuota.planName;
+      quotaSourceDevice = DEVICE_NAME;
+    }
+  }
+
+  const audioDonor =
+    peerResults.find(
+      (r) =>
+        r.nodeStatus.online &&
+        r.nodeStatus.desktopAudio &&
+        (r.nodeStatus.desktopAudio.audioActive || r.nodeStatus.desktopAudio.nowPlaying?.playing),
+    )?.nodeStatus ||
+    peerResults.find((r) => r.nodeStatus.online && r.nodeStatus.desktopAudio)?.nodeStatus ||
+    null;
+
+  return {
+    local,
+    holo,
+    includeLocalWorkstation,
+    localActiveCount,
+    localArchivedCount,
+    localNodeStatus,
+    allNodes,
+    allSessions,
+    anyLsConnected,
+    anyHoloOnline,
+    planName,
+    quotaSourceDevice,
+    quotaGroups,
+    desktopAudio: audioDonor?.desktopAudio
+      ? { ...audioDonor.desktopAudio, deviceName: audioDonor.name }
+      : null,
+    activeSessionCount: allSessions.filter((s) => !s.archived).length,
+    archivedCount: allSessions.filter((s) => Boolean(s.archived)).length,
+  };
+}
+
+async function fetchPeerSessionDetail(peer, sessionId, wantFresh = false) {
+  if (!peer) {
+    return { ok: false, statusCode: 404, error: '未找到目标设备节点' };
+  }
+  if (peer.directReachable !== false && peer.url) {
+    const headers = buildPeerAuthHeaders(peer);
+    try {
+      const peerRes = await fetchJsonWithTimeout(
+        `${peer.url}/api/sessions/${encodeURIComponent(sessionId)}?device=local`,
+        { headers },
+        2400,
+      );
+      if (peerRes.ok && peerRes.data?.session) {
+        const enrichedSession = {
+          ...peerRes.data.session,
+          deviceId: peer.id,
+          deviceName: peer.name || peerRes.data.session?.deviceName,
+        };
+        const rec = peer.nodeUid ? discoveredNodes.get(peer.nodeUid) : null;
+        if (rec && Array.isArray(rec.pushedSessions)) {
+          const idx = rec.pushedSessions.findIndex((s) => s.id === sessionId);
+          if (idx >= 0) rec.pushedSessions[idx] = enrichedSession;
+        }
+        return { ok: true, statusCode: 200, session: enrichedSession };
+      }
+    } catch {}
+  }
+
+  const cached = Array.isArray(peer.pushedSessions)
+    ? peer.pushedSessions.find((s) => s.id === sessionId)
+    : null;
+  const cachedHasMessages = Array.isArray(cached?.recentMessages) && cached.recentMessages.length > 0;
+
+  // One-way NAT tunnel_push node: pull full thread when fresh=1 or cached messages are not hydrated yet
+  if (
+    (wantFresh || !cachedHasMessages) &&
+    peer.nodeUid &&
+    peer.lastSeenAt &&
+    Date.now() - peer.lastSeenAt < 35_000
+  ) {
+    const pullRes = await enqueueNodeCommand(
+      peer.nodeUid,
+      'get-session',
+      { conversationId: sessionId },
+      3500,
+    );
+    if (!pullRes.timedOut && pullRes.ack?.result?.session) {
+      const pulledSession = {
+        ...pullRes.ack.result.session,
+        deviceId: peer.id,
+        deviceName: peer.name,
+      };
+      const rec = discoveredNodes.get(peer.nodeUid);
+      if (rec && Array.isArray(rec.pushedSessions)) {
+        const idx = rec.pushedSessions.findIndex((s) => s.id === sessionId);
+        if (idx >= 0) rec.pushedSessions[idx] = pulledSession;
+        else rec.pushedSessions.unshift(pulledSession);
+      }
+      return { ok: true, statusCode: 200, session: pulledSession, via: 'heartbeat_pull' };
+    }
+  }
+
+  if (cached) {
+    return {
+      ok: true,
+      statusCode: 200,
+      session: { ...cached, deviceId: peer.id, deviceName: peer.name },
+    };
+  }
+  return { ok: false, statusCode: 502, error: '无法从远端节点获取会话详情' };
+}
+
+async function fetchClusterSessionDetail(sessionId, rawTargetDevice = '', wantFresh = false) {
+  const rawTarget = String(rawTargetDevice || '').trim();
+  const isExplicitLocal = matchesLocalDeviceAlias(rawTarget);
+  const peers = await getCombinedPeerNodes();
+
+  if (rawTarget && !isExplicitLocal) {
+    const peer = findPeerByTarget(peers, rawTarget, sessionId);
+    if (!peer) {
+      return { ok: false, statusCode: 404, error: '未找到目标设备节点' };
+    }
+    return fetchPeerSessionDetail(peer, sessionId, wantFresh);
+  }
+
+  const localDetail = await getLocalSessionDetail(sessionId);
+  if (localDetail) {
+    return { ok: true, statusCode: 200, session: localDetail };
+  }
+
+  // Auto-fallback to peer owner when targetDevice was omitted or 'local' was defaulted on Hub
+  const ownerPeer = findPeerByTarget(peers, '', sessionId);
+  if (ownerPeer) {
+    return fetchPeerSessionDetail(ownerPeer, sessionId, wantFresh);
+  }
+
+  return { ok: false, statusCode: 404, error: '未找到该会话' };
+}
+
+// ============================================================================
 // HTTP / HTTPS API Router
 // ============================================================================
 
@@ -3309,6 +3878,14 @@ async function handleApi(req, res, urlObj) {
     } catch (err) {
       return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
     }
+    const rawConvId = String(body.conversationId || body.rootConversationId || '').trim();
+    if (rawConvId && isSystemSwarmDaemonConversation(rawConvId)) {
+      return sendJson(res, 200, { ok: true, ignored: 'system_swarm_daemon' });
+    }
+    const rawTool = String(body.toolName || '').trim();
+    if (rawTool === 'update_focus' || rawTool === 'update_steps') {
+      return sendJson(res, 200, { ok: true, ignored: 'metadata_tool' });
+    }
     const entry = recordHookActivity(body);
     scheduleImmediateHeartbeat();
     return sendJson(res, 200, { ok: true, activity: getFreshActivity(entry) });
@@ -3452,7 +4029,7 @@ async function handleApi(req, res, urlObj) {
         ts: Date.now(),
       });
     }
-    return sendJson(res, 200, {
+  return sendJson(res, 200, {
       ok: true,
       discoveredCount: discoveredNodes.size,
     });
@@ -3461,123 +4038,217 @@ async function handleApi(req, res, urlObj) {
   // GET /api/sessions
   if (pathname === '/api/sessions' && req.method === 'GET') {
     const localOnly = urlObj.searchParams.get('localOnly') === '1';
-    const [local, holo] = await Promise.all([
-      getLocalSessions(),
-      ROLE === 'hub' ? Promise.resolve({ holoOnline: false, holoState: null }) : getKemiHoloStatus(false),
-    ]);
-    const includeLocalWorkstation = ROLE !== 'hub' || local.hasLocalAgy;
-
-    const localActiveCount = local.sessions.filter((s) => !s.archived).length;
-    const localArchivedCount = local.sessions.filter((s) => Boolean(s.archived)).length;
-    const localNodeStatus = {
-      id: 'local',
-      nodeUid: NODE_UID,
-      name: DEVICE_NAME,
-      url: `http://127.0.0.1:${PORT}`,
-      isLocal: true,
-      isHubServer: ROLE === 'hub',
-      autoDiscovered: false,
-      discoveryMethod: 'local',
-      online: true,
-      hasLocalAgy: local.hasLocalAgy,
-      lsConnected: local.lsConnected,
-      holoOnline: holo.holoOnline,
-      holoState: holo.holoState,
-      activeSessionCount: localActiveCount,
-      archivedCount: localArchivedCount,
-    };
-
+    const snap = await collectMultiDeviceSnapshot({ localOnly });
     if (localOnly) {
       return sendJson(res, 200, {
         ok: true,
         nodeUid: NODE_UID,
         deviceName: DEVICE_NAME,
         role: ROLE,
-        hasLocalAgy: local.hasLocalAgy,
-        lsConnected: local.lsConnected,
-        holoOnline: holo.holoOnline,
-        holoState: holo.holoState,
-        activeSessionCount: localActiveCount,
-        archivedCount: localArchivedCount,
-        nodes: includeLocalWorkstation ? [localNodeStatus] : [],
-        sessions: local.sessions,
+        hasLocalAgy: snap.local.hasLocalAgy,
+        lsConnected: snap.local.lsConnected,
+        holoOnline: snap.holo.holoOnline,
+        holoState: snap.holo.holoState,
+        activeSessionCount: snap.localActiveCount,
+        archivedCount: snap.localArchivedCount,
+        nodes: snap.includeLocalWorkstation ? [snap.localNodeStatus] : [],
+        sessions: snap.local.sessions,
       });
     }
-
-    const peerNodes = await getCombinedPeerNodes();
-    const peerResults = await Promise.all(peerNodes.map((node) => fetchPeerSessions(node)));
-    const allNodes = [
-      ...(includeLocalWorkstation ? [localNodeStatus] : []),
-      ...peerResults.map((r) => ({
-        ...r.nodeStatus,
-        activeSessionCount: r.sessions.filter((s) => !s.archived).length,
-        archivedCount: r.sessions.filter((s) => Boolean(s.archived)).length,
-      })),
-    ];
-    const allSessions = [
-      ...(includeLocalWorkstation ? local.sessions : []),
-      ...peerResults.flatMap((r) => r.sessions),
-    ].map((s) => ({
-      ...s,
-      archived: Boolean(s.archived),
-      deviceId: s.deviceId || 'local',
-      deviceName: s.deviceName || DEVICE_NAME,
-    }));
-
-    allSessions.sort((a, b) => {
-      const ta = Date.parse(a.updateTime || '') || 0;
-      const tb = Date.parse(b.updateTime || '') || 0;
-      return tb - ta;
-    });
-
-    const anyLsConnected = local.lsConnected || peerResults.some((r) => r.nodeStatus.lsConnected);
-    const anyHoloOnline = holo.holoOnline || peerResults.some((r) => r.nodeStatus.holoOnline);
-
-    // Pick freshest quotaGroups & planName from online lsConnected peer nodes
-    const quotaDonor =
-      peerResults.find(
-        (r) =>
-          r.nodeStatus.online &&
-          r.nodeStatus.lsConnected &&
-          Array.isArray(r.nodeStatus.quotaGroups) &&
-          r.nodeStatus.quotaGroups.length > 0,
-      )?.nodeStatus ||
-      peerResults.find(
-        (r) => Array.isArray(r.nodeStatus.quotaGroups) && r.nodeStatus.quotaGroups.length > 0,
-      )?.nodeStatus ||
-      null;
-
-    // Pick active desktopAudio (nowPlaying / 32-band energy) if any desktop KemiHolo.exe is playing
-    const audioDonor =
-      peerResults.find(
-        (r) =>
-          r.nodeStatus.online &&
-          r.nodeStatus.desktopAudio &&
-          (r.nodeStatus.desktopAudio.audioActive ||
-            r.nodeStatus.desktopAudio.nowPlaying?.playing),
-      )?.nodeStatus ||
-      peerResults.find((r) => r.nodeStatus.online && r.nodeStatus.desktopAudio)?.nodeStatus ||
-      null;
 
     return sendJson(res, 200, {
       ok: true,
       deviceName: DEVICE_NAME,
       role: ROLE,
-      hasLocalAgy: local.hasLocalAgy,
-      lsConnected: anyLsConnected,
-      holoOnline: anyHoloOnline,
-      localLsConnected: local.lsConnected,
-      planName: quotaDonor?.planName || null,
-      quotaSourceDevice: quotaDonor?.name || null,
-      quotaGroups: quotaDonor?.quotaGroups || [],
-      desktopAudio: audioDonor?.desktopAudio
-        ? { ...audioDonor.desktopAudio, deviceName: audioDonor.name }
-        : null,
-      activeSessionCount: allSessions.filter((s) => !s.archived).length,
-      archivedCount: allSessions.filter((s) => Boolean(s.archived)).length,
-      nodes: allNodes,
-      sessions: allSessions,
+      hasLocalAgy: snap.local.hasLocalAgy,
+      lsConnected: snap.anyLsConnected,
+      holoOnline: snap.anyHoloOnline,
+      localLsConnected: snap.local.lsConnected,
+      planName: snap.planName,
+      quotaSourceDevice: snap.quotaSourceDevice,
+      quotaGroups: snap.quotaGroups,
+      desktopAudio: snap.desktopAudio,
+      activeSessionCount: snap.activeSessionCount,
+      archivedCount: snap.archivedCount,
+      nodes: snap.allNodes,
+      sessions: snap.allSessions,
       timestamp: new Date().toISOString(),
+    });
+  }
+
+  // GET /api/quotas (Lightweight multi-device quota summary endpoint)
+  if (pathname === '/api/quotas' && req.method === 'GET') {
+    const snap = await collectMultiDeviceSnapshot({ localOnly: false });
+    return sendJson(res, 200, {
+      ok: true,
+      ts: Date.now(),
+      planName: snap.planName,
+      quotaSourceDevice: snap.quotaSourceDevice,
+      quotaGroups: snap.quotaGroups,
+      quotas: buildWearCompactQuotas(snap.quotaGroups),
+    });
+  }
+
+  // GET /api/wear/compact-snapshot (< 4KB Ultra-Compact JSON for Xiaomi Band 9 Pro BLE & TV HUD)
+  if (pathname === '/api/wear/compact-snapshot' && req.method === 'GET') {
+    const rawActiveLim = Number.parseInt(urlObj.searchParams.get('activeLimit') ?? '12', 10);
+    const activeLimit = Number.isFinite(rawActiveLim) ? Math.min(25, Math.max(0, rawActiveLim)) : 12;
+    const rawArchivedLim = Number.parseInt(urlObj.searchParams.get('archivedLimit') ?? '10', 10);
+    const archivedLimit = Number.isFinite(rawArchivedLim) ? Math.min(20, Math.max(0, rawArchivedLim)) : 10;
+
+    const snap = await collectMultiDeviceSnapshot({ localOnly: false });
+    const nodeShortMap = new Map();
+    const usedShortNames = new Set();
+    const devices = snap.allNodes.map((n) => {
+      let shortName = compactWearDeviceName(n.name || n.id);
+      if (usedShortNames.has(shortName)) {
+        let suffix = 2;
+        while (usedShortNames.has(`${shortName}#${suffix}`)) suffix += 1;
+        shortName = `${shortName}#${suffix}`;
+      }
+      usedShortNames.add(shortName);
+      nodeShortMap.set(n.id, shortName);
+      return {
+        id: shortName,
+        name: shortName,
+        online: Boolean(n.online),
+      };
+    });
+
+    const resolveShortDev = (s) =>
+      nodeShortMap.get(s.deviceId) || compactWearDeviceName(s.deviceName || DEVICE_NAME);
+
+    const activeAll = [];
+    const archivedAll = [];
+    for (const s of snap.allSessions) {
+      if (s.archived) archivedAll.push(s);
+      else activeAll.push(s);
+    }
+
+    const STATE_PRIORITY = {
+      error: 6,
+      waiting_input: 5,
+      subagents: 4,
+      working: 3,
+      thinking: 2,
+      celebrate: 1,
+      idle: 0,
+    };
+    const onlineNodeIdSet = new Set(snap.allNodes.filter((n) => n.online).map((n) => n.id));
+    let petState = 'idle';
+    let bestPriority = 0;
+    let totalSubagents = 0;
+
+    const activeStates = activeAll.map((s) => {
+      const devOnline = !s.cachedOffline && (onlineNodeIdSet.size === 0 || onlineNodeIdSet.has(s.deviceId || 'local'));
+      const info = devOnline ? resolveWearSessionState(s) : { st: 'idle', sub: 0 };
+      const prio = STATE_PRIORITY[info.st] ?? 0;
+      if (prio > bestPriority) {
+        bestPriority = prio;
+        petState = info.st;
+      }
+      totalSubagents += info.sub;
+      return { session: s, ...info };
+    });
+    if (totalSubagents > 0 && (petState === 'thinking' || petState === 'working' || petState === 'idle')) {
+      petState = 'subagents';
+    }
+
+    const active = activeStates.slice(0, activeLimit).map(({ session, st, sub }) => ({
+      id: session.id,
+      title: truncateWearSafe(session.title || session.summary || `会话 ${session.id.slice(0, 8)}`, 28),
+      dev: resolveShortDev(session),
+      st,
+      sub,
+    }));
+
+    const archived = archivedAll.slice(0, archivedLimit).map((session) => ({
+      id: session.id,
+      title: truncateWearSafe(session.title || session.summary || `会话 ${session.id.slice(0, 8)}`, 28),
+      dev: resolveShortDev(session),
+    }));
+
+    const payload = {
+      ok: true,
+      ts: Date.now(),
+      onlineDevicesCount: devices.filter((d) => d.online).length,
+      devices,
+      petState,
+      subagents: totalSubagents,
+      quotas: buildWearCompactQuotas(snap.quotaGroups),
+      activeCount: activeAll.length,
+      archivedCount: archivedAll.length,
+      active,
+      archived,
+    };
+
+    // Strict < 4KB BLE transport ceiling guard
+    while (
+      Buffer.byteLength(JSON.stringify(payload), 'utf8') > 3950 &&
+      (payload.archived.length > 0 || payload.active.length > 1)
+    ) {
+      if (payload.archived.length > 0) payload.archived.pop();
+      else payload.active.pop();
+    }
+
+    return sendJson(res, 200, payload);
+  }
+
+  // GET /api/wear/thread (?conversationId=<uuid>&targetDevice=<name>&limit=4)
+  if (pathname === '/api/wear/thread' && req.method === 'GET') {
+    const convId = String(
+      urlObj.searchParams.get('conversationId') ||
+        urlObj.searchParams.get('convId') ||
+        urlObj.searchParams.get('id') ||
+        '',
+    ).trim();
+    if (!CONVERSATION_ID_RE.test(convId) || convId.includes('..')) {
+      return sendJson(res, 400, { ok: false, error: '无效的会话 ID 格式 (需为 36 位 UUID)' });
+    }
+    const rawTarget = String(
+      urlObj.searchParams.get('targetDevice') || urlObj.searchParams.get('device') || '',
+    ).trim();
+    const rawLim = Number.parseInt(urlObj.searchParams.get('limit') ?? '4', 10);
+    const limit = Number.isFinite(rawLim) ? Math.min(10, Math.max(1, rawLim)) : 4;
+    const wantFresh = urlObj.searchParams.get('fresh') === '1';
+
+    const resolved = await fetchClusterSessionDetail(convId, rawTarget, wantFresh);
+    if (!resolved.ok || !resolved.session) {
+      return sendJson(res, resolved.statusCode || 404, {
+        ok: false,
+        error: resolved.error || '未找到该会话',
+      });
+    }
+
+    const sess = resolved.session;
+    const { st } = resolveWearSessionState(sess);
+    const rawMsgs = Array.isArray(sess.recentMessages) ? sess.recentMessages : [];
+    let msgs = rawMsgs
+      .filter((m) => m && typeof m.text === 'string' && m.text.trim())
+      .slice(-limit)
+      .map((m) => ({
+        role: m.role === 'user' ? 'user' : 'assistant',
+        text: truncateWearSafe(m.text, 160),
+      }))
+      .filter((m) => m.text);
+
+    if (
+      msgs.length === 0 &&
+      typeof sess.summary === 'string' &&
+      sess.summary.trim() &&
+      sess.summary !== '暂无消息摘要' &&
+      sess.summary !== '后台代理会话'
+    ) {
+      msgs = [{ role: 'assistant', text: truncateWearSafe(sess.summary, 160) }];
+    }
+
+    return sendJson(res, 200, {
+      ok: true,
+      convId: sess.id || convId,
+      title: truncateWearSafe(sess.title || sess.summary || `会话 ${convId.slice(0, 8)}`, 28),
+      dev: compactWearDeviceName(sess.deviceName || DEVICE_NAME),
+      runState: st,
+      msgs,
     });
   }
 
@@ -3608,16 +4279,18 @@ async function handleApi(req, res, urlObj) {
       });
     }
 
-    let targetDevice = String(body.targetDevice || body.deviceId || '').trim();
-    if (targetDevice === NODE_UID || targetDevice === DEVICE_NAME) {
-      targetDevice = 'local';
-    }
-
+    const rawTarget = String(body.targetDevice || body.device || body.deviceId || '').trim();
     const peers = await getCombinedPeerNodes();
-    if (!targetDevice) {
-      const peerOwner = peers.find(
-        (p) => Array.isArray(p.pushedSessions) && p.pushedSessions.some((s) => s.id === conversationId),
-      );
+    let targetDevice = 'local';
+    if (rawTarget) {
+      if (matchesLocalDeviceAlias(rawTarget)) {
+        targetDevice = 'local';
+      } else {
+        const matched = findPeerByTarget(peers, rawTarget, conversationId);
+        targetDevice = matched ? matched.id : rawTarget;
+      }
+    } else {
+      const peerOwner = findPeerByTarget(peers, '', conversationId);
       targetDevice = peerOwner ? peerOwner.id : 'local';
     }
 
@@ -3633,9 +4306,7 @@ async function handleApi(req, res, urlObj) {
     };
 
     if (targetDevice !== 'local') {
-      const peer = peers.find(
-        (p) => p.id === targetDevice || p.nodeUid === targetDevice || p.name === targetDevice,
-      );
+      const peer = findPeerByTarget(peers, targetDevice);
       if (!peer) {
         return sendJson(res, 404, { ok: false, error: '未找到目标设备节点或设备已离线' });
       }
@@ -3893,7 +4564,10 @@ async function handleApi(req, res, urlObj) {
   // GET /api/sessions/:id (or GET /api/session-messages?conversationId=...)
   const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
   const isSessionMessagesAlias = pathname === '/api/session-messages' && req.method === 'GET';
-  if ((sessionMatch && req.method === 'GET') || isSessionMessagesAlias) {
+  if (
+    ((sessionMatch && sessionMatch[1] !== 'manage' && sessionMatch[1] !== 'reply' && req.method === 'GET') ||
+      isSessionMessagesAlias)
+  ) {
     let sessionId;
     try {
       sessionId = isSessionMessagesAlias
@@ -3905,83 +4579,23 @@ async function handleApi(req, res, urlObj) {
     if (!CONVERSATION_ID_RE.test(sessionId) || sessionId.includes('..')) {
       return sendJson(res, 400, { ok: false, error: '无效的会话 ID 格式 (需为 36 位 UUID)' });
     }
-    const rawTargetDevice = urlObj.searchParams.get('device') || 'local';
-    const targetDevice =
-      rawTargetDevice === NODE_UID || rawTargetDevice === DEVICE_NAME ? 'local' : rawTargetDevice;
+    const rawTargetDevice = String(
+      urlObj.searchParams.get('device') || urlObj.searchParams.get('targetDevice') || 'local',
+    ).trim();
     const wantFresh = urlObj.searchParams.get('fresh') === '1';
 
-    if (targetDevice !== 'local') {
-      const peers = await getCombinedPeerNodes();
-      const peer = peers.find((p) => p.id === targetDevice);
-      if (!peer) {
-        return sendJson(res, 404, { ok: false, error: '未找到目标设备节点' });
-      }
-      if (peer.directReachable !== false) {
-        const headers = buildPeerAuthHeaders(peer);
-        try {
-          const peerRes = await fetchJsonWithTimeout(
-            `${peer.url}/api/sessions/${encodeURIComponent(sessionId)}?device=local`,
-            { headers },
-            2500,
-          );
-          if (peerRes.ok && peerRes.data?.session) {
-            const enrichedSession = {
-              ...peerRes.data.session,
-              deviceId: peer.id,
-              deviceName: peer.name || peerRes.data.session?.deviceName,
-            };
-            const rec = peer.nodeUid ? discoveredNodes.get(peer.nodeUid) : null;
-            if (rec && Array.isArray(rec.pushedSessions)) {
-              const idx = rec.pushedSessions.findIndex((s) => s.id === sessionId);
-              if (idx >= 0) rec.pushedSessions[idx] = enrichedSession;
-            }
-            return sendJson(res, 200, { ok: true, session: enrichedSession });
-          }
-        } catch {}
-      }
-
-      // One-way NAT tunnel_push node: optionally pull full 50-message thread on initial open (fresh=1)
-      if (wantFresh && peer.nodeUid && peer.lastSeenAt && Date.now() - peer.lastSeenAt < 35_000) {
-        const pullRes = await enqueueNodeCommand(
-          peer.nodeUid,
-          'get-session',
-          { conversationId: sessionId },
-          3800,
-        );
-        if (!pullRes.timedOut && pullRes.ack?.result?.session) {
-          const pulledSession = {
-            ...pullRes.ack.result.session,
-            deviceId: peer.id,
-            deviceName: peer.name,
-          };
-          const rec = discoveredNodes.get(peer.nodeUid);
-          if (rec && Array.isArray(rec.pushedSessions)) {
-            const idx = rec.pushedSessions.findIndex((s) => s.id === sessionId);
-            if (idx >= 0) rec.pushedSessions[idx] = pulledSession;
-            else rec.pushedSessions.unshift(pulledSession);
-          }
-          return sendJson(res, 200, { ok: true, session: pulledSession, via: 'heartbeat_pull' });
-        }
-      }
-
-      // Fast <2ms snapshot path from 2.5s Push-in-Heartbeat cache!
-      const cached = Array.isArray(peer.pushedSessions)
-        ? peer.pushedSessions.find((s) => s.id === sessionId)
-        : null;
-      if (cached) {
-        return sendJson(res, 200, {
-          ok: true,
-          session: { ...cached, deviceId: peer.id, deviceName: peer.name },
-        });
-      }
-      return sendJson(res, 502, { ok: false, error: '无法从远端节点获取会话详情' });
+    const resolved = await fetchClusterSessionDetail(sessionId, rawTargetDevice, wantFresh);
+    if (!resolved.ok || !resolved.session) {
+      return sendJson(res, resolved.statusCode || 404, {
+        ok: false,
+        error: resolved.error || '未找到该会话',
+      });
     }
-
-    const detail = await getLocalSessionDetail(sessionId);
-    if (!detail) {
-      return sendJson(res, 404, { ok: false, error: '未找到该会话' });
-    }
-    return sendJson(res, 200, { ok: true, session: detail });
+    return sendJson(res, 200, {
+      ok: true,
+      session: resolved.session,
+      ...(resolved.via ? { via: resolved.via } : {}),
+    });
   }
 
   // GET /api/nodes
@@ -4149,8 +4763,11 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 200, { ok: true, items: items.slice(0, 20) });
   }
 
-  // POST /api/send
-  if (pathname === '/api/send' && req.method === 'POST') {
+  // POST /api/send (plus wearable/mobile companion aliases POST /api/quick-ask & POST /api/sessions/reply)
+  if (
+    (pathname === '/api/send' || pathname === '/api/quick-ask' || pathname === '/api/sessions/reply') &&
+    req.method === 'POST'
+  ) {
     let body;
     try {
       body = await readJsonBody(req);
@@ -4158,15 +4775,19 @@ async function handleApi(req, res, urlObj) {
       return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
     }
 
-    const text = String(body.text || '').trim();
+    const text = String(body.text || body.prompt || '').trim();
     if (!text) {
       return sendJson(res, 400, { ok: false, error: '发送内容不能为空' });
     }
-    const conversationId = String(body.conversationId || '').trim();
+    const conversationId = String(body.conversationId || body.convId || '').trim();
     let mode = 'new_conversation';
     if (body.mode === 'clipboard_paste') {
       mode = 'clipboard_paste';
-    } else if (body.mode === 'reply_conversation' || (conversationId && body.mode !== 'new_conversation')) {
+    } else if (
+      pathname === '/api/sessions/reply' ||
+      body.mode === 'reply_conversation' ||
+      (conversationId && body.mode !== 'new_conversation')
+    ) {
       mode = 'reply_conversation';
     }
     if (mode === 'reply_conversation' && !CONVERSATION_ID_RE.test(conversationId)) {
@@ -4175,31 +4796,36 @@ async function handleApi(req, res, urlObj) {
 
     const isSlashCommand = /^\/[^\s/]+/.test(text);
     const title = String(body.title || '').trim();
-    const model = String(body.model || 'gemini-helium-medium').trim();
+    const model = resolveTierModelId(body.model, body.family, body.effort);
     const useRoleCard = Boolean(body.useRoleCard) && !isSlashCommand;
     const characterName = body.characterName ? String(body.characterName).trim() : '';
-    const tags = Array.isArray(body.tags) ? body.tags : undefined;
-    let targetDevice = String(body.targetDevice || '').trim();
-    if (targetDevice === NODE_UID || targetDevice === DEVICE_NAME) {
-      targetDevice = 'local';
+    const tags = Array.isArray(body.tags)
+      ? body.tags
+      : pathname === '/api/quick-ask'
+        ? ['kemi-quick-ask', 'mobile-remote']
+        : undefined;
+    const rawTargetDevice = String(body.targetDevice || body.device || body.deviceId || '').trim();
+    const peers = await getCombinedPeerNodes();
+    let targetDevice = '';
+    if (rawTargetDevice) {
+      if (matchesLocalDeviceAlias(rawTargetDevice)) {
+        targetDevice = 'local';
+      } else {
+        const matchedPeer = findPeerByTarget(peers, rawTargetDevice, conversationId);
+        targetDevice = matchedPeer ? matchedPeer.id : rawTargetDevice;
+      }
     }
 
     const localPresence = await getLocalAgyPresence(false);
     if (!targetDevice && mode === 'reply_conversation' && conversationId) {
       const localConvExists = BRAIN_DIRS.some((d) => fs.existsSync(path.resolve(d, conversationId)));
       if (!localConvExists) {
-        const peers = await getCombinedPeerNodes();
-        const owner = peers.find(
-          (p) => Array.isArray(p.pushedSessions) && p.pushedSessions.some((s) => s.id === conversationId),
-        );
+        const owner = findPeerByTarget(peers, '', conversationId);
         if (owner) targetDevice = owner.id;
       }
     }
     if ((!targetDevice || targetDevice === 'local') && ROLE === 'hub' && !localPresence.hasLocalAgy) {
-      const peers = await getCombinedPeerNodes();
-      const sessionOwner = conversationId
-        ? peers.find((p) => Array.isArray(p.pushedSessions) && p.pushedSessions.some((s) => s.id === conversationId))
-        : null;
+      const sessionOwner = conversationId ? findPeerByTarget(peers, '', conversationId) : null;
       const preferred = sessionOwner || peers.find((p) => p.lsConnected) || peers[0];
       if (!preferred) {
         return sendJson(res, 503, {
@@ -4230,8 +4856,7 @@ async function handleApi(req, res, urlObj) {
 
     // Forward to peer device (direct HTTP/HTTPS first, or Pending-Command Pull across one-way NAT tunnels!)
     if (targetDevice !== 'local') {
-      const peers = await getCombinedPeerNodes();
-      const peer = peers.find((p) => p.id === targetDevice);
+      const peer = findPeerByTarget(peers, targetDevice);
       if (!peer) {
         return sendJson(res, 404, { ok: false, error: '目标设备节点不存在或已离线' });
       }

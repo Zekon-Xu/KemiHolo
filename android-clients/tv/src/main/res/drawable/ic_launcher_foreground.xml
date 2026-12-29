@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 16:9 TV Holo Frame -->
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="3.0"
+        android:fillColor="#162DD4BF"
+        android:pathData="M22,30 L86,30 L86,74 L22,74 Z" />
+    <!-- Stand -->
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="3.0"
+        android:pathData="M42,80 L66,80 M54,74 L54,80" />
+    <!-- Inner Holo Diamond -->
+    <path
+        android:fillColor="#2DD4BF"
+        android:pathData="M54,37 L67,52 L54,67 L41,52 Z" />
+</vector>
