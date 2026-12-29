@@ -75,6 +75,16 @@ class MobileMainActivity : AppCompatActivity(),
     private var pendingLogFileCallback: ((Uri) -> Unit)? = null
     private var pendingLogFolderCallback: ((Uri) -> Unit)? = null
 
+    private data class PendingPhoneStage(
+        val petState: String,
+        val subagents: Int,
+        val summary: String,
+        val isManualOverride: Boolean
+    )
+
+    @Volatile
+    private var latestReportedPhoneStage: PendingPhoneStage? = null
+
     private val clockFormat = SimpleDateFormat("HH:mm · MM/dd EEE", Locale.CHINA)
     private val deskClockTicker = object : Runnable {
         override fun run() {
@@ -92,6 +102,14 @@ class MobileMainActivity : AppCompatActivity(),
             serviceBound = true
             val gw = companionService?.velaGateway
             gw?.attachForegroundUiBridge(this@MobileMainActivity)
+            latestReportedPhoneStage?.let { st ->
+                gw?.updatePhoneStageState(
+                    petState = st.petState,
+                    subagents = st.subagents,
+                    summary = st.summary,
+                    isManualOverride = st.isManualOverride
+                )
+            }
             if (activityResumed) {
                 gw?.onForegroundActivityResumed()
             }
@@ -288,6 +306,7 @@ class MobileMainActivity : AppCompatActivity(),
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        stageHost.requestImmediatePhoneStageSync()
         companionService?.velaGateway?.let { gw ->
             gw.attachForegroundUiBridge(this)
             gw.onForegroundActivityResumed()
@@ -406,6 +425,22 @@ class MobileMainActivity : AppCompatActivity(),
 
     override fun onRequestToggleKeepScreenOnClock() {
         toggleKeepScreenOnClockMode()
+    }
+
+    override fun onPhoneStageStateChanged(
+        petState: String,
+        subagents: Int,
+        summary: String,
+        isManualOverride: Boolean
+    ) {
+        val snapshot = PendingPhoneStage(petState, subagents, summary, isManualOverride)
+        latestReportedPhoneStage = snapshot
+        companionService?.velaGateway?.updatePhoneStageState(
+            petState = petState,
+            subagents = subagents,
+            summary = summary,
+            isManualOverride = isManualOverride
+        )
     }
 
     private fun toggleKeepScreenOnClockMode() {

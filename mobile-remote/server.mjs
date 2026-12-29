@@ -1504,9 +1504,22 @@ function attachLiveHookActivities(sessions) {
   if (!Array.isArray(sessions) || sessions.length === 0) return sessions;
   let matchedAny = false;
 
+  const isStaleIdleHook = (sess, act) => {
+    if (!act) return true;
+    const isWorkingLike =
+      act.state === 'thinking' || act.state === 'working' || act.state === 'subagents';
+    if (!isWorkingLike) return false;
+    if (sess.runState === 'RUN_STATE_RUNNING' || (Number(sess.subagentCount) || 0) > 0) {
+      return false;
+    }
+    const updMs =
+      typeof act.updatedAt === 'number' ? act.updatedAt : Date.parse(String(act.updatedAt || ''));
+    return Number.isFinite(updMs) && Date.now() - updMs > 25_000;
+  };
+
   for (const s of sessions) {
     const direct = getFreshActivity(liveHookStates.get(s.id));
-    if (direct) {
+    if (direct && !isStaleIdleHook(s, direct)) {
       s.liveActivity = direct;
       if (direct.state === 'thinking' || direct.state === 'working' || direct.state === 'subagents') {
         s.runState = 'RUN_STATE_RUNNING';
@@ -1519,7 +1532,7 @@ function attachLiveHookActivities(sessions) {
   const fallbackNodeAct = getFreshActivity(latestNodeHookActivity);
   if (!matchedAny && fallbackNodeAct) {
     const target = sessions.find((s) => s.runState === 'RUN_STATE_RUNNING') || sessions[0];
-    if (target) {
+    if (target && !isStaleIdleHook(target, fallbackNodeAct)) {
       target.liveActivity = fallbackNodeAct;
       if (fallbackNodeAct.state === 'thinking' || fallbackNodeAct.state === 'working' || fallbackNodeAct.state === 'subagents') {
         target.runState = 'RUN_STATE_RUNNING';
@@ -3436,6 +3449,10 @@ function buildWearCompactQuotas(quotaGroups) {
       name,
       w: toPct(weeklyBucket),
       h5: toPct(h5Bucket),
+      wResetTime: weeklyBucket?.resetTime || null,
+      h5ResetTime: h5Bucket?.resetTime || null,
+      wResetText: weeklyBucket?.resetText || '',
+      h5ResetText: h5Bucket?.resetText || '',
     };
   });
 }
@@ -3451,10 +3468,10 @@ function resolveWearSessionState(session) {
       typeof act.updatedAt === 'number' ? act.updatedAt : Date.parse(String(act.updatedAt || ''));
     const ageMs = Number.isFinite(updMs) ? Date.now() - updMs : 0;
     const expired =
-      (act.state === 'celebrate' && ageMs > 8500) ||
+      (act.state === 'celebrate' && ageMs > 5500) ||
       ((act.state === 'thinking' || act.state === 'working' || act.state === 'subagents') &&
         session.runState !== 'RUN_STATE_RUNNING' &&
-        ageMs > 180_000);
+        ageMs > 25_000);
     if (!expired) freshAct = act;
   }
 

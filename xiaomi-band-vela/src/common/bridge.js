@@ -4,7 +4,7 @@ import storage from '@system.storage'
 import prompt from '@system.prompt'
 import brightness from '@system.brightness'
 
-const STORAGE_QUOTA_KEY = 'kemiholo_quota_lite_v3'
+const STORAGE_QUOTA_KEY = 'kemiholo_quota_lite_v4'
 
 function pad2(n) {
   return n < 10 ? `0${n}` : `${n}`
@@ -52,8 +52,11 @@ export function sanitizeVelaText(raw) {
 function createLiteBridge() {
   const state = {
     bleConnected: false,
+    bleConnecting: false,
+    received: false,
     lastOkAt: 0,
-    ok: false,
+    lastSendOkAt: 0,
+    ok: true,
     devs: 0,
     st: 'idle',
     sub: 0,
@@ -62,6 +65,10 @@ function createLiteBridge() {
     gw: 100,
     c5: 100,
     cw: 100,
+    g5r: '',
+    gwr: '',
+    c5r: '',
+    cwr: '',
     gpt: -1,
     bat: -1,
     chg: false,
@@ -83,9 +90,11 @@ function createLiteBridge() {
     }
   }
 
-  function markLinkAlive() {
+  function markPacketReceived() {
     clearPendingFailTimer()
     state.bleConnected = true
+    state.bleConnecting = false
+    state.received = true
     state.lastOkAt = Date.now()
   }
 
@@ -146,6 +155,10 @@ function createLiteBridge() {
           gw: state.gw,
           c5: state.c5,
           cw: state.cw,
+          g5r: state.g5r,
+          gwr: state.gwr,
+          c5r: state.c5r,
+          cwr: state.cwr,
           gpt: state.gpt,
           bat: state.bat,
           syncHm: state.syncHm
@@ -161,11 +174,11 @@ function createLiteBridge() {
       storage.get({
         key: STORAGE_QUOTA_KEY,
         success(raw) {
-          if (!raw || state.syncHm) return
+          if (!raw || state.received) return
           try {
             const c = JSON.parse(raw)
             if (c && typeof c === 'object') {
-              state.ok = Number(c.ok) === 1 || c.ok === true
+              state.ok = c.ok === undefined ? true : (Number(c.ok) === 1 || c.ok === true)
               state.devs = Number(c.devs) || 0
               state.st = String(c.st || 'idle')
               state.sub = Number(c.sub) || 0
@@ -174,6 +187,10 @@ function createLiteBridge() {
               state.gw = clampPct(c.gw, 100)
               state.c5 = clampPct(c.c5, 100)
               state.cw = clampPct(c.cw, 100)
+              state.g5r = sanitizeVelaText(c.g5r || '')
+              state.gwr = sanitizeVelaText(c.gwr || '')
+              state.c5r = sanitizeVelaText(c.c5r || '')
+              state.cwr = sanitizeVelaText(c.cwr || '')
               state.gpt = typeof c.gpt === 'number' ? c.gpt : -1
               if (typeof c.bat === 'number' && c.bat >= 1 && c.bat <= 100) {
                 state.bat = Math.round(c.bat)
@@ -204,8 +221,15 @@ function createLiteBridge() {
     }, 5500)
   }
 
+  function clearCelebrateReset() {
+    if (celebrateTimer) {
+      clearTimeout(celebrateTimer)
+      celebrateTimer = null
+    }
+  }
+
   function applyQuota(msg) {
-    markLinkAlive()
+    markPacketReceived()
     state.ok = msg.ok === undefined ? true : (Number(msg.ok) === 1 || msg.ok === true)
     state.devs = Math.max(0, Number(msg.devs) || 0)
     state.sub = Math.max(0, Number(msg.sub) || 0)
@@ -216,6 +240,18 @@ function createLiteBridge() {
     state.gw = clampPct(msg.gw, state.gw)
     state.c5 = clampPct(msg.c5, state.c5)
     state.cw = clampPct(msg.cw, state.cw)
+    if (msg.g5r !== undefined && msg.g5r !== null) {
+      state.g5r = sanitizeVelaText(msg.g5r)
+    }
+    if (msg.gwr !== undefined && msg.gwr !== null) {
+      state.gwr = sanitizeVelaText(msg.gwr)
+    }
+    if (msg.c5r !== undefined && msg.c5r !== null) {
+      state.c5r = sanitizeVelaText(msg.c5r)
+    }
+    if (msg.cwr !== undefined && msg.cwr !== null) {
+      state.cwr = sanitizeVelaText(msg.cwr)
+    }
     if (msg.gpt !== undefined && msg.gpt !== null && Number(msg.gpt) >= 0) {
       state.gpt = clampPct(msg.gpt, -1)
     } else {
@@ -235,6 +271,8 @@ function createLiteBridge() {
     state.syncHm = nowHm()
     if (state.st === 'celebrate' || state.st === 'done') {
       scheduleCelebrateReset()
+    } else {
+      clearCelebrateReset()
     }
     persistCache()
     notify()
@@ -245,6 +283,10 @@ function createLiteBridge() {
     let gw = state.gw
     let c5 = state.c5
     let cw = state.cw
+    let g5r = state.g5r
+    let gwr = state.gwr
+    let c5r = state.c5r
+    let cwr = state.cwr
     let gpt = -1
     if (Array.isArray(msg.quotas)) {
       for (let i = 0; i < msg.quotas.length; i++) {
@@ -253,9 +295,13 @@ function createLiteBridge() {
         if (nm.indexOf('gemini') >= 0) {
           g5 = clampPct(q.h5, g5)
           gw = clampPct(q.w, gw)
+          if (q.h5r) g5r = sanitizeVelaText(q.h5r)
+          if (q.wr) gwr = sanitizeVelaText(q.wr)
         } else if (nm.indexOf('claude') >= 0) {
           c5 = clampPct(q.h5, c5)
           cw = clampPct(q.w, cw)
+          if (q.h5r) c5r = sanitizeVelaText(q.h5r)
+          if (q.wr) cwr = sanitizeVelaText(q.wr)
         } else if (nm.indexOf('gpt') >= 0) {
           gpt = clampPct(q.h5 !== undefined ? q.h5 : q.w, -1)
         }
@@ -279,6 +325,10 @@ function createLiteBridge() {
       gw,
       c5,
       cw,
+      g5r,
+      gwr,
+      c5r,
+      cwr,
       gpt,
       bat: msg.bat,
       chg: msg.chg
@@ -286,7 +336,7 @@ function createLiteBridge() {
   }
 
   function applyHapticAlert(msg) {
-    markLinkAlive()
+    markPacketReceived()
     const ev = String(msg.event || 'celebrate').toLowerCase()
     const now = Date.now()
     if (ev === 'celebrate' || ev === 'error' || ev === 'waiting_input') {
@@ -296,6 +346,8 @@ function createLiteBridge() {
       }
       if (ev === 'celebrate') {
         scheduleCelebrateReset()
+      } else {
+        clearCelebrateReset()
       }
     }
     const prev = lastHapticAt[ev] || 0
@@ -334,7 +386,7 @@ function createLiteBridge() {
     } else if (tp === 'SNAPSHOT') {
       applyLegacySnapshot(msg)
     } else if (tp === 'PONG') {
-      markLinkAlive()
+      markPacketReceived()
       notify()
     }
   }
@@ -348,6 +400,9 @@ function createLiteBridge() {
     }
 
     const sendAt = Date.now()
+    // CRITICAL: Always serialize to JSON string! Passing a raw JS Object to Vela
+    // `@system.interconnect` conn.send fires success() while transmitting "[object Object]"!
+    const jsonText = typeof payload === 'string' ? payload : JSON.stringify(payload)
 
     function handleFinalFail(errData, errCode) {
       clearPendingFailTimer()
@@ -356,8 +411,9 @@ function createLiteBridge() {
         if (state.lastOkAt >= sendAt) {
           return
         }
-        if (state.lastOkAt === 0 && state.bleConnected) {
+        if (state.lastOkAt === 0 && (state.bleConnected || state.bleConnecting)) {
           state.bleConnected = false
+          state.bleConnecting = false
           notify()
         }
         if (!options.silent) {
@@ -369,46 +425,26 @@ function createLiteBridge() {
       }, 1500)
     }
 
-    function sendStringFallback() {
-      try {
-        conn.send({
-          data: JSON.stringify(payload),
-          success() {
-            const wasOff = !state.bleConnected
-            markLinkAlive()
-            if (wasOff) notify()
-            if (typeof options.onSuccess === 'function') options.onSuccess()
-          },
-          fail(errData, errCode) {
-            handleFinalFail(errData, errCode)
-          }
-        })
-      } catch (e2) {
-        handleFinalFail(e2, -1)
-      }
-    }
-
     try {
       conn.send({
-        data: payload,
+        data: jsonText,
         success() {
-          const wasOff = !state.bleConnected
-          markLinkAlive()
-          if (wasOff) notify()
+          clearPendingFailTimer()
+          state.lastSendOkAt = Date.now()
+          if (!state.bleConnected && !state.bleConnecting) {
+            state.bleConnecting = true
+            notify()
+          }
           if (typeof options.onSuccess === 'function') options.onSuccess()
         },
         fail(errData, errCode) {
-          if (Number(errCode) === 202 || typeof payload === 'object') {
-            sendStringFallback()
-          } else {
-            handleFinalFail(errData, errCode)
-          }
+          handleFinalFail(errData, errCode)
         }
       })
       return true
     } catch (e) {
-      sendStringFallback()
-      return true
+      handleFinalFail(e, -1)
+      return false
     }
   }
 
@@ -425,21 +461,23 @@ function createLiteBridge() {
       conn = interconnect.instance()
       if (conn) {
         conn.onopen = () => {
-          markLinkAlive()
+          state.bleConnecting = true
           notify()
           requestQuota(true)
         }
         conn.onclose = () => {
           // Mi Fitness XMS closes idle transient sessions between packets;
-          // preserve active sync state once any message has succeeded.
-          if (state.lastOkAt === 0 && state.bleConnected) {
+          // preserve active sync state once any message has arrived from phone.
+          if (state.lastOkAt === 0 && (state.bleConnected || state.bleConnecting)) {
             state.bleConnected = false
+            state.bleConnecting = false
             notify()
           }
         }
         conn.onerror = () => {
-          if (state.lastOkAt === 0 && state.bleConnected) {
+          if (state.lastOkAt === 0 && (state.bleConnected || state.bleConnecting)) {
             state.bleConnected = false
+            state.bleConnecting = false
             notify()
           }
         }
@@ -451,7 +489,7 @@ function createLiteBridge() {
           conn.getReadyState({
             success(res) {
               if (res && (Number(res.status) === 1 || Number(res) === 1)) {
-                markLinkAlive()
+                state.bleConnecting = true
                 notify()
                 requestQuota(true)
               }

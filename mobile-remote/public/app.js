@@ -1153,6 +1153,15 @@ function clearStageCelebrateReturnTimer() {
   }
 }
 
+function applyAutoSyncedPetState(nextState, subCount = 0) {
+  window.__kemiInAutoStageSync = true;
+  try {
+    holoStage.setPetState(nextState, subCount);
+  } finally {
+    window.__kemiInAutoStageSync = false;
+  }
+}
+
 function scheduleStageCelebrateAutoReturn() {
   clearStageCelebrateReturnTimer();
   lastCelebrateEnteredAt = Date.now();
@@ -1162,8 +1171,9 @@ function scheduleStageCelebrateAutoReturn() {
       syncStageWithLiveAgentActivity();
       if (holoStage.getPetState() === 'celebrate' && Date.now() - lastCelebrateEnteredAt >= 5250) {
         lastAppliedStageSubagentCount = 0;
+        els.liveHookPill.dataset.sessionSummary = '';
         els.liveHookPill.classList.add('hidden');
-        holoStage.setPetState('idle', 0);
+        applyAutoSyncedPetState('idle', 0);
       }
     }
   }, 5300);
@@ -1240,19 +1250,14 @@ function syncStageWithLiveAgentActivity() {
     if (mapped === 'celebrate' && holoStage.getPetState() === 'celebrate' && lastCelebrateEnteredAt > 0 && Date.now() - lastCelebrateEnteredAt >= 5300) {
       clearStageCelebrateReturnTimer();
       lastAppliedStageSubagentCount = 0;
+      els.liveHookPill.dataset.sessionSummary = '';
       els.liveHookPill.classList.add('hidden');
-      holoStage.setPetState('idle', 0);
+      applyAutoSyncedPetState('idle', 0);
       return;
     }
-    if (holoStage.getPetState() !== mapped || liveSubCount !== lastAppliedStageSubagentCount) {
-      lastAppliedStageSubagentCount = liveSubCount;
-      holoStage.setPetState(mapped, liveSubCount);
-      if (mapped === 'celebrate') {
-        scheduleStageCelebrateAutoReturn();
-      } else {
-        clearStageCelebrateReturnTimer();
-      }
-    }
+    const rawDev = String(runningSess.deviceName || '主机').replace(/^[^の]{1,10}の/, '').trim().slice(0, 6) || '主机';
+    const rawTitle = String(runningSess.title || runningSess.summary || '').trim();
+    els.liveHookPill.dataset.sessionSummary = rawTitle ? `[${rawDev}] ${rawTitle}` : '';
     const labelText =
       mapped === 'subagents' && liveSubCount > 0
         ? `🐝 ${liveSubCount} 个子代理协作`
@@ -1261,7 +1266,17 @@ function syncStageWithLiveAgentActivity() {
           : '🧠 思考中';
     els.liveHookPill.textContent = labelText;
     els.liveHookPill.classList.remove('hidden');
+    if (holoStage.getPetState() !== mapped || liveSubCount !== lastAppliedStageSubagentCount) {
+      lastAppliedStageSubagentCount = liveSubCount;
+      applyAutoSyncedPetState(mapped, liveSubCount);
+      if (mapped === 'celebrate') {
+        scheduleStageCelebrateAutoReturn();
+      } else {
+        clearStageCelebrateReturnTimer();
+      }
+    }
   } else {
+    els.liveHookPill.dataset.sessionSummary = '';
     els.liveHookPill.classList.add('hidden');
     const curStageState = holoStage.getPetState();
     const celebrateExpired =
@@ -1270,7 +1285,7 @@ function syncStageWithLiveAgentActivity() {
     if (curStageState !== 'idle' && (curStageState !== 'celebrate' || celebrateExpired)) {
       clearStageCelebrateReturnTimer();
       lastAppliedStageSubagentCount = 0;
-      holoStage.setPetState('idle', 0);
+      applyAutoSyncedPetState('idle', 0);
     }
   }
 }

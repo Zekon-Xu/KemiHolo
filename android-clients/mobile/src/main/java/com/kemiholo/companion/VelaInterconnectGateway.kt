@@ -106,6 +106,32 @@ class VelaInterconnectGateway(
     @Volatile
     private var foregroundUiBridge: ForegroundUiBridge? = null
 
+    private data class PhoneStageMirror(
+        val petState: String,
+        val subagents: Int,
+        val summary: String,
+        val isManualOverride: Boolean,
+        val updatedAtElapsedMs: Long
+    )
+
+    @Volatile
+    private var latestPhoneStageMirror: PhoneStageMirror? = null
+
+    @Volatile
+    private var lastMirroredStageSig: String = ""
+
+    private val pushPhoneMirrorRunnable = Runnable {
+        if (!running.get() || !hasConnectedBand()) return@Runnable
+        ioExecutor.execute {
+            try {
+                val snap = hubClient.getRecentCompactSnapshotOrFetch(maxAgeMs = 15_000L)
+                val quota = prepareQuotaPacketForBroadcast(hubClient.buildBandQuotaJsonFromSnapshot(snap))
+                broadcastJsonToBand(quota)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     @Volatile
     var lastCommandSummary: String = "等待手环指令"
         private set
@@ -114,7 +140,7 @@ class VelaInterconnectGateway(
         directClient.messageListener = object : XiaomiBandDirectClient.InterconnectMessageListener {
             override fun onDirectSessionReady(deviceName: String, mac: String) {
                 ioExecutor.execute {
-                    val quota = enrichWithBandBattery(hubClient.fetchBandQuotaFast(), null)
+                    val quota = prepareQuotaPacketForBroadcast(hubClient.fetchBandQuotaFast(), null)
                     directClient.sendDirectInterconnectJson(quota.toString())
                 }
             }
@@ -216,6 +242,7 @@ class VelaInterconnectGateway(
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        mainHandler.removeCallbacks(pushPhoneMirrorRunnable)
         xmsWatchdog?.shutdownNow()
         xmsWatchdog = null
         speechHelper.destroy()
@@ -348,7 +375,7 @@ class VelaInterconnectGateway(
                             subscribeConnectionDataItemSafe(firstId, firstName)
                             ioExecutor.execute {
                                 refreshBandBatteryIfStale(firstId, waitIfUnknown = true)
-                                val quota = enrichWithBandBattery(hubClient.fetchBandQuotaFast(), firstId)
+                                val quota = prepareQuotaPacketForBroadcast(hubClient.fetchBandQuotaFast(), firstId)
                                 sendToSingleBandNode(firstId, quota.toString())
                             }
                             mainHandler.post {
@@ -370,7 +397,7 @@ class VelaInterconnectGateway(
                                         registerMessageListenerImmediate(firstId)
                                         ioExecutor.execute {
                                             refreshBandBatteryIfStale(firstId, waitIfUnknown = true)
-                                            val quota = enrichWithBandBattery(hubClient.fetchBandQuotaFast(), firstId)
+                                            val quota = prepareQuotaPacketForBroadcast(hubClient.fetchBandQuotaFast(), firstId)
                                             sendToSingleBandNode(firstId, quota.toString())
                                         }
                                         mainHandler.post {
@@ -455,6 +482,85 @@ class VelaInterconnectGateway(
                 "⚪ 待连接《小米运动健康》 · 无需卸载运动健康，刷完包后打开《小米运动健康》即可自动共存同步"
             }
         }
+    }
+
+    fun hasConnectedBand(): Boolean =
+        connectedBandNodes.isNotEmpty() || directClient.isAuthenticatedReady
+
+    fun updatePhoneStageState(
+        petState: String,
+        subagents: Int,
+        summary: String,
+        isManualOverride: Boolean
+    ) {
+        val rawSt = petState.trim().lowercase().ifBlank { "idle" }
+        val cleanSub = if (rawSt == "idle" || rawSt == "celebrate") 0 else subagents.coerceAtLeast(0)
+        val effSt = if (cleanSub > 0 && rawSt != "waiting_input" && rawSt != "error") "subagents" else rawSt
+        val cleanSummary = if (effSt == "idle") {
+            ""
+        } else {
+            HubApiClient.sanitizeForVelaFont(summary).take(18).trim()
+        }
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        latestPhoneStageMirror = PhoneStageMirror(
+            petState = effSt,
+            subagents = cleanSub,
+            summary = cleanSummary,
+            isManualOverride = isManualOverride,
+            updatedAtElapsedMs = nowElapsed
+        )
+
+        val sig = "$effSt|$cleanSub|$cleanSummary|$isManualOverride"
+        if (sig != lastMirroredStageSig) {
+            lastMirroredStageSig = sig
+            if (running.get() && hasConnectedBand()) {
+                mainHandler.removeCallbacks(pushPhoneMirrorRunnable)
+                mainHandler.postDelayed(pushPhoneMirrorRunnable, 70L)
+            }
+        }
+    }
+
+    private fun resolveActivePhoneStageMirror(): PhoneStageMirror? {
+        val mirror = latestPhoneStageMirror ?: return null
+        val ageMs = android.os.SystemClock.elapsedRealtime() - mirror.updatedAtElapsedMs
+        val isResumed = foregroundUiBridge?.isActivityResumed() == true
+        if (mirror.isManualOverride && (isResumed || ageMs <= 60_000L)) {
+            return mirror
+        }
+        if (prefs.isHubConfigured && isResumed && ageMs <= 12_000L) {
+            return mirror
+        }
+        return null
+    }
+
+    fun prepareQuotaPacketForBroadcast(pkt: JSONObject, nodeId: String? = null): JSONObject {
+        val mirror = resolveActivePhoneStageMirror()
+        if (mirror != null) {
+            pkt.put("st", mirror.petState)
+            pkt.put("sub", mirror.subagents)
+            if (mirror.isManualOverride) {
+                pkt.put("ok", 1)
+            }
+            if (mirror.petState == "idle") {
+                pkt.remove("top")
+            } else if (mirror.summary.isNotBlank()) {
+                pkt.put("top", mirror.summary)
+            }
+        }
+        return enrichWithBandBattery(pkt, nodeId)
+    }
+
+    fun prepareSnapshotPacketForBroadcast(snap: JSONObject, nodeId: String? = null): JSONObject {
+        val mirror = resolveActivePhoneStageMirror()
+        if (mirror != null) {
+            snap.put("petState", mirror.petState)
+            snap.put("subagents", mirror.subagents)
+            if (mirror.isManualOverride) {
+                snap.put("hubConnected", true)
+                snap.put("online", true)
+            }
+        }
+        return enrichWithBandBattery(snap, nodeId)
     }
 
     fun broadcastJsonToBand(payload: JSONObject) {
@@ -548,7 +654,7 @@ class VelaInterconnectGateway(
                     listenerConfirmedNodes.add(nodeId)
                     ioExecutor.execute {
                         refreshBandBatteryIfStale(nodeId, waitIfUnknown = latestBandBatteryPct !in 1..100)
-                        val quota = enrichWithBandBattery(hubClient.fetchBandQuotaFast(), nodeId)
+                        val quota = prepareQuotaPacketForBroadcast(hubClient.fetchBandQuotaFast(), nodeId)
                         sendToSingleBandNode(nodeId, quota.toString())
                     }
                 }
@@ -731,17 +837,17 @@ class VelaInterconnectGateway(
 
         when (cmd) {
             "GET_QUOTA" -> {
-                val quota = enrichWithBandBattery(hubClient.fetchBandQuotaFast(), effNodeId)
+                val quota = prepareQuotaPacketForBroadcast(hubClient.fetchBandQuotaFast(), effNodeId)
                 emitToBand(quota)
             }
 
             "PING" -> {
                 if (cmdJson.optBoolean("lite", false)) {
-                    val quota = enrichWithBandBattery(hubClient.fetchBandQuotaFast(), effNodeId)
+                    val quota = prepareQuotaPacketForBroadcast(hubClient.fetchBandQuotaFast(), effNodeId)
                     quota.put("pongTs", cmdJson.optLong("ts", System.currentTimeMillis()))
                     emitToBand(quota)
                 } else {
-                    val snap = enrichWithBandBattery(
+                    val snap = prepareSnapshotPacketForBroadcast(
                         hubClient.fetchBandCompactSnapshotFast(includeArchived = true),
                         effNodeId
                     )
@@ -752,7 +858,7 @@ class VelaInterconnectGateway(
 
             "GET_SNAPSHOT" -> {
                 val includeArch = cmdJson.optBoolean("includeArchived", true)
-                val snap = enrichWithBandBattery(
+                val snap = prepareSnapshotPacketForBroadcast(
                     hubClient.fetchBandCompactSnapshotFast(includeArchived = includeArch),
                     effNodeId
                 )
@@ -1202,12 +1308,18 @@ class VelaInterconnectGateway(
         fun parseIncomingBandJson(rawText: String?): JSONObject? {
             var trimmed = rawText?.trim().orEmpty()
             if (trimmed.isEmpty()) return null
+            if (trimmed.equals("[object Object]", ignoreCase = true)) {
+                return JSONObject().put("cmd", "GET_QUOTA")
+            }
             return try {
                 if (trimmed.startsWith("\"")) {
                     val unquoted = JSONTokener(trimmed).nextValue()
                     if (unquoted is String) {
                         trimmed = unquoted.trim()
                     }
+                }
+                if (trimmed.equals("[object Object]", ignoreCase = true)) {
+                    return JSONObject().put("cmd", "GET_QUOTA")
                 }
                 if (!trimmed.startsWith("{")) return null
                 val obj = JSONObject(trimmed)
@@ -1217,6 +1329,9 @@ class VelaInterconnectGateway(
                         is JSONObject -> if (inner.has("cmd")) return inner
                         is String -> {
                             val s = inner.trim()
+                            if (s.equals("[object Object]", ignoreCase = true)) {
+                                return JSONObject().put("cmd", "GET_QUOTA")
+                            }
                             if (s.startsWith("{")) {
                                 val innerObj = JSONObject(s)
                                 if (innerObj.has("cmd")) return innerObj

@@ -40,7 +40,8 @@ data class HubQuotaBucket(
     val zhLabel: String,
     val resetText: String,
     val remainingPercent: Int,
-    val tier: String
+    val tier: String,
+    val resetTime: String = ""
 )
 
 data class HubQuotaGroup(
@@ -117,6 +118,18 @@ class HubApiClient(private val prefs: HoloPrefsStore) {
 
     private val sessionDeviceCache = ConcurrentHashMap<String, String>()
     private val deviceNameToIdCache = ConcurrentHashMap<String, String>()
+
+    @Volatile
+    private var cachedQuotaGroupsForReset: JSONArray? = null
+
+    @Volatile
+    private var cachedQuotaGroupsFetchedAtMs: Long = 0L
+
+    @Volatile
+    private var lastCompactSnapshotCache: JSONObject? = null
+
+    @Volatile
+    private var lastCompactSnapshotAtMs: Long = 0L
 
     @Volatile
     private var cachedHostKey: String = ""
@@ -474,6 +487,10 @@ class HubApiClient(private val prefs: HoloPrefsStore) {
             }
 
             val quotaArr = root.optJSONArray("quotaGroups") ?: JSONArray()
+            if (quotaArr.length() > 0) {
+                cachedQuotaGroupsForReset = quotaArr
+                cachedQuotaGroupsFetchedAtMs = System.currentTimeMillis()
+            }
             val quotaGroups = mutableListOf<HubQuotaGroup>()
             for (i in 0 until quotaArr.length()) {
                 val g = quotaArr.optJSONObject(i) ?: continue
@@ -489,13 +506,15 @@ class HubApiClient(private val prefs: HoloPrefsStore) {
                             else -> "low"
                         }
                     }
+                    val rawResetTime = b.optString("resetTime").takeIf { it != "null" }.orEmpty()
                     buckets.add(
                         HubQuotaBucket(
                             shortLabel = b.optString("shortLabel"),
                             zhLabel = b.optString("zhLabel"),
                             resetText = b.optString("resetText"),
                             remainingPercent = pct,
-                            tier = tier
+                            tier = tier,
+                            resetTime = rawResetTime
                         )
                     )
                 }
@@ -636,8 +655,85 @@ class HubApiClient(private val prefs: HoloPrefsStore) {
         return buildBandQuotaJsonFromSnapshot(snap)
     }
 
+    fun getRecentCompactSnapshotOrFetch(maxAgeMs: Long = 15_000L): JSONObject {
+        val cached = lastCompactSnapshotCache
+        val now = System.currentTimeMillis()
+        if (cached != null && now - lastCompactSnapshotAtMs <= maxAgeMs) {
+            try {
+                return JSONObject(cached.toString())
+            } catch (_: Throwable) {
+            }
+        }
+        return fetchBandCompactSnapshotFast(includeArchived = false)
+    }
+
     fun buildBandQuotaJsonFromSnapshot(snap: JSONObject): JSONObject =
         Companion.buildBandQuotaJson(snap)
+
+    private fun enrichCompactQuotasFromSessionsIfMissing(quotasArr: JSONArray?) {
+        if (quotasArr == null || quotasArr.length() == 0 || !prefs.isHubConfigured) return
+        var hasAnyResetInfo = false
+        for (i in 0 until quotasArr.length()) {
+            val q = quotasArr.optJSONObject(i) ?: continue
+            val hasTime = q.optString("h5ResetTime").takeIf { it != "null" }?.isNotBlank() == true ||
+                q.optString("wResetTime").takeIf { it != "null" }?.isNotBlank() == true
+            val hasTxt = q.optString("h5ResetText").isNotBlank() || q.optString("wResetText").isNotBlank()
+            if (hasTime || hasTxt) {
+                hasAnyResetInfo = true
+                break
+            }
+        }
+        if (hasAnyResetInfo) return
+
+        val now = System.currentTimeMillis()
+        var groups = cachedQuotaGroupsForReset
+        if (groups == null || now - cachedQuotaGroupsFetchedAtMs > 30_000L) {
+            val sessRes = proxyRequest("GET", "/api/sessions")
+            if (sessRes.statusCode in 200..299) {
+                try {
+                    val root = JSONObject(String(sessRes.bodyBytes, Charsets.UTF_8))
+                    val fetched = root.optJSONArray("quotaGroups")
+                    if (fetched != null && fetched.length() > 0) {
+                        groups = fetched
+                        cachedQuotaGroupsForReset = fetched
+                        cachedQuotaGroupsFetchedAtMs = now
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        if (groups == null) return
+
+        for (i in 0 until quotasArr.length()) {
+            val q = quotasArr.optJSONObject(i) ?: continue
+            val qName = q.optString("name").lowercase()
+            for (gIdx in 0 until groups.length()) {
+                val grp = groups.optJSONObject(gIdx) ?: continue
+                val gId = grp.optString("groupId").lowercase()
+                val gTitle = grp.optString("title").lowercase()
+                val isGemGrp = gId == "gemini" || gTitle.contains("gemini")
+                val isClaudeGrp = !isGemGrp && (gId.contains("claude") || gTitle.contains("claude") || gTitle.contains("gpt"))
+                val matches = (qName.contains("gemini") && isGemGrp) ||
+                    ((qName.contains("claude") || qName.contains("gpt")) && isClaudeGrp)
+                if (!matches) continue
+
+                val bArr = grp.optJSONArray("buckets") ?: continue
+                for (bIdx in 0 until bArr.length()) {
+                    val b = bArr.optJSONObject(bIdx) ?: continue
+                    val win = "${b.optString("window")} ${b.optString("bucketId")} ${b.optString("shortLabel")}".lowercase()
+                    val rTime = b.optString("resetTime").takeIf { it != "null" }.orEmpty()
+                    val rText = b.optString("resetText").takeIf { it != "null" }.orEmpty()
+                    if (win.contains("5h") || win.contains("hour")) {
+                        if (rTime.isNotBlank()) q.put("h5ResetTime", rTime)
+                        if (rText.isNotBlank()) q.put("h5ResetText", rText)
+                    } else if (win.contains("week")) {
+                        if (rTime.isNotBlank()) q.put("wResetTime", rTime)
+                        if (rText.isNotBlank()) q.put("wResetText", rText)
+                    }
+                }
+            }
+        }
+    }
 
     /**
      * Builds the exact compact SNAPSHOT JSON payload for Xiaomi Smart Band 9 Pro `@system.interconnect`.
@@ -670,6 +766,11 @@ class HubApiClient(private val prefs: HoloPrefsStore) {
                             obj.put("subagents", summedSubs)
                         }
                     }
+                    val quotasArr = obj.optJSONArray("quotas")
+                    enrichCompactQuotasFromSessionsIfMissing(quotasArr)
+                    populateFormattedResetLabelsOnQuotas(quotasArr)
+                    lastCompactSnapshotCache = JSONObject(obj.toString())
+                    lastCompactSnapshotAtMs = System.currentTimeMillis()
                     return obj
                 }
             } catch (_: Throwable) {
@@ -719,25 +820,41 @@ class HubApiClient(private val prefs: HoloPrefsStore) {
         for (grp in snapshot.quotaGroups) {
             var weeklyPct = 100
             var h5Pct = 100
+            var wResetTime = ""
+            var h5ResetTime = ""
+            var wResetText = ""
+            var h5ResetText = ""
             for (b in grp.buckets) {
                 val lbl = "${b.shortLabel} ${b.zhLabel}".lowercase()
                 if (lbl.contains("5h") || lbl.contains("5小时")) {
                     h5Pct = b.remainingPercent
+                    h5ResetTime = b.resetTime
+                    h5ResetText = b.resetText
                 } else if (lbl.contains("week") || lbl.contains("周")) {
                     weeklyPct = b.remainingPercent
+                    wResetTime = b.resetTime
+                    wResetText = b.resetText
                 }
             }
             if (grp.buckets.size == 1) {
-                weeklyPct = grp.buckets[0].remainingPercent
-                h5Pct = grp.buckets[0].remainingPercent
+                val only = grp.buckets[0]
+                weeklyPct = only.remainingPercent
+                h5Pct = only.remainingPercent
+                wResetTime = only.resetTime
+                wResetText = only.resetText
             }
             quotasArr.put(
                 JSONObject()
                     .put("name", grp.title)
                     .put("w", weeklyPct)
                     .put("h5", h5Pct)
+                    .put("wResetTime", wResetTime.ifBlank { JSONObject.NULL })
+                    .put("h5ResetTime", h5ResetTime.ifBlank { JSONObject.NULL })
+                    .put("wResetText", wResetText)
+                    .put("h5ResetText", h5ResetText)
             )
         }
+        populateFormattedResetLabelsOnQuotas(quotasArr)
         out.put("quotas", quotasArr)
 
         val devicesArr = JSONArray()
@@ -778,6 +895,8 @@ class HubApiClient(private val prefs: HoloPrefsStore) {
         }
         out.put("active", activeArr)
         out.put("archived", archivedArr)
+        lastCompactSnapshotCache = JSONObject(out.toString())
+        lastCompactSnapshotAtMs = System.currentTimeMillis()
         return out
     }
 
@@ -975,7 +1094,117 @@ class HubApiClient(private val prefs: HoloPrefsStore) {
             }
         }
 
-        fun buildBandQuotaJson(snap: JSONObject): JSONObject {
+        fun formatBandQuotaResetLabel(
+            pct: Int,
+            resetIso: String?,
+            resetText: String?,
+            isWeekly: Boolean,
+            nowMs: Long = System.currentTimeMillis(),
+            zoneId: java.time.ZoneId = java.time.ZoneId.systemDefault()
+        ): String {
+            val cleanIso = resetIso?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+            val resetMs = parseIsoTimestampMs(cleanIso)
+            if (resetMs > nowMs) {
+                val diffMs = resetMs - nowMs
+                val resetZdt = java.time.Instant.ofEpochMilli(resetMs).atZone(zoneId)
+                val hm = String.format(java.util.Locale.US, "%02d:%02d", resetZdt.hour, resetZdt.minute)
+                if (!isWeekly) {
+                    val totalMins = ((diffMs + 30_000L) / 60_000L).toInt().coerceAtLeast(1)
+                    val hours = totalMins / 60
+                    val mins = totalMins % 60
+                    val countdown = when {
+                        hours > 0 && mins > 0 -> "${hours}h${mins}m"
+                        hours > 0 -> "${hours}h"
+                        else -> "${mins}m"
+                    }
+                    return sanitizeForVelaFont("${hm}刷($countdown)")
+                } else {
+                    val nowZdt = java.time.Instant.ofEpochMilli(nowMs).atZone(zoneId)
+                    val daysDiff = java.time.temporal.ChronoUnit.DAYS.between(
+                        nowZdt.toLocalDate(),
+                        resetZdt.toLocalDate()
+                    )
+                    val label = when {
+                        daysDiff <= 0L -> "今天${hm}刷"
+                        daysDiff == 1L -> "明天${hm}刷"
+                        daysDiff in 2L..5L -> {
+                            val wkZh = when (resetZdt.dayOfWeek.value) {
+                                1 -> "周一"
+                                2 -> "周二"
+                                3 -> "周三"
+                                4 -> "周四"
+                                5 -> "周五"
+                                6 -> "周六"
+                                else -> "周日"
+                            }
+                            "${wkZh}${hm}刷"
+                        }
+                        else -> {
+                            val md = String.format(
+                                java.util.Locale.US,
+                                "%02d/%02d",
+                                resetZdt.monthValue,
+                                resetZdt.dayOfMonth
+                            )
+                            "$md ${hm}刷"
+                        }
+                    }
+                    return sanitizeForVelaFont(label)
+                }
+            }
+
+            val cleanTxt = sanitizeForVelaFont(resetText)
+            if (cleanTxt.isNotBlank()) {
+                val dVal = Regex("""(\d+)\s*天""").find(cleanTxt)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                val hVal = Regex("""(\d+)\s*小时""").find(cleanTxt)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                val mVal = Regex("""(\d+)\s*分""").find(cleanTxt)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                if (dVal > 0 || hVal > 0 || mVal > 0) {
+                    return if (isWeekly && dVal > 0) {
+                        sanitizeForVelaFont(if (hVal > 0) "${dVal}天${hVal}h后刷" else "${dVal}天后刷新")
+                    } else {
+                        val cd = when {
+                            hVal > 0 && mVal > 0 -> "${hVal}h${mVal}m"
+                            hVal > 0 -> "${hVal}h"
+                            else -> "${mVal}m"
+                        }
+                        sanitizeForVelaFont("${cd}后刷新")
+                    }
+                }
+            }
+
+            if (pct >= 100) {
+                return "满额(随用起算)"
+            }
+            if (resetMs in 1..nowMs) {
+                return "即将刷新"
+            }
+            return if (isWeekly) "按周自动刷新" else "自动滚动刷新"
+        }
+
+        fun populateFormattedResetLabelsOnQuotas(
+            quotasArr: JSONArray?,
+            nowMs: Long = System.currentTimeMillis(),
+            zoneId: java.time.ZoneId = java.time.ZoneId.systemDefault()
+        ) {
+            if (quotasArr == null) return
+            for (i in 0 until quotasArr.length()) {
+                val q = quotasArr.optJSONObject(i) ?: continue
+                val h5Pct = q.optInt("h5", 100).coerceIn(0, 100)
+                val wPct = q.optInt("w", 100).coerceIn(0, 100)
+                val h5Iso = q.optString("h5ResetTime").takeIf { it != "null" }
+                val wIso = q.optString("wResetTime").takeIf { it != "null" }
+                val h5Txt = q.optString("h5ResetText").takeIf { it != "null" }
+                val wTxt = q.optString("wResetText").takeIf { it != "null" }
+                q.put("h5r", formatBandQuotaResetLabel(h5Pct, h5Iso, h5Txt, isWeekly = false, nowMs = nowMs, zoneId = zoneId))
+                q.put("wr", formatBandQuotaResetLabel(wPct, wIso, wTxt, isWeekly = true, nowMs = nowMs, zoneId = zoneId))
+            }
+        }
+
+        fun buildBandQuotaJson(
+            snap: JSONObject,
+            nowMs: Long = System.currentTimeMillis(),
+            zoneId: java.time.ZoneId = java.time.ZoneId.systemDefault()
+        ): JSONObject {
             val hubOk = snap.optBoolean("hubConnected", false)
             val devicesArr = snap.optJSONArray("devices")
             var onlineDevs = snap.optInt("onlineDevicesCount", -1)
@@ -1028,6 +1257,10 @@ class HubApiClient(private val prefs: HoloPrefsStore) {
             var gw = 100
             var c5 = 100
             var cw = 100
+            var g5r = ""
+            var gwr = ""
+            var c5r = ""
+            var cwr = ""
             var gptPct = -1
 
             val quotasArr = snap.optJSONArray("quotas")
@@ -1039,10 +1272,42 @@ class HubApiClient(private val prefs: HoloPrefsStore) {
                         nm.contains("gemini") -> {
                             g5 = q.optInt("h5", 100).coerceIn(0, 100)
                             gw = q.optInt("w", 100).coerceIn(0, 100)
+                            g5r = formatBandQuotaResetLabel(
+                                pct = g5,
+                                resetIso = q.optString("h5ResetTime").takeIf { it != "null" },
+                                resetText = q.optString("h5ResetText").takeIf { it != "null" },
+                                isWeekly = false,
+                                nowMs = nowMs,
+                                zoneId = zoneId
+                            )
+                            gwr = formatBandQuotaResetLabel(
+                                pct = gw,
+                                resetIso = q.optString("wResetTime").takeIf { it != "null" },
+                                resetText = q.optString("wResetText").takeIf { it != "null" },
+                                isWeekly = true,
+                                nowMs = nowMs,
+                                zoneId = zoneId
+                            )
                         }
                         nm.contains("claude") -> {
                             c5 = q.optInt("h5", 100).coerceIn(0, 100)
                             cw = q.optInt("w", 100).coerceIn(0, 100)
+                            c5r = formatBandQuotaResetLabel(
+                                pct = c5,
+                                resetIso = q.optString("h5ResetTime").takeIf { it != "null" },
+                                resetText = q.optString("h5ResetText").takeIf { it != "null" },
+                                isWeekly = false,
+                                nowMs = nowMs,
+                                zoneId = zoneId
+                            )
+                            cwr = formatBandQuotaResetLabel(
+                                pct = cw,
+                                resetIso = q.optString("wResetTime").takeIf { it != "null" },
+                                resetText = q.optString("wResetText").takeIf { it != "null" },
+                                isWeekly = true,
+                                nowMs = nowMs,
+                                zoneId = zoneId
+                            )
                         }
                         nm.contains("gpt") || nm.contains("openai") -> {
                             gptPct = q.optInt("h5", q.optInt("w", 100)).coerceIn(0, 100)
@@ -1050,6 +1315,11 @@ class HubApiClient(private val prefs: HoloPrefsStore) {
                     }
                 }
             }
+
+            if (g5r.isBlank()) g5r = formatBandQuotaResetLabel(g5, null, null, isWeekly = false, nowMs = nowMs, zoneId = zoneId)
+            if (gwr.isBlank()) gwr = formatBandQuotaResetLabel(gw, null, null, isWeekly = true, nowMs = nowMs, zoneId = zoneId)
+            if (c5r.isBlank()) c5r = formatBandQuotaResetLabel(c5, null, null, isWeekly = false, nowMs = nowMs, zoneId = zoneId)
+            if (cwr.isBlank()) cwr = formatBandQuotaResetLabel(cw, null, null, isWeekly = true, nowMs = nowMs, zoneId = zoneId)
 
             val out = JSONObject()
                 .put("type", "QUOTA")
@@ -1061,6 +1331,10 @@ class HubApiClient(private val prefs: HoloPrefsStore) {
                 .put("gw", gw)
                 .put("c5", c5)
                 .put("cw", cw)
+                .put("g5r", g5r)
+                .put("gwr", gwr)
+                .put("c5r", c5r)
+                .put("cwr", cwr)
             if (topSummary.isNotBlank()) {
                 out.put("top", topSummary)
             }

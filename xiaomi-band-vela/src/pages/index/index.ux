@@ -26,20 +26,28 @@
       </div>
     </div>
 
-    <!-- Zone 3: Remaining Quotas Card (Pure Column/Row Divs, Zero Flex-Wrap, Zero Dynamic Class) -->
+    <!-- Zone 3: 2-Column Quota + Exact Refresh Time Card (100% Static Classes, Zero Dynamic Class) -->
     <div class="quota-card" @click="onRefresh">
       <!-- Gemini 5h & Weekly -->
       <div class="q-block">
         <div class="q-head">
           <text class="q-brand-g">Gemini</text>
-          <text class="q-nums">5h: {{g5}}%  周: {{gw}}%</text>
+          <text class="q-head-meta">{{syncText}}</text>
         </div>
-        <div class="q-bars">
-          <div class="bar-track">
-            <div class="bar-fill" style="width: {{g5Px}}px; background-color: {{g5Color}};"></div>
+        <div class="q-cols">
+          <div class="q-col">
+            <text class="q-col-num">5h: {{g5}}%</text>
+            <div class="bar-track">
+              <div class="bar-fill" style="width: {{g5Px}}px; background-color: {{g5Color}};"></div>
+            </div>
+            <text class="q-col-reset" style="color: {{g5ResetColor}};">{{g5Reset}}</text>
           </div>
-          <div class="bar-track">
-            <div class="bar-fill" style="width: {{gwPx}}px; background-color: {{gwColor}};"></div>
+          <div class="q-col">
+            <text class="q-col-num">周: {{gw}}%</text>
+            <div class="bar-track">
+              <div class="bar-fill" style="width: {{gwPx}}px; background-color: {{gwColor}};"></div>
+            </div>
+            <text class="q-col-reset" style="color: {{gwResetColor}};">{{gwReset}}</text>
           </div>
         </div>
       </div>
@@ -50,22 +58,24 @@
       <div class="q-block-c">
         <div class="q-head">
           <text class="q-brand-c">Claude</text>
-          <text class="q-nums">5h: {{c5}}%  周: {{cw}}%</text>
+          <text class="q-head-meta">{{claudeMetaText}}</text>
         </div>
-        <div class="q-bars">
-          <div class="bar-track">
-            <div class="bar-fill" style="width: {{c5Px}}px; background-color: {{c5Color}};"></div>
+        <div class="q-cols">
+          <div class="q-col">
+            <text class="q-col-num">5h: {{c5}}%</text>
+            <div class="bar-track">
+              <div class="bar-fill" style="width: {{c5Px}}px; background-color: {{c5Color}};"></div>
+            </div>
+            <text class="q-col-reset" style="color: {{c5ResetColor}};">{{c5Reset}}</text>
           </div>
-          <div class="bar-track">
-            <div class="bar-fill" style="width: {{cwPx}}px; background-color: {{cwColor}};"></div>
+          <div class="q-col">
+            <text class="q-col-num">周: {{cw}}%</text>
+            <div class="bar-track">
+              <div class="bar-fill" style="width: {{cwPx}}px; background-color: {{cwColor}};"></div>
+            </div>
+            <text class="q-col-reset" style="color: {{cwResetColor}};">{{cwReset}}</text>
           </div>
         </div>
-      </div>
-
-      <!-- Footer Caption + Sync Time -->
-      <div class="q-foot">
-        <text class="q-foot-hint">{{footHintText}}</text>
-        <text class="q-foot-sync">{{syncText}}</text>
       </div>
     </div>
 
@@ -102,6 +112,25 @@ function barFillColor(pct, normalColor) {
   return normalColor
 }
 
+function resetTextColor(pct) {
+  if (pct <= 15) return '#fda4af'
+  if (pct <= 35) return '#fcd34d'
+  return '#94a3b8'
+}
+
+function fallbackResetLabel(rawReset, pct, isWeekly, hasSynced) {
+  if (rawReset && String(rawReset).trim()) {
+    return String(rawReset).trim()
+  }
+  if (!hasSynced) {
+    return '待同步刷新时间'
+  }
+  if (Number(pct) >= 100) {
+    return '满额(随用起算)'
+  }
+  return isWeekly ? '按周自动刷新' : '自动滚动刷新'
+}
+
 function buildDateBatLabel(now, batPct, charging) {
   const mm = pad2(now.getMonth() + 1)
   const dd = pad2(now.getDate())
@@ -113,8 +142,20 @@ function buildDateBatLabel(now, batPct, charging) {
 }
 
 function resolveSessionCard(st) {
-  const hasLink = !!(st.bleConnected || st.lastOkAt > 0)
-  if (!hasLink && !st.syncHm) {
+  const hasPacket = !!(st.received || st.lastOkAt > 0)
+  const isConnecting = !!(st.bleConnected || st.bleConnecting)
+
+  if (!hasPacket && !st.syncHm) {
+    if (isConnecting) {
+      return {
+        title: '正在同步...',
+        badge: '连接中',
+        sub: '正在同步手机端实时状态与额度',
+        bg: '#0c1322',
+        border: '#1e293b',
+        color: '#7dd3fc'
+      }
+    }
     return {
       title: '待连手机',
       badge: '待连接',
@@ -124,7 +165,7 @@ function resolveSessionCard(st) {
       color: '#94a3b8'
     }
   }
-  if (!hasLink && st.syncHm) {
+  if (!hasPacket && !isConnecting && st.syncHm) {
     return {
       title: '离线缓存',
       badge: '离线',
@@ -134,7 +175,7 @@ function resolveSessionCard(st) {
       color: '#94a3b8'
     }
   }
-  if (!st.ok) {
+  if (hasPacket && !st.ok) {
     return {
       title: '中枢未连',
       badge: '已连手机',
@@ -145,7 +186,7 @@ function resolveSessionCard(st) {
     }
   }
 
-  const badge = st.devs > 0 ? `${st.devs}端在线` : '已连手机'
+  const badge = st.devs > 0 ? `${st.devs}端在线` : (hasPacket ? '已连手机' : `缓存 ${st.syncHm}`)
   const raw = String(st.st || 'idle').toLowerCase()
   const sub = Number(st.sub) || 0
 
@@ -239,21 +280,33 @@ export default {
     statusBg: '#0c1322',
     statusBorder: '#1e293b',
     statusColor: '#94a3b8',
-    footHintText: '左条:5小时  右条:周额度',
     syncText: '待同步',
+    claudeMetaText: 'Claude / GPT',
     g5: 100,
     gw: 100,
     g5Px: BAR_MAX_PX,
     gwPx: BAR_MAX_PX,
     g5Color: '#38bdf8',
     gwColor: '#38bdf8',
+    g5Reset: '待同步刷新时间',
+    gwReset: '待同步刷新时间',
+    g5ResetColor: '#94a3b8',
+    gwResetColor: '#94a3b8',
     c5: 100,
     cw: 100,
     c5Px: BAR_MAX_PX,
     cwPx: BAR_MAX_PX,
     c5Color: '#a78bfa',
     cwColor: '#a78bfa',
+    c5Reset: '待同步刷新时间',
+    cwReset: '待同步刷新时间',
+    c5ResetColor: '#94a3b8',
+    cwResetColor: '#94a3b8',
     clockTimer: null,
+    wakeTimerA: null,
+    wakeTimerB: null,
+    visibleSyncTimer: null,
+    showEnteredAt: 0,
     batTick: 0,
     unsub: null
   },
@@ -280,18 +333,65 @@ export default {
     const bridge = getBridge(this)
     bridge.setKeepScreenOn(this.keepScreenOn)
     this.applyBridgeState(bridge.state)
-    bridge.requestQuota(true)
+    this.startVisibleSyncLoop()
   },
 
   onHide() {
     this.stopClockLoop()
+    this.stopVisibleSyncLoop()
   },
 
   onDestroy() {
     this.stopClockLoop()
+    this.stopVisibleSyncLoop()
     if (typeof this.unsub === 'function') {
       this.unsub()
       this.unsub = null
+    }
+  },
+
+  startVisibleSyncLoop() {
+    this.stopVisibleSyncLoop()
+    const bridge = getBridge(this)
+    const enteredAt = Date.now()
+    this.showEnteredAt = enteredAt
+
+    // 1. Immediate 0ms sync request on wrist raise / app show
+    bridge.requestQuota(true)
+
+    // 2. Multi-shot wake retries at 650ms & 1800ms if Xiaomi Health interconnect took ~500ms to wake
+    this.wakeTimerA = setTimeout(() => {
+      this.wakeTimerA = null
+      if (bridge.state.lastOkAt < enteredAt) {
+        bridge.requestQuota(true)
+      }
+    }, 650)
+
+    this.wakeTimerB = setTimeout(() => {
+      this.wakeTimerB = null
+      if (bridge.state.lastOkAt < enteredAt) {
+        bridge.requestQuota(true)
+      }
+    }, 1800)
+
+    // 3. Active 6s auto-sync while screen is visible (stopped cleanly in onHide for zero background drain)
+    this.visibleSyncTimer = setInterval(() => {
+      bridge.requestQuota(true)
+    }, 6000)
+  },
+
+  stopVisibleSyncLoop() {
+    if (this.wakeTimerA) {
+      clearTimeout(this.wakeTimerA)
+      this.wakeTimerA = null
+    }
+    if (this.wakeTimerB) {
+      clearTimeout(this.wakeTimerB)
+      this.wakeTimerB = null
+    }
+    if (this.visibleSyncTimer) {
+      clearInterval(this.visibleSyncTimer)
+      this.visibleSyncTimer = null
     }
   },
 
@@ -423,11 +523,12 @@ export default {
     if (card.border !== this.statusBorder) this.statusBorder = card.border
     if (card.color !== this.statusColor) this.statusColor = card.color
 
-    const nextFoot = st.gpt >= 0 ? `左:5h 右:周 | GPT ${st.gpt}%` : '左条:5小时  右条:周额度'
-    if (nextFoot !== this.footHintText) this.footHintText = nextFoot
-
+    const hasSynced = !!(st.received || st.syncHm)
     const nextSync = st.syncHm ? `同步 ${st.syncHm}` : '待同步'
     if (nextSync !== this.syncText) this.syncText = nextSync
+
+    const nextClaudeMeta = st.gpt >= 0 ? `GPT: ${st.gpt}%` : 'Claude / GPT'
+    if (nextClaudeMeta !== this.claudeMetaText) this.claudeMetaText = nextClaudeMeta
 
     if (st.g5 !== this.g5) this.g5 = st.g5
     if (st.gw !== this.gw) this.gw = st.gw
@@ -440,6 +541,15 @@ export default {
     if (nextG5Color !== this.g5Color) this.g5Color = nextG5Color
     if (nextGwColor !== this.gwColor) this.gwColor = nextGwColor
 
+    const nextG5Reset = fallbackResetLabel(st.g5r, st.g5, false, hasSynced)
+    const nextGwReset = fallbackResetLabel(st.gwr, st.gw, true, hasSynced)
+    if (nextG5Reset !== this.g5Reset) this.g5Reset = nextG5Reset
+    if (nextGwReset !== this.gwReset) this.gwReset = nextGwReset
+    const nextG5ResetColor = resetTextColor(st.g5)
+    const nextGwResetColor = resetTextColor(st.gw)
+    if (nextG5ResetColor !== this.g5ResetColor) this.g5ResetColor = nextG5ResetColor
+    if (nextGwResetColor !== this.gwResetColor) this.gwResetColor = nextGwResetColor
+
     if (st.c5 !== this.c5) this.c5 = st.c5
     if (st.cw !== this.cw) this.cw = st.cw
     const nextC5Px = calcBarPx(st.c5)
@@ -450,6 +560,15 @@ export default {
     const nextCwColor = barFillColor(st.cw, '#a78bfa')
     if (nextC5Color !== this.c5Color) this.c5Color = nextC5Color
     if (nextCwColor !== this.cwColor) this.cwColor = nextCwColor
+
+    const nextC5Reset = fallbackResetLabel(st.c5r, st.c5, false, hasSynced)
+    const nextCwReset = fallbackResetLabel(st.cwr, st.cw, true, hasSynced)
+    if (nextC5Reset !== this.c5Reset) this.c5Reset = nextC5Reset
+    if (nextCwReset !== this.cwReset) this.cwReset = nextCwReset
+    const nextC5ResetColor = resetTextColor(st.c5)
+    const nextCwResetColor = resetTextColor(st.cw)
+    if (nextC5ResetColor !== this.c5ResetColor) this.c5ResetColor = nextC5ResetColor
+    if (nextCwResetColor !== this.cwResetColor) this.cwResetColor = nextCwResetColor
   },
 
   onRefresh() {
@@ -476,8 +595,8 @@ export default {
 
 .top-bar {
   width: 304px;
-  height: 44px;
-  margin-top: 22px;
+  height: 42px;
+  margin-top: 20px;
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
@@ -485,7 +604,7 @@ export default {
 
 .top-left {
   width: 204px;
-  height: 44px;
+  height: 42px;
   flex-direction: row;
   align-items: center;
 }
@@ -526,8 +645,8 @@ export default {
 
 .status-card {
   width: 304px;
-  height: 86px;
-  margin-top: 10px;
+  height: 84px;
+  margin-top: 8px;
   background-color: #0c1322;
   border-radius: 20px;
   border-width: 2px;
@@ -598,7 +717,7 @@ export default {
 .quota-card {
   width: 304px;
   height: 214px;
-  margin-top: 10px;
+  margin-top: 8px;
   background-color: #0b1220;
   border-width: 2px;
   border-style: solid;
@@ -611,105 +730,106 @@ export default {
 
 .q-block {
   width: 276px;
-  height: 62px;
+  height: 88px;
   flex-direction: column;
-  justify-content: center;
 }
 
 .q-block-c {
   width: 276px;
-  height: 62px;
-  margin-top: 10px;
+  height: 88px;
+  margin-top: 8px;
   flex-direction: column;
-  justify-content: center;
 }
 
 .q-divider {
   width: 276px;
   height: 1px;
-  margin-top: 10px;
+  margin-top: 8px;
   background-color: #1e293b;
 }
 
 .q-head {
   width: 276px;
-  height: 28px;
+  height: 22px;
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
 }
 
 .q-brand-g {
-  font-size: 20px;
+  font-size: 19px;
   font-weight: bold;
   color: #38bdf8;
   lines: 1;
 }
 
 .q-brand-c {
-  font-size: 20px;
+  font-size: 19px;
   font-weight: bold;
   color: #c084fc;
   lines: 1;
 }
 
-.q-nums {
-  font-size: 18px;
-  font-weight: bold;
-  color: #f8fafc;
-  lines: 1;
-}
-
-.q-bars {
-  width: 276px;
-  height: 14px;
-  margin-top: 8px;
-  flex-direction: row;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.bar-track {
-  width: 132px;
-  height: 12px;
-  background-color: #1e293b;
-  border-radius: 6px;
-  flex-direction: row;
-  align-items: center;
-}
-
-.bar-fill {
-  height: 12px;
-  border-radius: 6px;
-  background-color: #38bdf8;
-}
-
-.q-foot {
-  width: 276px;
-  height: 20px;
-  margin-top: 12px;
-  flex-direction: row;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.q-foot-hint {
-  font-size: 13px;
-  color: #64748b;
-  lines: 1;
-}
-
-.q-foot-sync {
+.q-head-meta {
   font-size: 13px;
   font-weight: bold;
   color: #94a3b8;
   lines: 1;
 }
 
+.q-cols {
+  width: 276px;
+  height: 62px;
+  margin-top: 4px;
+  flex-direction: row;
+  justify-content: space-between;
+}
+
+.q-col {
+  width: 132px;
+  height: 62px;
+  flex-direction: column;
+}
+
+.q-col-num {
+  width: 132px;
+  height: 22px;
+  font-size: 18px;
+  font-weight: bold;
+  color: #f8fafc;
+  lines: 1;
+}
+
+.bar-track {
+  width: 132px;
+  height: 10px;
+  margin-top: 5px;
+  background-color: #1e293b;
+  border-radius: 5px;
+  flex-direction: row;
+  align-items: center;
+}
+
+.bar-fill {
+  height: 10px;
+  border-radius: 5px;
+  background-color: #38bdf8;
+}
+
+.q-col-reset {
+  width: 132px;
+  height: 18px;
+  margin-top: 5px;
+  font-size: 13px;
+  color: #94a3b8;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
 .btn-refresh {
   width: 304px;
-  height: 50px;
-  margin-top: 12px;
+  height: 48px;
+  margin-top: 10px;
   border-radius: 18px;
   background-color: #0c192c;
   border-width: 2px;

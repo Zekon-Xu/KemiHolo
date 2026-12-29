@@ -55,7 +55,10 @@ class XiaomiBandDirectProtocolTest {
             assertTrue("Unexpected char U+${c.toString(16)} in sanitized output", valid)
         }
 
-        // Verify HubApiClient.buildBandQuotaJson populates sanitized 18-char `top` when active & omits when idle
+        // Verify HubApiClient.buildBandQuotaJson populates sanitized 18-char `top` + exact `g5r/gwr/c5r/cwr` reset times
+        val shanghaiZone = java.time.ZoneId.of("Asia/Shanghai")
+        // Reference time: 2026-12-30 00:41:00 CST (2026-12-29T16:41:00Z)
+        val refNowMs = java.time.Instant.parse("2026-12-29T16:41:00Z").toEpochMilli()
         val activeSnap = JSONObject()
             .put("hubConnected", true)
             .put("onlineDevicesCount", 3)
@@ -64,8 +67,23 @@ class XiaomiBandDirectProtocolTest {
             .put(
                 "quotas",
                 JSONArray()
-                    .put(JSONObject().put("name", "Gemini").put("h5", 37).put("w", 56))
-                    .put(JSONObject().put("name", "Claude").put("h5", 100).put("w", 33))
+                    .put(
+                        JSONObject()
+                            .put("name", "Gemini")
+                            .put("h5", 37)
+                            .put("w", 56)
+                            .put("h5ResetTime", "2026-12-29T19:15:00Z") // 03:15 CST (+2h34m)
+                            .put("wResetTime", "2027-01-05T15:48:11Z")  // 01/05 23:48 CST (6 days ahead)
+                    )
+                    .put(
+                        JSONObject()
+                            .put("name", "Claude")
+                            .put("h5", 100)
+                            .put("w", 33)
+                            .put("h5ResetTime", JSONObject.NULL)
+                            .put("h5ResetText", "满额待命")
+                            .put("wResetTime", "2026-12-30T14:10:00Z")  // 22:10 CST same day (今天22:10刷)
+                    )
             )
             .put(
                 "active",
@@ -73,13 +91,59 @@ class XiaomiBandDirectProtocolTest {
                     .put(JSONObject().put("dev", "迷你机").put("title", "闲置会话").put("st", "idle").put("sub", 0))
                     .put(JSONObject().put("dev", "性能本").put("title", "🪐 裸眼3D显示器项目 · 手环重构").put("st", "subagents").put("sub", 2))
             )
-        val builtActiveQuota = HubApiClient.buildBandQuotaJson(activeSnap).put("bat", 86).put("chg", 1)
+        val builtActiveQuota = HubApiClient.buildBandQuotaJson(activeSnap, nowMs = refNowMs, zoneId = shanghaiZone)
+            .put("bat", 86)
+            .put("chg", 1)
         assertEquals("subagents", builtActiveQuota.optString("st"))
         assertEquals(2, builtActiveQuota.optInt("sub"))
         assertEquals("[性能本] 裸眼3D显示器项目 |", builtActiveQuota.optString("top"))
         assertTrue(builtActiveQuota.optString("top").length <= 18)
+        assertEquals("03:15刷(2h34m)", builtActiveQuota.optString("g5r"))
+        assertEquals("01/05 23:48刷", builtActiveQuota.optString("gwr"))
+        assertEquals("满额(随用起算)", builtActiveQuota.optString("c5r"))
+        assertEquals("今天22:10刷", builtActiveQuota.optString("cwr"))
+        for (field in listOf("g5r", "gwr", "c5r", "cwr")) {
+            val v = builtActiveQuota.optString(field)
+            assertTrue("Expected $field <= 13 chars, got '$v' (${v.length})", v.length <= 13)
+            assertEquals(v, HubApiClient.sanitizeForVelaFont(v))
+        }
         val builtActiveBytes = builtActiveQuota.toString().toByteArray(Charsets.UTF_8)
-        assertTrue("Expected active QUOTA < 240B, got ${builtActiveBytes.size}B", builtActiveBytes.size < 240)
+        assertTrue("Expected active QUOTA < 360B, got ${builtActiveBytes.size}B", builtActiveBytes.size < 360)
+
+        // Verify <60m 5h countdown, tomorrow weekly reset, and 2..5 day weekday reset formatting
+        assertEquals(
+            "01:09刷(28m)",
+            HubApiClient.formatBandQuotaResetLabel(
+                pct = 42,
+                resetIso = "2026-12-29T17:09:00Z",
+                resetText = null,
+                isWeekly = false,
+                nowMs = refNowMs,
+                zoneId = shanghaiZone
+            )
+        )
+        assertEquals(
+            "明天08:00刷",
+            HubApiClient.formatBandQuotaResetLabel(
+                pct = 50,
+                resetIso = "2026-12-31T00:00:00Z",
+                resetText = null,
+                isWeekly = true,
+                nowMs = refNowMs,
+                zoneId = shanghaiZone
+            )
+        )
+        assertEquals(
+            "周六08:00刷",
+            HubApiClient.formatBandQuotaResetLabel(
+                pct = 50,
+                resetIso = "2027-01-02T00:00:00Z",
+                resetText = null,
+                isWeekly = true,
+                nowMs = refNowMs,
+                zoneId = shanghaiZone
+            )
+        )
 
         val idleSnap = JSONObject()
             .put("hubConnected", true)
@@ -90,14 +154,14 @@ class XiaomiBandDirectProtocolTest {
                 "active",
                 JSONArray().put(JSONObject().put("dev", "AI196").put("title", "历史会话").put("st", "idle").put("sub", 0))
             )
-        val builtIdleQuota = HubApiClient.buildBandQuotaJson(idleSnap)
+        val builtIdleQuota = HubApiClient.buildBandQuotaJson(idleSnap, nowMs = refNowMs, zoneId = shanghaiZone)
         assertEquals("idle", builtIdleQuota.optString("st"))
         assertFalse("Idle QUOTA should omit top field", builtIdleQuota.has("top"))
 
         val voiceTiny = JSONObject().put("type", "V").put("st", "listening").toString().toByteArray(Charsets.UTF_8)
         assertTrue("Expected V packet < 80B, got ${voiceTiny.size}B", voiceTiny.size < 80)
 
-        // Verify VelaInterconnectGateway incoming parser handles raw Object, wrapped Object, and String GET_QUOTA
+        // Verify VelaInterconnectGateway incoming parser handles raw Object, wrapped Object, String, AND defensive "[object Object]"
         val parsedRawObj = VelaInterconnectGateway.parseIncomingBandJson("""{"cmd":"GET_QUOTA"}""")
         assertEquals("GET_QUOTA", parsedRawObj?.optString("cmd"))
         val parsedWrappedObj = VelaInterconnectGateway.parseIncomingBandJson("""{"data":{"cmd":"GET_QUOTA"}}""")
@@ -105,6 +169,9 @@ class XiaomiBandDirectProtocolTest {
         val parsedQuotaCmd = VelaInterconnectGateway.parseIncomingBandJson("""{"data":"{\"cmd\":\"GET_QUOTA\"}"}""")
         assertNotNull(parsedQuotaCmd)
         assertEquals("GET_QUOTA", parsedQuotaCmd?.optString("cmd"))
+        assertEquals("GET_QUOTA", VelaInterconnectGateway.parseIncomingBandJson("[object Object]")?.optString("cmd"))
+        assertEquals("GET_QUOTA", VelaInterconnectGateway.parseIncomingBandJson("\"[object Object]\"")?.optString("cmd"))
+        assertEquals("GET_QUOTA", VelaInterconnectGateway.parseIncomingBandJson("""{"data":"[object Object]"}""")?.optString("cmd"))
     }
 
     @Test

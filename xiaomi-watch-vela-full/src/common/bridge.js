@@ -115,16 +115,28 @@ function clampPct(v) {
 }
 
 function normalizeQuotas(list) {
-  let gemini = { name: 'Gemini', w: 100, h5: 100 }
-  let claude = { name: 'Claude', w: 100, h5: 100 }
+  let gemini = { name: 'Gemini', w: 100, h5: 100, wr: '', h5r: '' }
+  let claude = { name: 'Claude', w: 100, h5: 100, wr: '', h5r: '' }
   if (Array.isArray(list)) {
     for (let i = 0; i < list.length; i++) {
       const item = list[i] || {}
       const nm = String(item.name || '').toLowerCase()
       if (nm.indexOf('gemini') >= 0) {
-        gemini = { name: 'Gemini', w: clampPct(item.w), h5: clampPct(item.h5) }
+        gemini = {
+          name: 'Gemini',
+          w: clampPct(item.w),
+          h5: clampPct(item.h5),
+          wr: sanitizeVelaText(item.wr || ''),
+          h5r: sanitizeVelaText(item.h5r || '')
+        }
       } else if (nm.indexOf('claude') >= 0 || nm.indexOf('gpt') >= 0) {
-        claude = { name: 'Claude', w: clampPct(item.w), h5: clampPct(item.h5) }
+        claude = {
+          name: 'Claude',
+          w: clampPct(item.w),
+          h5: clampPct(item.h5),
+          wr: sanitizeVelaText(item.wr || ''),
+          h5r: sanitizeVelaText(item.h5r || '')
+        }
       }
     }
   }
@@ -386,12 +398,16 @@ function createBridgeInstance() {
       {
         name: 'Gemini',
         h5: clampPct(msg.g5 !== undefined ? msg.g5 : state.quotas[0].h5),
-        w: clampPct(msg.gw !== undefined ? msg.gw : state.quotas[0].w)
+        w: clampPct(msg.gw !== undefined ? msg.gw : state.quotas[0].w),
+        h5r: msg.g5r !== undefined ? sanitizeVelaText(msg.g5r) : (state.quotas[0].h5r || ''),
+        wr: msg.gwr !== undefined ? sanitizeVelaText(msg.gwr) : (state.quotas[0].wr || '')
       },
       {
         name: 'Claude',
         h5: clampPct(msg.c5 !== undefined ? msg.c5 : state.quotas[1].h5),
-        w: clampPct(msg.cw !== undefined ? msg.cw : state.quotas[1].w)
+        w: clampPct(msg.cw !== undefined ? msg.cw : state.quotas[1].w),
+        h5r: msg.c5r !== undefined ? sanitizeVelaText(msg.c5r) : (state.quotas[1].h5r || ''),
+        wr: msg.cwr !== undefined ? sanitizeVelaText(msg.cwr) : (state.quotas[1].wr || '')
       }
     ]
     if (msg.bat !== undefined && msg.bat !== null) {
@@ -664,6 +680,9 @@ function createBridgeInstance() {
     }
 
     const sendAt = Date.now()
+    // CRITICAL: Always serialize to JSON string! Passing a raw JS Object to Vela
+    // `@system.interconnect` conn.send fires success() while transmitting "[object Object]"!
+    const jsonText = typeof payload === 'string' ? payload : JSON.stringify(payload)
 
     function handleDelayedFail(errData, errCode) {
       clearPendingSendFail()
@@ -685,54 +704,23 @@ function createBridgeInstance() {
       }, 1600)
     }
 
-    function sendStringFallback() {
-      try {
-        conn.send({
-          data: JSON.stringify(payload),
-          success() {
-            const wasOff = !state.bleConnected
-            markBleAlive()
-            if (wasOff) {
-              notify('BLE_OPEN')
-            }
-            if (typeof options.onSuccess === 'function') {
-              options.onSuccess()
-            }
-          },
-          fail(errData, errCode) {
-            handleDelayedFail(errData, errCode)
-          }
-        })
-      } catch (e2) {
-        handleDelayedFail(e2, -1)
-      }
-    }
-
     try {
       conn.send({
-        data: payload,
+        data: jsonText,
         success() {
-          const wasOff = !state.bleConnected
-          markBleAlive()
-          if (wasOff) {
-            notify('BLE_OPEN')
-          }
+          clearPendingSendFail()
           if (typeof options.onSuccess === 'function') {
             options.onSuccess()
           }
         },
         fail(errData, errCode) {
-          if (Number(errCode) === 202 || typeof payload === 'object') {
-            sendStringFallback()
-          } else {
-            handleDelayedFail(errData, errCode)
-          }
+          handleDelayedFail(errData, errCode)
         }
       })
       return true
     } catch (e) {
-      sendStringFallback()
-      return true
+      handleDelayedFail(e, -1)
+      return false
     }
   }
 

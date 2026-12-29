@@ -47,6 +47,7 @@ class HoloCompanionService : Service() {
     private var snapshotCelebrateEnteredAt: Long = 0L
     private var initializedBaseline = false
     private var lastPushedBandSig = ""
+    private var lastBandPushAtMs: Long = 0L
     private var alertSeq = 20000
 
     override fun onCreate() {
@@ -233,13 +234,22 @@ class HoloCompanionService : Service() {
             snapshotCelebrateEnteredAt = 0L
         }
 
-        // Push ultra-slim <180B QUOTA live update to connected Band 9 Pro / Watch when state or quota changes
-        val quotaPacket = hubClient.buildBandQuotaJsonFromSnapshot(snap)
-        val sig = "$snapPetState|${snap.optInt("subagents")}|${activeArr.length()}|" +
+        // Push QUOTA live update to connected Band 9 Pro / Watch when state, top summary, or quota/reset changes,
+        // AND re-push at least every 12s (3 monitor ticks) while connected so a newly woken band receives fresh state!
+        val quotaPacket = velaGateway.prepareQuotaPacketForBroadcast(
+            hubClient.buildBandQuotaJsonFromSnapshot(snap)
+        )
+        val sig = "${quotaPacket.optInt("ok")}|${quotaPacket.optInt("devs")}|" +
+            "${quotaPacket.optString("st")}|${quotaPacket.optInt("sub")}|${quotaPacket.optString("top")}|" +
+            "${activeArr.length()}|" +
             "${quotaPacket.optInt("g5")}|${quotaPacket.optInt("gw")}|" +
-            "${quotaPacket.optInt("c5")}|${quotaPacket.optInt("cw")}"
-        if (sig != lastPushedBandSig) {
+            "${quotaPacket.optInt("c5")}|${quotaPacket.optInt("cw")}|" +
+            "${quotaPacket.optString("g5r")}|${quotaPacket.optString("gwr")}|" +
+            "${quotaPacket.optString("c5r")}|${quotaPacket.optString("cwr")}"
+        val periodicRefreshDue = velaGateway.hasConnectedBand() && (nowMs - lastBandPushAtMs >= PERIODIC_BAND_REPUSH_MS)
+        if (sig != lastPushedBandSig || periodicRefreshDue) {
             lastPushedBandSig = sig
+            lastBandPushAtMs = nowMs
             velaGateway.broadcastJsonToBand(quotaPacket)
         }
     }
@@ -334,6 +344,7 @@ class HoloCompanionService : Service() {
         private const val CONV_CELEBRATE_DEDUP_MS = 18000L
         private const val WAITING_INPUT_STICKY_MS = 2800L
         private const val CELEBRATE_AUTO_IDLE_MS = 5500L
+        private const val PERIODIC_BAND_REPUSH_MS = 12_000L
         const val ACTION_REFRESH_GATEWAY = "com.kemiholo.companion.ACTION_REFRESH_GATEWAY"
         private val WORKING_STATES = setOf("thinking", "working", "subagents", "RUN_STATE_RUNNING")
     }

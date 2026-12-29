@@ -40,6 +40,12 @@ class HoloWebStageHost(
         fun onRequestNativeVoiceDictation(target: String)
         fun onRequestOpenBandInstaller() {}
         fun onRequestToggleKeepScreenOnClock() {}
+        fun onPhoneStageStateChanged(
+            petState: String,
+            subagents: Int,
+            summary: String,
+            isManualOverride: Boolean
+        ) {}
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -216,6 +222,10 @@ class HoloWebStageHost(
                 String.format(Locale.US, "%.3f", r)
             },safeTopRatio:0.085});"
         )
+    }
+
+    fun requestImmediatePhoneStageSync() {
+        evalJs("window.__kemiForceReportStageState&&window.__kemiForceReportStageState();")
     }
 
     fun evalJs(script: String) {
@@ -769,8 +779,79 @@ class HoloWebStageHost(
     }
   }
 
+  // 4. Live Phone Stage -> Band 9 Pro 100% Real-Time Mirror
+  let lastReportedStageSig = '';
+  let lastStageManualOverride = false;
+
+  function readPhoneStageSummary(st) {
+    const pill = document.getElementById('liveHookPill');
+    if (pill) {
+      const ds = String((pill.dataset && pill.dataset.sessionSummary) || pill.getAttribute('data-session-summary') || '').trim();
+      if (ds) return ds;
+      if (!pill.classList.contains('hidden')) {
+        const txt = String(pill.textContent || '').trim();
+        if (txt) return txt;
+      }
+    }
+    const qaWin = document.getElementById('quickAskWindow');
+    if (qaWin && !qaWin.classList.contains('hidden') && (st === 'thinking' || st === 'working')) {
+      return '[手机] 快问小窗提问中';
+    }
+    return '';
+  }
+
+  function pushPhoneStageStateToNative(petState, subCount, isManual, forceSend) {
+    if (nativeState.flavor !== 'mobile') return;
+    if (!window.KemiAndroidBridge || typeof window.KemiAndroidBridge.reportPhoneStageState !== 'function') return;
+    const st = String(petState || 'idle').trim().toLowerCase() || 'idle';
+    let sub = Math.max(0, Math.round(Number(subCount) || 0));
+    if (sub === 0 && st === 'subagents') {
+      const pill = document.getElementById('liveHookPill');
+      const m = pill ? /(\d+)/.exec(String(pill.textContent || '')) : null;
+      sub = m ? Math.max(1, parseInt(m[1], 10) || 1) : 1;
+    }
+    if (st === 'idle' || st === 'celebrate') sub = 0;
+    const summary = st === 'idle' ? '' : readPhoneStageSummary(st);
+    const manual = Boolean(isManual);
+    const sig = st + '|' + sub + '|' + summary + '|' + (manual ? '1' : '0');
+    if (!forceSend && sig === lastReportedStageSig) return;
+    lastReportedStageSig = sig;
+    try {
+      window.KemiAndroidBridge.reportPhoneStageState(st, sub, summary, manual);
+    } catch (_) {}
+  }
+
+  function ensureStageStateObserverPatched(forceSend) {
+    if (nativeState.flavor !== 'mobile') return;
+    const stage = window.__webHoloStage;
+    if (!stage || typeof stage.setPetState !== 'function' || typeof stage.getPetState !== 'function') return;
+    if (!stage.__kemiStageMirrorPatched) {
+      const origSetPetState = stage.setPetState.bind(stage);
+      stage.setPetState = function(nextState, subagentCount) {
+        const isAuto = Boolean(window.__kemiInAutoStageSync);
+        lastStageManualOverride = !isAuto;
+        stage.__kemiLastSubCount = Math.max(0, Math.round(Number(subagentCount) || 0));
+        const res = origSetPetState(nextState, subagentCount);
+        pushPhoneStageStateToNative(stage.getPetState(), stage.__kemiLastSubCount, lastStageManualOverride, false);
+        return res;
+      };
+      stage.__kemiStageMirrorPatched = true;
+    }
+    pushPhoneStageStateToNative(
+      stage.getPetState(),
+      stage.__kemiLastSubCount || 0,
+      lastStageManualOverride,
+      Boolean(forceSend)
+    );
+  }
+
+  window.__kemiForceReportStageState = function() {
+    ensureStageStateObserverPatched(true);
+  };
+
   function installDomEnhancements() {
     ensureAudioEnginePatched();
+    ensureStageStateObserverPatched(false);
     updateOfflineBannerUI();
     applyMobileNoVoiceButtonMode();
 
@@ -891,6 +972,7 @@ class HoloWebStageHost(
   window.addEventListener('load', applyMobileNoVoiceButtonMode);
   setInterval(function() {
     ensureAudioEnginePatched();
+    ensureStageStateObserverPatched(false);
     applyMobileNoVoiceButtonMode();
   }, 600);
 })();
@@ -921,6 +1003,21 @@ class HoloWebStageHost(
         @JavascriptInterface
         fun toggleNativeVoice(target: String) {
             mainHandler.post { callbacks.onRequestNativeVoiceDictation(target) }
+        }
+
+        @JavascriptInterface
+        fun reportPhoneStageState(
+            petState: String,
+            subagents: Int,
+            summary: String,
+            isManualOverride: Boolean
+        ) {
+            callbacks.onPhoneStageStateChanged(
+                petState = petState,
+                subagents = subagents,
+                summary = summary,
+                isManualOverride = isManualOverride
+            )
         }
 
         @JavascriptInterface

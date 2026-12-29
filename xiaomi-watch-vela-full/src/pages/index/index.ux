@@ -38,7 +38,7 @@
       </div>
     </div>
 
-    <!-- Prominent Gemini & Claude 5h / Weekly Quota Progress Bars -->
+    <!-- Prominent Gemini & Claude 5h / Weekly Quota Progress Bars + Exact Reset Times -->
     <div class="quota-card">
       <!-- Gemini Row -->
       <div class="quota-block">
@@ -53,6 +53,10 @@
           <div class="bar-track bar-track-right">
             <div class="bar-fill" style="width: {{geminiWPx}}px; background-color: {{geminiWColor}};"></div>
           </div>
+        </div>
+        <div class="quota-reset-row">
+          <text class="quota-reset-txt" style="color: {{geminiH5ResetColor}};">{{geminiH5Reset}}</text>
+          <text class="quota-reset-txt quota-reset-right" style="color: {{geminiWResetColor}};">{{geminiWReset}}</text>
         </div>
       </div>
 
@@ -69,6 +73,10 @@
           <div class="bar-track bar-track-right">
             <div class="bar-fill" style="width: {{claudeWPx}}px; background-color: {{claudeWColor}};"></div>
           </div>
+        </div>
+        <div class="quota-reset-row">
+          <text class="quota-reset-txt" style="color: {{claudeH5ResetColor}};">{{claudeH5Reset}}</text>
+          <text class="quota-reset-txt quota-reset-right" style="color: {{claudeWResetColor}};">{{claudeWReset}}</text>
         </div>
       </div>
     </div>
@@ -118,6 +126,19 @@ function quotaFillColor(pct, defaultColor) {
   if (pct <= 15) return '#fb7185'
   if (pct <= 35) return '#fbbf24'
   return defaultColor
+}
+
+function quotaResetColor(pct) {
+  if (pct <= 15) return '#fda4af'
+  if (pct <= 35) return '#fcd34d'
+  return '#94a3b8'
+}
+
+function resolveWatchResetText(rawReset, pct, isWeekly, hasSynced) {
+  if (rawReset && String(rawReset).trim()) return String(rawReset).trim()
+  if (!hasSynced) return '待同步刷新时间'
+  if (Number(pct) >= 100) return '满额(随用起算)'
+  return isWeekly ? '按周自动刷新' : '自动滚动刷新'
 }
 
 const HERO_TONE_PALETTE = {
@@ -184,13 +205,24 @@ export default {
     geminiWPx: BAR_MAX_PX,
     geminiH5Color: '#38bdf8',
     geminiWColor: '#38bdf8',
+    geminiH5Reset: '待同步刷新时间',
+    geminiWReset: '待同步刷新时间',
+    geminiH5ResetColor: '#94a3b8',
+    geminiWResetColor: '#94a3b8',
     claudeH5: 100,
     claudeW: 100,
     claudeH5Px: BAR_MAX_PX,
     claudeWPx: BAR_MAX_PX,
     claudeH5Color: '#a78bfa',
     claudeWColor: '#a78bfa',
+    claudeH5Reset: '待同步刷新时间',
+    claudeWReset: '待同步刷新时间',
+    claudeH5ResetColor: '#94a3b8',
+    claudeWResetColor: '#94a3b8',
     clockTimer: null,
+    wakeTimerA: null,
+    wakeTimerB: null,
+    visibleSyncTimer: null,
     batteryTick: 0,
     unsub: null
   },
@@ -215,18 +247,60 @@ export default {
     const bridge = getBridge(this)
     bridge.setKeepScreenOn(this.keepScreenOn)
     this.syncState(bridge.state)
-    bridge.requestSnapshot(true)
+    this.startVisibleSyncLoop()
   },
 
   onHide() {
     this.stopClockLoop()
+    this.stopVisibleSyncLoop()
   },
 
   onDestroy() {
     this.stopClockLoop()
+    this.stopVisibleSyncLoop()
     if (typeof this.unsub === 'function') {
       this.unsub()
       this.unsub = null
+    }
+  },
+
+  startVisibleSyncLoop() {
+    this.stopVisibleSyncLoop()
+    const bridge = getBridge(this)
+    const enteredAt = Date.now()
+    bridge.requestSnapshot(true)
+
+    this.wakeTimerA = setTimeout(() => {
+      this.wakeTimerA = null
+      if (bridge.state.lastBleOkAt < enteredAt) {
+        bridge.requestSnapshot(true)
+      }
+    }, 650)
+
+    this.wakeTimerB = setTimeout(() => {
+      this.wakeTimerB = null
+      if (bridge.state.lastBleOkAt < enteredAt) {
+        bridge.requestSnapshot(true)
+      }
+    }, 1800)
+
+    this.visibleSyncTimer = setInterval(() => {
+      bridge.requestSnapshot(true)
+    }, 6000)
+  },
+
+  stopVisibleSyncLoop() {
+    if (this.wakeTimerA) {
+      clearTimeout(this.wakeTimerA)
+      this.wakeTimerA = null
+    }
+    if (this.wakeTimerB) {
+      clearTimeout(this.wakeTimerB)
+      this.wakeTimerB = null
+    }
+    if (this.visibleSyncTimer) {
+      clearInterval(this.visibleSyncTimer)
+      this.visibleSyncTimer = null
     }
   },
 
@@ -492,8 +566,8 @@ export default {
     }
 
     const qList = Array.isArray(st.quotas) ? st.quotas : []
-    const g = qList[0] || { h5: 100, w: 100 }
-    const c = qList[1] || { h5: 100, w: 100 }
+    const g = qList[0] || { h5: 100, w: 100, h5r: '', wr: '' }
+    const c = qList[1] || { h5: 100, w: 100, h5r: '', wr: '' }
 
     this.geminiH5 = Number(g.h5 !== undefined ? g.h5 : 100)
     this.geminiW = Number(g.w !== undefined ? g.w : 100)
@@ -501,6 +575,10 @@ export default {
     this.geminiWPx = Math.max(6, Math.round((this.geminiW / 100) * BAR_MAX_PX))
     this.geminiH5Color = quotaFillColor(this.geminiH5, '#38bdf8')
     this.geminiWColor = quotaFillColor(this.geminiW, '#38bdf8')
+    this.geminiH5Reset = resolveWatchResetText(g.h5r, this.geminiH5, false, connected)
+    this.geminiWReset = resolveWatchResetText(g.wr, this.geminiW, true, connected)
+    this.geminiH5ResetColor = quotaResetColor(this.geminiH5)
+    this.geminiWResetColor = quotaResetColor(this.geminiW)
 
     this.claudeH5 = Number(c.h5 !== undefined ? c.h5 : 100)
     this.claudeW = Number(c.w !== undefined ? c.w : 100)
@@ -508,6 +586,10 @@ export default {
     this.claudeWPx = Math.max(6, Math.round((this.claudeW / 100) * BAR_MAX_PX))
     this.claudeH5Color = quotaFillColor(this.claudeH5, '#a78bfa')
     this.claudeWColor = quotaFillColor(this.claudeW, '#a78bfa')
+    this.claudeH5Reset = resolveWatchResetText(c.h5r, this.claudeH5, false, connected)
+    this.claudeWReset = resolveWatchResetText(c.wr, this.claudeW, true, connected)
+    this.claudeH5ResetColor = quotaResetColor(this.claudeH5)
+    this.claudeWResetColor = quotaResetColor(this.claudeW)
   },
 
   onRefresh() {
@@ -674,7 +756,7 @@ export default {
 
 .hero-card {
   width: 312px;
-  height: 118px;
+  height: 104px;
   background-color: #07192b;
   border-radius: 20px;
   flex-direction: column;
@@ -687,7 +769,7 @@ export default {
 
 .hero-inner {
   width: 284px;
-  height: 96px;
+  height: 84px;
   flex-direction: column;
   justify-content: space-between;
 }
@@ -811,14 +893,14 @@ export default {
 
 .quota-card {
   width: 312px;
-  height: 110px;
+  height: 144px;
   background-color: #0b1220;
   border-width: 1px;
   border-style: solid;
   border-color: #1e293b;
   border-radius: 18px;
-  padding-top: 9px;
-  padding-bottom: 9px;
+  padding-top: 7px;
+  padding-bottom: 7px;
   padding-left: 14px;
   padding-right: 14px;
   flex-direction: column;
@@ -831,7 +913,7 @@ export default {
 }
 
 .quota-block-bottom {
-  margin-top: 5px;
+  margin-top: 4px;
 }
 
 .quota-head {
@@ -839,16 +921,16 @@ export default {
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 5px;
+  margin-bottom: 4px;
 }
 
 .quota-name {
-  font-size: 18px;
+  font-size: 17px;
   font-weight: bold;
 }
 
 .quota-nums {
-  font-size: 17px;
+  font-size: 16px;
   color: #cbd5e1;
 }
 
@@ -859,11 +941,32 @@ export default {
   align-items: center;
 }
 
+.quota-reset-row {
+  width: 282px;
+  height: 18px;
+  margin-top: 3px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.quota-reset-txt {
+  width: 136px;
+  font-size: 13px;
+  color: #94a3b8;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.quota-reset-right {
+  margin-left: 10px;
+}
+
 .bar-track {
   width: 136px;
-  height: 9px;
+  height: 8px;
   background-color: #1e293b;
-  border-radius: 5px;
+  border-radius: 4px;
   flex-direction: row;
   align-items: center;
 }
@@ -873,8 +976,8 @@ export default {
 }
 
 .bar-fill {
-  height: 9px;
-  border-radius: 5px;
+  height: 8px;
+  border-radius: 4px;
 }
 
 .fill-cyan {
@@ -895,28 +998,28 @@ export default {
 
 .grid-wrap {
   width: 312px;
-  height: 142px;
+  height: 130px;
   flex-direction: column;
   justify-content: space-between;
 }
 
 .grid-row {
   width: 312px;
-  height: 67px;
+  height: 62px;
   flex-direction: row;
   justify-content: space-between;
 }
 
 .grid-row-bottom {
-  margin-top: 8px;
+  margin-top: 6px;
 }
 
 .tile {
   width: 152px;
-  height: 67px;
+  height: 62px;
   border-radius: 17px;
-  padding-top: 8px;
-  padding-bottom: 8px;
+  padding-top: 6px;
+  padding-bottom: 6px;
   padding-left: 8px;
   padding-right: 8px;
   flex-direction: column;

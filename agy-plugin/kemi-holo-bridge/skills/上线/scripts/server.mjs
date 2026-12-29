@@ -376,7 +376,7 @@ function formatActivityParts(hookInfo) {
     hookInfo.state === 'waiting_input' || hookInfo.state === 'error'
       ? HOOK_TTL_MS
       : hookInfo.state === 'celebrate'
-        ? 10_000
+        ? 5500
         : 120_000;
   if (Date.now() - (hookInfo.updatedAt || 0) > ttl) return null;
   const tool = hookInfo.toolName ? ` ${hookInfo.toolName}` : '';
@@ -1050,7 +1050,14 @@ async function inspectBrainConversation(conversationId, maxMessages = 14, maxMsg
 function attachHookActivityToSession(session, inferredTool = '') {
   const hook = conversationHookMap.get(session.id);
   const parts = hook ? formatActivityParts(hook) : null;
-  if (parts) {
+  const isStaleLsIdleHook =
+    Boolean(parts) &&
+    session.source === 'ls' &&
+    session.runState !== 'RUN_STATE_RUNNING' &&
+    (Number(session.subagentCount) || 0) <= 0 &&
+    (hook.state === 'thinking' || hook.state === 'working' || hook.state === 'subagents') &&
+    Date.now() - (hook.updatedAt || 0) > 25_000;
+  if (parts && !isStaleLsIdleHook) {
     const isActiveState =
       hook.state === 'thinking' ||
       hook.state === 'working' ||
@@ -2251,6 +2258,117 @@ async function handleApi(req, res, urlObj) {
       planName: quota.planName || null,
       quotaGroups: quota.quotaGroups || [],
       fetchedAt: quota.fetchedAt || Date.now(),
+    });
+  }
+
+  if (pathname === '/api/wear/compact-snapshot' && req.method === 'GET') {
+    const rawActiveLim = Number.parseInt(urlObj.searchParams.get('activeLimit') ?? '12', 10);
+    const activeLimit = Number.isFinite(rawActiveLim) ? Math.min(25, Math.max(0, rawActiveLim)) : 12;
+    const rawArchivedLim = Number.parseInt(urlObj.searchParams.get('archivedLimit') ?? '10', 10);
+    const archivedLimit = Number.isFinite(rawArchivedLim) ? Math.min(20, Math.max(0, rawArchivedLim)) : 10;
+
+    const [local, quota] = await Promise.all([getLocalSessions(), getLocalQuotaSummary(false)]);
+    const shortDev = String(DEVICE_NAME || 'AGY').replace(/^[^の]{1,10}の/, '').trim().slice(0, 12) || 'AGY';
+    const activeAll = [];
+    const archivedAll = [];
+    for (const s of local.sessions) {
+      if (s.archived) archivedAll.push(s);
+      else activeAll.push(s);
+    }
+
+    const STATE_PRIORITY = {
+      error: 6,
+      waiting_input: 5,
+      subagents: 4,
+      working: 3,
+      thinking: 2,
+      celebrate: 1,
+      idle: 0,
+    };
+    let petState = 'idle';
+    let bestPriority = 0;
+    let totalSubagents = 0;
+    const activeStates = activeAll.map((s) => {
+      const act = s.liveActivity;
+      let freshAct = null;
+      if (act && act.state && act.state !== 'idle') {
+        const updMs = typeof act.updatedAt === 'number' ? act.updatedAt : Date.parse(String(act.updatedAt || ''));
+        const ageMs = Number.isFinite(updMs) ? Date.now() - updMs : 0;
+        const expired =
+          (act.state === 'celebrate' && ageMs > 5500) ||
+          ((act.state === 'thinking' || act.state === 'working' || act.state === 'subagents') &&
+            s.runState !== 'RUN_STATE_RUNNING' &&
+            ageMs > 25_000);
+        if (!expired) freshAct = act;
+      }
+      const rawSub = Math.max(0, Math.round(Number(freshAct?.subagentCount ?? s.subagentCount ?? 0)));
+      let st = 'idle';
+      if (freshAct) {
+        const rawSt = String(freshAct.state || '').trim().toLowerCase();
+        if (rawSt === 'error' || rawSt === 'waiting_input' || rawSt === 'celebrate') st = rawSt;
+        else if (rawSub > 0) st = 'subagents';
+        else st = rawSt || 'working';
+      } else if (s.runState === 'RUN_STATE_RUNNING') {
+        st = rawSub > 0 ? 'subagents' : 'thinking';
+      }
+      const sub = st === 'idle' || st === 'celebrate' ? 0 : rawSub;
+      const prio = STATE_PRIORITY[st] ?? 0;
+      if (prio > bestPriority) {
+        bestPriority = prio;
+        petState = st;
+      }
+      totalSubagents += sub;
+      return { session: s, st, sub };
+    });
+    if (totalSubagents > 0 && (petState === 'thinking' || petState === 'working' || petState === 'idle')) {
+      petState = 'subagents';
+    }
+
+    const toPct = (b) => {
+      if (!b) return 100;
+      const raw = b.remainingPercent !== undefined ? Number(b.remainingPercent) : Math.round(Number(b.remainingFraction ?? 1) * 100);
+      return Number.isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw))) : 100;
+    };
+    const quotas = (Array.isArray(quota.quotaGroups) ? quota.quotaGroups : []).map((grp) => {
+      const title = String(grp?.title || '');
+      const isGemini = grp?.groupId === 'gemini' || /gemini/i.test(title);
+      const isClaude = !isGemini && (grp?.groupId === 'claude_gpt' || /claude|gpt/i.test(title));
+      const buckets = Array.isArray(grp?.buckets) ? grp.buckets : [];
+      const weeklyBucket = buckets.find((b) => b?.window === 'weekly' || /week/i.test(String(b?.bucketId || b?.shortLabel || '')));
+      const h5Bucket = buckets.find((b) => b?.window === '5h' || /5h|hour/i.test(String(b?.bucketId || b?.shortLabel || '')));
+      return {
+        name: isGemini ? 'Gemini' : isClaude ? 'Claude' : title.slice(0, 10) || 'Model',
+        w: toPct(weeklyBucket),
+        h5: toPct(h5Bucket),
+        wResetTime: weeklyBucket?.resetTime || null,
+        h5ResetTime: h5Bucket?.resetTime || null,
+        wResetText: weeklyBucket?.resetText || '',
+        h5ResetText: h5Bucket?.resetText || '',
+      };
+    });
+
+    return sendJson(res, 200, {
+      ok: true,
+      ts: Date.now(),
+      onlineDevicesCount: 1,
+      devices: [{ id: shortDev, name: shortDev, online: true }],
+      petState,
+      subagents: totalSubagents,
+      quotas,
+      activeCount: activeAll.length,
+      archivedCount: archivedAll.length,
+      active: activeStates.slice(0, activeLimit).map(({ session, st, sub }) => ({
+        id: session.id,
+        title: String(session.title || session.summary || `会话 ${session.id.slice(0, 8)}`).slice(0, 28),
+        dev: shortDev,
+        st,
+        sub,
+      })),
+      archived: archivedAll.slice(0, archivedLimit).map((session) => ({
+        id: session.id,
+        title: String(session.title || session.summary || `会话 ${session.id.slice(0, 8)}`).slice(0, 28),
+        dev: shortDev,
+      })),
     });
   }
 
