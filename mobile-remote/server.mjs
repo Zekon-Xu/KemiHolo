@@ -1942,7 +1942,8 @@ function upsertDiscoveredNode(info, method) {
     holoOnline: Boolean(info.holoOnline ?? existing?.holoOnline),
     holoState: info.holoState || existing?.holoState || null,
     desktopAudio: info.desktopAudio !== undefined ? info.desktopAudio : (existing?.desktopAudio || null),
-    planName: info.planName || existing?.planName || null,
+    planName: pickBestPlanInfo({ planName: info.planName }, { planName: existing?.planName }).planName,
+    planTier: pickBestPlanInfo({ planName: info.planName, planTier: info.planTier }, { planName: existing?.planName, planTier: existing?.planTier }).planTier,
     quotaGroups: Array.isArray(info.quotaGroups) && info.quotaGroups.length > 0
       ? info.quotaGroups
       : (existing?.quotaGroups || []),
@@ -2153,7 +2154,14 @@ async function fetchPeerSessions(node) {
         rec.holoOnline = Boolean(res.data?.holoOnline);
         rec.holoState = res.data?.holoState || null;
         if (res.data?.desktopAudio !== undefined) rec.desktopAudio = res.data.desktopAudio;
-        if (res.data?.planName) rec.planName = res.data.planName;
+        if (res.data?.planName) {
+          const mergedRecPlan = pickBestPlanInfo(
+            { planName: res.data.planName, planTier: res.data.planTier },
+            { planName: rec.planName, planTier: rec.planTier },
+          );
+          rec.planName = mergedRecPlan.planName;
+          rec.planTier = mergedRecPlan.planTier;
+        }
         if (Array.isArray(res.data?.quotaGroups) && res.data.quotaGroups.length > 0) {
           rec.quotaGroups = res.data.quotaGroups;
         }
@@ -2184,7 +2192,14 @@ async function fetchPeerSessions(node) {
         holoOnline: Boolean(res.data?.holoOnline),
         holoState: res.data?.holoState || null,
         desktopAudio: res.data?.desktopAudio ?? node.desktopAudio ?? null,
-        planName: res.data?.planName || node.planName || null,
+        planName: pickBestPlanInfo(
+          { planName: res.data?.planName, planTier: res.data?.planTier },
+          { planName: node.planName, planTier: node.planTier },
+        ).planName,
+        planTier: pickBestPlanInfo(
+          { planName: res.data?.planName, planTier: res.data?.planTier },
+          { planName: node.planName, planTier: node.planTier },
+        ).planTier,
         quotaGroups: Array.isArray(res.data?.quotaGroups) && res.data.quotaGroups.length > 0
           ? res.data.quotaGroups
           : (node.quotaGroups || []),
@@ -3379,7 +3394,79 @@ function resolveTierModelId(rawModel, rawFamily, rawEffort) {
   return `gemini-helium-${eff}`;
 }
 
-let cachedLocalQuotaFallback = { quotaGroups: [], planName: null, fetchedAt: 0 };
+function classifyPlanTier(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  if (/\bultra\b/i.test(s)) return 'ultra';
+  if (/\b(team|teams|enterprise|business)\b/i.test(s) && !/^TEAMS_TIER_PRO$/i.test(s)) return 'teams';
+  if (/\bpro\b/i.test(s)) return 'pro';
+  if (/\bfree\b/i.test(s)) return 'free';
+  return 'standard';
+}
+
+function resolvePlanFromUserStatus(userStatus) {
+  if (!userStatus || typeof userStatus !== 'object') {
+    return { planName: null, planTier: null };
+  }
+  const tierId = String(userStatus.userTier?.id || '').trim();
+  const tierName = String(
+    userStatus.userTier?.name ||
+      userStatus.userTier?.tierName ||
+      userStatus.userTier?.description ||
+      '',
+  ).trim();
+  const legacyPlanName = String(userStatus.planStatus?.planInfo?.planName || '').trim();
+  const teamsTier = String(userStatus.planStatus?.planInfo?.teamsTier || '').trim();
+
+  if (
+    /\bultra\b/i.test(tierName) ||
+    /\bultra\b/i.test(tierId) ||
+    /\bultra\b/i.test(legacyPlanName)
+  ) {
+    return {
+      planName: tierName && /\bultra\b/i.test(tierName) ? tierName : 'Google AI Ultra',
+      planTier: 'ultra',
+    };
+  }
+  if (tierName) {
+    return {
+      planName: tierName,
+      planTier: classifyPlanTier(tierName) || classifyPlanTier(tierId) || 'standard',
+    };
+  }
+  if (legacyPlanName) {
+    return {
+      planName: legacyPlanName,
+      planTier: classifyPlanTier(legacyPlanName) || classifyPlanTier(teamsTier) || 'standard',
+    };
+  }
+  return { planName: null, planTier: null };
+}
+
+function pickBestPlanInfo(...candidates) {
+  const rank = { ultra: 5, teams: 4, pro: 3, standard: 2, free: 1 };
+  let bestName = null;
+  let bestTier = null;
+  let bestScore = 0;
+  for (const c of candidates) {
+    if (!c) continue;
+    const name = String(c.planName || '').trim();
+    if (!name) continue;
+    const tier =
+      classifyPlanTier(name) ||
+      classifyPlanTier(typeof c.planTier === 'string' ? c.planTier : '') ||
+      'standard';
+    const score = rank[tier] || 1;
+    if (score > bestScore) {
+      bestScore = score;
+      bestTier = tier;
+      bestName = tier === 'ultra' && /^ultra$/i.test(name) ? 'Google AI Ultra' : name;
+    }
+  }
+  return { planName: bestName, planTier: bestTier };
+}
+
+let cachedLocalQuotaFallback = { quotaGroups: [], planName: null, planTier: null, fetchedAt: 0 };
 
 async function getLocalQuotaGroupsFallback() {
   const now = Date.now();
@@ -3425,8 +3512,16 @@ async function getLocalQuotaGroupsFallback() {
         }
       }
     }
-    const planName = uRes.ok ? (uRes.data?.userStatus?.planStatus?.planInfo?.planName || null) : null;
-    cachedLocalQuotaFallback = { quotaGroups, planName, fetchedAt: now };
+    const resolvedPlan = uRes.ok
+      ? resolvePlanFromUserStatus(uRes.data?.userStatus)
+      : { planName: null, planTier: null };
+    const mergedPlan = pickBestPlanInfo(resolvedPlan, cachedLocalQuotaFallback);
+    cachedLocalQuotaFallback = {
+      quotaGroups,
+      planName: mergedPlan.planName,
+      planTier: mergedPlan.planTier,
+      fetchedAt: now,
+    };
   } catch {
     cachedLocalQuotaFallback = { ...cachedLocalQuotaFallback, fetchedAt: now };
   }
@@ -3544,13 +3639,21 @@ async function collectMultiDeviceSnapshot({ localOnly = false } = {}) {
   };
 
   if (localOnly) {
+    const localQuota = local.lsConnected ? await getLocalQuotaGroupsFallback() : null;
     return {
       local,
       holo,
       includeLocalWorkstation,
       localActiveCount,
       localArchivedCount,
-      localNodeStatus,
+      localNodeStatus: {
+        ...localNodeStatus,
+        planName: localQuota?.planName || null,
+        planTier: localQuota?.planTier || null,
+      },
+      planName: localQuota?.planName || null,
+      planTier: localQuota?.planTier || null,
+      quotaGroups: localQuota?.quotaGroups || [],
     };
   }
 
@@ -3597,17 +3700,24 @@ async function collectMultiDeviceSnapshot({ localOnly = false } = {}) {
     null;
 
   let quotaGroups = quotaDonor?.quotaGroups || [];
-  let planName = quotaDonor?.planName || null;
   let quotaSourceDevice = quotaDonor?.name || null;
+  const localQuota = local.lsConnected ? await getLocalQuotaGroupsFallback() : null;
 
-  if (quotaGroups.length === 0 && local.lsConnected) {
-    const localQuota = await getLocalQuotaGroupsFallback();
-    if (localQuota.quotaGroups.length > 0) {
-      quotaGroups = localQuota.quotaGroups;
-      planName = planName || localQuota.planName;
-      quotaSourceDevice = DEVICE_NAME;
-    }
+  if (quotaGroups.length === 0 && localQuota && localQuota.quotaGroups.length > 0) {
+    quotaGroups = localQuota.quotaGroups;
+    quotaSourceDevice = DEVICE_NAME;
   }
+
+  const bestPlan = pickBestPlanInfo(
+    quotaDonor ? { planName: quotaDonor.planName, planTier: quotaDonor.planTier } : null,
+    ...peerResults
+      .filter((r) => r.nodeStatus.online)
+      .map((r) => ({ planName: r.nodeStatus.planName, planTier: r.nodeStatus.planTier })),
+    ...peerResults.map((r) => ({ planName: r.nodeStatus.planName, planTier: r.nodeStatus.planTier })),
+    localQuota ? { planName: localQuota.planName, planTier: localQuota.planTier } : null,
+  );
+  const planName = bestPlan.planName;
+  const planTier = bestPlan.planTier;
 
   const audioDonor =
     peerResults.find(
@@ -3631,6 +3741,7 @@ async function collectMultiDeviceSnapshot({ localOnly = false } = {}) {
     anyLsConnected,
     anyHoloOnline,
     planName,
+    planTier,
     quotaSourceDevice,
     quotaGroups,
     desktopAudio: audioDonor?.desktopAudio
@@ -4047,6 +4158,7 @@ async function handleApi(req, res, urlObj) {
         holoState: verifiedPing?.holoState || body.holoState || null,
         desktopAudio: body.desktopAudio !== undefined ? body.desktopAudio : undefined,
         planName: body.planName || null,
+        planTier: body.planTier || classifyPlanTier(body.planName) || null,
         quotaGroups: Array.isArray(body.quotaGroups) ? body.quotaGroups : undefined,
         latestActivity: verifiedPing?.latestActivity || body.latestActivity || null,
         pushedSessions: Array.isArray(body.sessions) ? body.sessions : undefined,
@@ -4106,6 +4218,9 @@ async function handleApi(req, res, urlObj) {
         lsConnected: snap.local.lsConnected,
         holoOnline: snap.holo.holoOnline,
         holoState: snap.holo.holoState,
+        planName: snap.planName || null,
+        planTier: snap.planTier || null,
+        quotaGroups: snap.quotaGroups || [],
         activeSessionCount: snap.localActiveCount,
         archivedCount: snap.localArchivedCount,
         nodes: snap.includeLocalWorkstation ? [snap.localNodeStatus] : [],
@@ -4122,6 +4237,7 @@ async function handleApi(req, res, urlObj) {
       holoOnline: snap.anyHoloOnline,
       localLsConnected: snap.local.lsConnected,
       planName: snap.planName,
+      planTier: snap.planTier,
       quotaSourceDevice: snap.quotaSourceDevice,
       quotaGroups: snap.quotaGroups,
       desktopAudio: snap.desktopAudio,
@@ -4140,6 +4256,7 @@ async function handleApi(req, res, urlObj) {
       ok: true,
       ts: Date.now(),
       planName: snap.planName,
+      planTier: snap.planTier,
       quotaSourceDevice: snap.quotaSourceDevice,
       quotaGroups: snap.quotaGroups,
       quotas: buildWearCompactQuotas(snap.quotaGroups),
@@ -4228,6 +4345,8 @@ async function handleApi(req, res, urlObj) {
     const payload = {
       ok: true,
       ts: Date.now(),
+      planName: snap.planName || null,
+      planTier: snap.planTier || null,
       onlineDevicesCount: devices.filter((d) => d.online).length,
       devices,
       petState,

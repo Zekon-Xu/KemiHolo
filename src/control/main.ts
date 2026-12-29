@@ -6,6 +6,7 @@ import {
 import {
   AgentCompletionFeedbackMode,
   AgyExecutableDiscovery,
+  AgyPlanTier,
   AgyStatus,
   AppSettings,
   BackgroundMode,
@@ -74,6 +75,8 @@ let settings: AppSettings = {
 let petState: PetRuntimeState = { ...DEFAULT_PET_STATE };
 let displays: DisplayInfo[] = [];
 let agyStatus: AgyStatus = { connected: false, lastEventAt: null, pluginInstalled: false };
+let detectedPlanName: string | null = null;
+let detectedPlanTier: AgyPlanTier | null = null;
 let nowPlaying: NowPlayingInfo = { playing: false, player: '', title: '', artist: '', updatedAt: 0 };
 let localPresets: LocalModelPreset[] = [];
 let galleryTab: 'pmx' | 'playmate' = 'pmx';
@@ -217,10 +220,48 @@ async function patchSettings(patch: SettingsPatch): Promise<void> {
   }
   const baseStudio = settings.studioLighting ?? DEFAULT_STUDIO_LIGHTING;
   const patchStudio = patch.studioLighting;
+  const nextPatch: SettingsPatch = { ...patch };
+  const wasPedestalVisible = settings.pedestalVisible !== false;
+  const prevAudioReactive = Boolean(settings.audioReactive);
+  const prevSavedAudioReactive =
+    typeof settings.audioReactiveBeforePedestalOff === 'boolean'
+      ? settings.audioReactiveBeforePedestalOff
+      : wasPedestalVisible
+        ? prevAudioReactive
+        : true;
+  if ('pedestalVisible' in nextPatch && nextPatch.pedestalVisible !== undefined) {
+    const nextPed = Boolean(nextPatch.pedestalVisible);
+    nextPatch.pedestalVisible = nextPed;
+    if (!nextPed) {
+      nextPatch.audioReactiveBeforePedestalOff = wasPedestalVisible
+        ? prevAudioReactive
+        : prevSavedAudioReactive;
+      nextPatch.audioReactive = false;
+    } else if (!wasPedestalVisible) {
+      const restored =
+        typeof nextPatch.audioReactive === 'boolean'
+          ? nextPatch.audioReactive
+          : prevSavedAudioReactive;
+      nextPatch.audioReactive = restored;
+      nextPatch.audioReactiveBeforePedestalOff = restored;
+    } else if ('audioReactive' in nextPatch && nextPatch.audioReactive !== undefined) {
+      const explicitAudio = Boolean(nextPatch.audioReactive);
+      nextPatch.audioReactive = explicitAudio;
+      nextPatch.audioReactiveBeforePedestalOff = explicitAudio;
+    }
+  } else if ('audioReactive' in nextPatch && nextPatch.audioReactive !== undefined) {
+    if (!wasPedestalVisible) {
+      nextPatch.audioReactive = false;
+    } else {
+      const nextAudio = Boolean(nextPatch.audioReactive);
+      nextPatch.audioReactive = nextAudio;
+      nextPatch.audioReactiveBeforePedestalOff = nextAudio;
+    }
+  }
   settings = {
     ...settings,
-    ...patch,
-    calibration: { ...settings.calibration, ...(patch.calibration || {}) },
+    ...nextPatch,
+    calibration: { ...settings.calibration, ...(nextPatch.calibration || {}) },
     studioLighting: patchStudio
       ? {
           ...baseStudio,
@@ -318,6 +359,7 @@ function renderShell(): void {
       <div class="status-bar">
         <span class="pill" id="pill-server"><span class="dot"></span>127.0.0.1:19540</span>
         <span class="pill" id="pill-agy"><span class="dot"></span>AGY 未连接</span>
+        <span class="pill pill-plan" id="pill-plan-tier" style="display: none;">✦ ULTRA</span>
         <span class="pill active-state" id="pill-state">状态: idle</span>
         <button class="btn btn-ghost" id="btn-toggle-holo">隐藏全息窗</button>
       </div>
@@ -446,18 +488,19 @@ function renderShell(): void {
               <span class="switch-slider"></span>
             </label>
           </div>
-          <div class="toggle-row">
-            <span>音频呼吸律动光环 / 昼夜自动切换</span>
-            <div class="row" style="gap: 10px;">
-              <label class="switch" title="音频呼吸律动光环">
-                <input type="checkbox" id="chk-audio-reactive" />
-                <span class="switch-slider"></span>
-              </label>
-              <label class="switch" title="昼夜氛围自动切换">
-                <input type="checkbox" id="chk-daynight" />
-                <span class="switch-slider"></span>
-              </label>
-            </div>
+          <div class="toggle-row" id="row-audio-reactive">
+            <span>💫 底座音频呼吸律动光环 (<span id="hint-audio-reactive">随底座关闭自动联动关闭</span>)</span>
+            <label class="switch" id="lbl-switch-audio-reactive" title="底座音频呼吸律动光环">
+              <input type="checkbox" id="chk-audio-reactive" />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+          <div class="toggle-row" id="row-daynight">
+            <span>🌙 昼夜曝光自动切换 (19:00–06:00 夜间微降 6% 护眼)</span>
+            <label class="switch" title="昼夜曝光自动切换 (19:00–06:00 夜间微降 6% 护眼)">
+              <input type="checkbox" id="chk-daynight" />
+              <span class="switch-slider"></span>
+            </label>
           </div>
         </div>
 
@@ -1085,10 +1128,18 @@ function bindEvents(): void {
     );
   });
 
-  document.getElementById('chk-pedestal-visible')?.addEventListener('change', (e) => {
+  document.getElementById('chk-pedestal-visible')?.addEventListener('change', async (e) => {
     const checked = (e.target as HTMLInputElement).checked;
-    void patchSettings({ pedestalVisible: checked });
-    showToast(checked ? '💿 已显示角色脚下底座' : '💿 已隐藏角色脚下底座');
+    await patchSettings({ pedestalVisible: checked });
+    if (!checked) {
+      showToast('💿 已隐藏角色脚下底座（💫 底座音频呼吸律动光环已一并关闭）');
+    } else {
+      showToast(
+        settings.audioReactive
+          ? '💿 已显示角色脚下底座（💫 已同步恢复底座音频呼吸律动光环）'
+          : '💿 已显示角色脚下底座'
+      );
+    }
   });
 
   document.getElementById('chk-spectrum')?.addEventListener('change', (e) => {
@@ -1376,7 +1427,13 @@ function bindEvents(): void {
     patchSettings({ soundEnabled: (e.target as HTMLInputElement).checked });
   });
   document.getElementById('chk-audio-reactive')?.addEventListener('change', (e) => {
-    patchSettings({ audioReactive: (e.target as HTMLInputElement).checked });
+    const input = e.target as HTMLInputElement;
+    if (settings.pedestalVisible === false) {
+      input.checked = false;
+      showToast('💿 当前脚下底座已关闭，开启底座后即可控制底座律动光环');
+      return;
+    }
+    void patchSettings({ audioReactive: input.checked });
   });
   document.getElementById('chk-daynight')?.addEventListener('change', (e) => {
     const checked = (e.target as HTMLInputElement).checked;
@@ -1884,6 +1941,23 @@ function syncUI(): void {
     }`;
   }
 
+  // Subscription Plan Tier badge (e.g. Google AI Ultra -> ✦ ULTRA)
+  const planPill = document.getElementById('pill-plan-tier');
+  const effPlanName = agyStatus.planName || detectedPlanName || null;
+  const effPlanTier = agyStatus.planTier || detectedPlanTier || null;
+  const isUltraPlan = effPlanTier === 'ultra' || (effPlanName ? /\bultra\b/i.test(effPlanName) : false);
+  if (planPill) {
+    if (effPlanName) {
+      planPill.style.display = 'inline-flex';
+      planPill.classList.toggle('tier-ultra', isUltraPlan);
+      planPill.textContent = isUltraPlan ? '✦ ULTRA' : effPlanName;
+      planPill.title = `当前订阅等级：${effPlanName}`;
+    } else {
+      planPill.style.display = 'none';
+      planPill.classList.remove('tier-ultra');
+    }
+  }
+
   // State pill
   const isAutoStateMode = (settings.stateControlMode ?? 'auto') === 'auto';
   const statePill = document.getElementById('pill-state');
@@ -2133,8 +2207,27 @@ function syncUI(): void {
   if (chkDiorama) chkDiorama.checked = (settings.showStageBox ?? settings.dioramaEnabled) !== false;
   const chkSound = document.getElementById('chk-sound') as HTMLInputElement | null;
   if (chkSound) chkSound.checked = settings.soundEnabled;
+  const pedestalOn = settings.pedestalVisible !== false;
   const chkAudio = document.getElementById('chk-audio-reactive') as HTMLInputElement | null;
-  if (chkAudio) chkAudio.checked = settings.audioReactive;
+  const rowAudio = document.getElementById('row-audio-reactive');
+  const hintAudio = document.getElementById('hint-audio-reactive');
+  const lblSwitchAudio = document.getElementById('lbl-switch-audio-reactive');
+  if (chkAudio) {
+    chkAudio.disabled = !pedestalOn;
+    chkAudio.checked = pedestalOn && Boolean(settings.audioReactive);
+  }
+  if (rowAudio) {
+    rowAudio.classList.toggle('is-disabled', !pedestalOn);
+  }
+  if (hintAudio) {
+    hintAudio.textContent = pedestalOn ? '随底座关闭自动联动关闭' : '已随底座一并关闭';
+    hintAudio.classList.toggle('linked-off-hint', !pedestalOn);
+  }
+  if (lblSwitchAudio) {
+    lblSwitchAudio.title = pedestalOn
+      ? '底座音频呼吸律动光环'
+      : '已随底座一并关闭（开启「显示角色脚下底座」后自动恢复）';
+  }
   const chkDayNight = document.getElementById('chk-daynight') as HTMLInputElement | null;
   if (chkDayNight) chkDayNight.checked = settings.dayNightAuto;
 
@@ -2449,10 +2542,40 @@ function syncUI(): void {
     const lastStr = agyStatus.lastEventAt
       ? new Date(agyStatus.lastEventAt).toLocaleTimeString()
       : '尚无事件';
+    const planHtml = effPlanName
+      ? ` &nbsp;·&nbsp; 订阅等级：<span class="ctrl-plan-tag ${isUltraPlan ? 'is-ultra' : ''}">${
+          isUltraPlan ? `✦ ULTRA (${escapeHtmlText(effPlanName)})` : escapeHtmlText(effPlanName)
+        }</span>`
+      : '';
     agyInfo.innerHTML = `
-      插件状态：<strong>${agyStatus.pluginInstalled ? '已安装 (kemi-holo-bridge)' : '未安装'}</strong><br/>
-      最近联动：<strong>${lastStr}</strong> ${petState.message ? `— ${petState.message}` : ''}
+      插件状态：<strong>${agyStatus.pluginInstalled ? '已安装 (kemi-holo-bridge)' : '未安装'}</strong>${planHtml}<br/>
+      最近联动：<strong>${lastStr}</strong> ${petState.message ? `— ${escapeHtmlText(petState.message)}` : ''}
     `;
+  }
+}
+
+async function refreshControlPlanTier(): Promise<void> {
+  try {
+    if (window.kemiAPI?.getAgyHudStatus) {
+      const hud = await window.kemiAPI.getAgyHudStatus();
+      if (hud?.planName) {
+        detectedPlanName = hud.planName;
+        detectedPlanTier = hud.planTier ?? (/\bultra\b/i.test(hud.planName) ? 'ultra' : 'standard');
+        syncUI();
+      }
+      return;
+    }
+    const res = await fetch(`${LOCAL_SERVER_HTTP_URL}/agy-hud-status`);
+    if (res.ok) {
+      const hud = (await res.json()) as { planName?: string | null; planTier?: AgyPlanTier | null };
+      if (hud?.planName) {
+        detectedPlanName = hud.planName;
+        detectedPlanTier = hud.planTier ?? (/\bultra\b/i.test(hud.planName) ? 'ultra' : 'standard');
+        syncUI();
+      }
+    }
+  } catch {
+    // ignore transient offline state
   }
 }
 
@@ -2472,6 +2595,7 @@ async function bootstrap(): Promise<void> {
     localPresets = presets;
     syncUI();
     void refreshAgyDiscovery();
+    void refreshControlPlanTier();
 
     window.kemiAPI.onSettingsChanged((s) => {
       settings = s;
@@ -2496,6 +2620,7 @@ async function bootstrap(): Promise<void> {
   } else {
     syncUI();
     connectWebSocketFallback();
+    void refreshControlPlanTier();
   }
 }
 

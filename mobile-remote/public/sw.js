@@ -1,4 +1,4 @@
-const CACHE_NAME = 'agy-holo-web3d-v5.3';
+const CACHE_NAME = 'agy-holo-web3d-v5.4';
 const SHELL_ASSETS = ['/', '/index.html', '/manifest.json', '/icon.svg'];
 
 self.addEventListener('install', (event) => {

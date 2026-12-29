@@ -23,6 +23,7 @@ import {
   AgyDeviceNodeSummary,
   AgyExecutableDiscovery,
   AgyHudStatusResponse,
+  AgyPlanTier,
   AgyQuotaBucketItem,
   AgyQuotaGroupItem,
   AgyRecentConversationItem,
@@ -2280,16 +2281,114 @@ function formatRelativeTimeZh(updatedMs: number, nowMs: number): string {
   return `${days} 天前`;
 }
 
+function classifyAgyPlanTier(raw?: string | null): AgyPlanTier | null {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  if (/\bultra\b/i.test(s)) return 'ultra';
+  if (/\b(team|teams|enterprise|business)\b/i.test(s) && !/^TEAMS_TIER_PRO$/i.test(s)) return 'teams';
+  if (/\bpro\b/i.test(s)) return 'pro';
+  if (/\bfree\b/i.test(s)) return 'free';
+  return 'standard';
+}
+
+function extractAgyPlanFromUserStatus(userStatus: unknown): {
+  planName: string | null;
+  planTier: AgyPlanTier | null;
+} {
+  if (!userStatus || typeof userStatus !== 'object') {
+    return { planName: null, planTier: null };
+  }
+  const us = userStatus as {
+    userTier?: {
+      id?: string;
+      name?: string;
+      tierName?: string;
+      description?: string;
+    };
+    planStatus?: {
+      planInfo?: {
+        planName?: string;
+        teamsTier?: string;
+      };
+    };
+  };
+  const tierId = String(us.userTier?.id || '').trim();
+  const tierName = String(
+    us.userTier?.name || us.userTier?.tierName || us.userTier?.description || ''
+  ).trim();
+  const legacyPlanName = String(us.planStatus?.planInfo?.planName || '').trim();
+  const teamsTier = String(us.planStatus?.planInfo?.teamsTier || '').trim();
+
+  if (
+    /\bultra\b/i.test(tierName) ||
+    /\bultra\b/i.test(tierId) ||
+    /\bultra\b/i.test(legacyPlanName)
+  ) {
+    return {
+      planName: tierName && /\bultra\b/i.test(tierName) ? tierName : 'Google AI Ultra',
+      planTier: 'ultra',
+    };
+  }
+  if (tierName) {
+    return {
+      planName: tierName,
+      planTier: classifyAgyPlanTier(tierName) || classifyAgyPlanTier(tierId) || 'standard',
+    };
+  }
+  if (legacyPlanName) {
+    return {
+      planName: legacyPlanName,
+      planTier: classifyAgyPlanTier(legacyPlanName) || classifyAgyPlanTier(teamsTier) || 'standard',
+    };
+  }
+  return { planName: null, planTier: null };
+}
+
+function pickBestAgyPlan(
+  ...candidates: Array<{ planName?: string | null; planTier?: AgyPlanTier | string | null } | null | undefined>
+): { planName: string | null; planTier: AgyPlanTier | null } {
+  const rank: Record<string, number> = {
+    ultra: 5,
+    teams: 4,
+    pro: 3,
+    standard: 2,
+    free: 1,
+  };
+  let bestName: string | null = null;
+  let bestTier: AgyPlanTier | null = null;
+  let bestScore = 0;
+  for (const c of candidates) {
+    if (!c) continue;
+    const name = String(c.planName || '').trim();
+    if (!name) continue;
+    const tier =
+      classifyAgyPlanTier(name) ||
+      classifyAgyPlanTier(typeof c.planTier === 'string' ? c.planTier : null) ||
+      'standard';
+    const score = rank[tier] || 1;
+    if (score > bestScore) {
+      bestScore = score;
+      bestTier = tier;
+      bestName = tier === 'ultra' && /^ultra$/i.test(name) ? 'Google AI Ultra' : name;
+    }
+  }
+  return { planName: bestName, planTier: bestTier };
+}
+
 interface RemoteHubSessionPayload {
   ok?: boolean;
   nodeUid?: string;
   deviceName?: string;
+  planName?: string | null;
+  planTier?: string | null;
   nodes?: Array<{
     id?: string;
     nodeUid?: string;
     name?: string;
     online?: boolean;
     isLocal?: boolean;
+    planName?: string | null;
+    planTier?: string | null;
   }>;
   sessions?: Array<{
     id?: string;
@@ -2381,6 +2480,8 @@ function getJsonFast(
 async function fetchMultiDeviceHubSessions(): Promise<{
   localNodeId: string;
   localDeviceName: string;
+  hubPlanName: string | null;
+  hubPlanTier: AgyPlanTier | null;
   hubNodes: Array<{ id: string; name: string; online: boolean; isLocal: boolean }>;
   hubSessions: NonNullable<RemoteHubSessionPayload['sessions']>;
 }> {
@@ -2445,9 +2546,21 @@ async function fetchMultiDeviceHubSessions(): Promise<{
     }
   }
 
+  const hubPlan = pickBestAgyPlan(
+    hubRes?.ok ? { planName: hubRes.data.planName, planTier: hubRes.data.planTier } : null,
+    localAgentRes.ok
+      ? { planName: localAgentRes.data.planName, planTier: localAgentRes.data.planTier }
+      : null,
+    ...(Array.isArray(hubRes?.data.nodes)
+      ? hubRes!.data.nodes.map((n) => ({ planName: n.planName, planTier: n.planTier }))
+      : [])
+  );
+
   return {
     localNodeId,
     localDeviceName,
+    hubPlanName: hubPlan.planName,
+    hubPlanTier: hubPlan.planTier,
     hubNodes: Array.from(nodeMap.values()),
     hubSessions: Array.from(mergedSessionsMap.values()),
   };
@@ -2527,7 +2640,8 @@ async function handleGetAgyHudStatus(): Promise<AgyHudStatusResponse> {
     return {
       ok: fallbackConvs.length > 0,
       lsConnected: false,
-      planName: null,
+      planName: multiHub.hubPlanName || agyStatus.planName || null,
+      planTier: multiHub.hubPlanTier || agyStatus.planTier || null,
       quotaGroups: [],
       quotas: [],
       devices: summarizeConversationDevices(fallbackConvs, multiHub.hubNodes),
@@ -2570,12 +2684,24 @@ async function handleGetAgyHudStatus(): Promise<AgyHudStatusResponse> {
     ),
   ]);
 
-  let planName: string | null = null;
-  if (userStatusRes.ok) {
-    const us = userStatusRes.data.userStatus as
-      | { planStatus?: { planInfo?: { planName?: string } } }
-      | undefined;
-    planName = us?.planStatus?.planInfo?.planName || null;
+  const lsPlan = userStatusRes.ok
+    ? extractAgyPlanFromUserStatus(userStatusRes.data.userStatus)
+    : { planName: null, planTier: null };
+  const mergedPlan = pickBestAgyPlan(
+    lsPlan,
+    { planName: multiHub.hubPlanName, planTier: multiHub.hubPlanTier },
+    { planName: agyStatus.planName, planTier: agyStatus.planTier }
+  );
+  const planName = mergedPlan.planName;
+  const planTier = mergedPlan.planTier;
+  if (
+    planName &&
+    (agyStatus.planName !== planName || agyStatus.planTier !== planTier)
+  ) {
+    agyStatus.planName = planName;
+    agyStatus.planTier = planTier;
+    sendToAllWindows('kemi:agy-status-changed', agyStatus);
+    eventServer?.broadcast({ type: 'agy_status', payload: agyStatus });
   }
 
   const rawConfigs = Array.isArray(modelCfgRes.data.clientModelConfigs)
@@ -2893,6 +3019,7 @@ async function handleGetAgyHudStatus(): Promise<AgyHudStatusResponse> {
     ok: true,
     lsConnected: true,
     planName,
+    planTier,
     quotaGroups,
     quotas,
     devices,
@@ -4199,7 +4326,28 @@ function loadPersistedSettings(): void {
             ? normalizeHubPin(sharedCluster.pin)
             : normalizeHubPin(rawHubPinTrimmed || DEFAULT_APP_SETTINGS.hubPin);
 
+      const loadedPedestalVisible =
+        typeof raw.pedestalVisible === 'boolean' ? raw.pedestalVisible : true;
+      const rawAudioReactive =
+        typeof raw.audioReactive === 'boolean'
+          ? raw.audioReactive
+          : DEFAULT_APP_SETTINGS.audioReactive;
+      const loadedAudioReactiveBeforePedestalOff =
+        typeof raw.audioReactiveBeforePedestalOff === 'boolean'
+          ? raw.audioReactiveBeforePedestalOff
+          : loadedPedestalVisible
+            ? rawAudioReactive
+            : typeof raw.audioReactive === 'boolean'
+              ? raw.audioReactive
+              : true;
+      const loadedAudioReactive = loadedPedestalVisible ? rawAudioReactive : false;
+      const migratingPedestalHaloLink =
+        raw.audioReactive !== loadedAudioReactive ||
+        typeof raw.audioReactiveBeforePedestalOff !== 'boolean';
+
       const v7WindowFields = {
+        audioReactive: loadedAudioReactive,
+        audioReactiveBeforePedestalOff: loadedAudioReactiveBeforePedestalOff,
         windowMode: migratedWindowMode,
         widgetSizePreset: normalizeWidgetSizePreset(raw.widgetSizePreset),
         customWidgetSize: normalizeCustomWidgetSize(raw.customWidgetSize),
@@ -4233,7 +4381,7 @@ function loadPersistedSettings(): void {
           : normalizeSpectrumMaxHeight(raw.spectrumMaxHeight, 0.68),
         musicBarEnabled: typeof raw.musicBarEnabled === 'boolean' ? raw.musicBarEnabled : true,
         characterVisible: typeof raw.characterVisible === 'boolean' ? raw.characterVisible : true,
-        pedestalVisible: typeof raw.pedestalVisible === 'boolean' ? raw.pedestalVisible : true,
+        pedestalVisible: loadedPedestalVisible,
         hudClickAction: normalizeHudClickAction(raw.hudClickAction, 'walk_away'),
         hudWalkDelaySec:
           !rawWalkDelayV2Migrated &&
@@ -4342,7 +4490,8 @@ function loadPersistedSettings(): void {
           migratingToV7 ||
           migratingToV8 ||
           !rawWalkDelayV2Migrated ||
-          missingV7Extras
+          missingV7Extras ||
+          migratingPedestalHaloLink
         ) {
           savePersistedSettings();
         }
@@ -5044,8 +5193,42 @@ function applySettingsPatch(patch: SettingsPatch): AppSettings {
   if ('characterVisible' in cleanPatch) {
     cleanPatch.characterVisible = Boolean(cleanPatch.characterVisible);
   }
+  const wasPedestalVisible = settings.pedestalVisible !== false;
+  const prevAudioReactive = Boolean(settings.audioReactive);
+  const prevSavedAudioReactive =
+    typeof settings.audioReactiveBeforePedestalOff === 'boolean'
+      ? settings.audioReactiveBeforePedestalOff
+      : wasPedestalVisible
+        ? prevAudioReactive
+        : true;
   if ('pedestalVisible' in cleanPatch) {
-    cleanPatch.pedestalVisible = Boolean(cleanPatch.pedestalVisible);
+    const nextPedestalVisible = Boolean(cleanPatch.pedestalVisible);
+    cleanPatch.pedestalVisible = nextPedestalVisible;
+    if (!nextPedestalVisible) {
+      cleanPatch.audioReactiveBeforePedestalOff = wasPedestalVisible
+        ? prevAudioReactive
+        : prevSavedAudioReactive;
+      cleanPatch.audioReactive = false;
+    } else if (!wasPedestalVisible) {
+      const restoredAudioReactive =
+        typeof cleanPatch.audioReactive === 'boolean'
+          ? cleanPatch.audioReactive
+          : prevSavedAudioReactive;
+      cleanPatch.audioReactive = restoredAudioReactive;
+      cleanPatch.audioReactiveBeforePedestalOff = restoredAudioReactive;
+    } else if ('audioReactive' in cleanPatch) {
+      const explicitAudio = Boolean(cleanPatch.audioReactive);
+      cleanPatch.audioReactive = explicitAudio;
+      cleanPatch.audioReactiveBeforePedestalOff = explicitAudio;
+    }
+  } else if ('audioReactive' in cleanPatch) {
+    if (!wasPedestalVisible) {
+      cleanPatch.audioReactive = false;
+    } else {
+      const nextAudio = Boolean(cleanPatch.audioReactive);
+      cleanPatch.audioReactive = nextAudio;
+      cleanPatch.audioReactiveBeforePedestalOff = nextAudio;
+    }
   }
 
   let mergedStudioLighting = settings.studioLighting ?? DEFAULT_STUDIO_LIGHTING;
@@ -7825,6 +8008,38 @@ if (!gotLock) {
           return null;
         }
         try {
+          let controlPanelDiag: Record<string, unknown> | null = null;
+          if (controlWindow && !controlWindow.isDestroyed() && !controlWindow.webContents.isLoading()) {
+            try {
+              controlPanelDiag = await Promise.race([
+                controlWindow.webContents.executeJavaScript(
+                  `(() => {
+                    const chkPed = document.getElementById('chk-pedestal-visible');
+                    const chkAud = document.getElementById('chk-audio-reactive');
+                    const chkDn = document.getElementById('chk-daynight');
+                    const rowAud = document.getElementById('row-audio-reactive');
+                    const hintAud = document.getElementById('hint-audio-reactive');
+                    const planPill = document.getElementById('pill-plan-tier');
+                    return {
+                      toggleRowCount: document.querySelectorAll('.toggle-grid-2 .toggle-row').length,
+                      pedestalChecked: chkPed ? Boolean(chkPed.checked) : null,
+                      audioReactiveChecked: chkAud ? Boolean(chkAud.checked) : null,
+                      audioReactiveDisabled: chkAud ? Boolean(chkAud.disabled) : null,
+                      audioReactiveRowDimmed: rowAud ? rowAud.classList.contains('is-disabled') : null,
+                      audioReactiveHintText: hintAud ? (hintAud.textContent || '').trim() : null,
+                      dayNightChecked: chkDn ? Boolean(chkDn.checked) : null,
+                      planPillText: planPill ? (planPill.textContent || '').trim() : null,
+                      planPillVisible: planPill ? planPill.style.display !== 'none' : false,
+                      planPillIsUltra: planPill ? planPill.classList.contains('tier-ultra') : false,
+                    };
+                  })()`
+                ),
+                new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000)),
+              ]);
+            } catch {
+              controlPanelDiag = null;
+            }
+          }
           const evalPromise = holoWindow.webContents.executeJavaScript(
             `(() => {
               const dbg = window.__kemiDebug;
@@ -7846,7 +8061,8 @@ if (!gotLock) {
             })()`
           );
           const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 2200));
-          return await Promise.race([evalPromise, timeoutPromise]);
+          const holoDiag = await Promise.race([evalPromise, timeoutPromise]);
+          return holoDiag ? { ...holoDiag, controlPanel: controlPanelDiag } : null;
         } catch {
           return null;
         }

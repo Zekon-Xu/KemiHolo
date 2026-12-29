@@ -1990,8 +1990,12 @@ export function createHoloStageEffects(): HoloStageEffects {
     // When characterVisible === false: hide plinth, firefly motes, backdrop aura, AND stageBox wireframe
     // so `characterVisible: false` + `spectrumEnabled: true` = ONLY background + spectrum,
     // and `characterVisible: false` + `spectrumEnabled: false` = ONLY pure clean background!
-    plinth.plinthGroup.visible =
+    const showPedestal =
       characterStageVisible && pedestalSettingEnabled && dissolveAlpha > 0.01;
+    plinth.plinthGroup.visible = showPedestal;
+    plinth.plinthBaseGroup.visible = showPedestal;
+    pedestalRing.visible = showPedestal;
+    auraRing.visible = showPedestal;
     fireflyParticles.visible = characterStageVisible;
     backdropAura.visible = characterStageVisible && !customBgActive;
     stageBox.backWall.visible = !customBgActive;
@@ -2075,19 +2079,28 @@ export function createHoloStageEffects(): HoloStageEffects {
     stageBox.frontBorderMat.color.setHex(state === 'error' ? 0x94a3b8 : 0x5eead4);
     stageBox.cornerMat.color.setHex(state === 'error' ? 0xcbd5e1 : 0x99f6e4);
 
+    const showPedestal = plinth.plinthGroup.visible;
+    const effectiveAudioLevel = showPedestal ? audioLevel : 0;
     const softBreath = Math.sin(elapsed * 1.8) * 0.025;
-    applyObjectDissolveMaterialState(
-      plinth.plinthBaseGroup,
-      dissolveAlpha,
-      dissolveGlowPulse * 0.42,
-      dissolvePhase === 'materializing_in' ? 'emerald_gold' : 'emerald_cyan'
-    );
-    ledMat.opacity =
-      (0.33 + softBreath + audioLevel * 0.14) * stageBrightnessFactor * dissolveAlpha;
-    poolMat.opacity =
-      (0.048 + softBreath * 0.15 + audioLevel * 0.04) * stageBrightnessFactor * dissolveAlpha;
+    if (showPedestal) {
+      applyObjectDissolveMaterialState(
+        plinth.plinthBaseGroup,
+        dissolveAlpha,
+        dissolveGlowPulse * 0.42,
+        dissolvePhase === 'materializing_in' ? 'emerald_gold' : 'emerald_cyan'
+      );
+      ledMat.opacity =
+        (0.33 + softBreath + effectiveAudioLevel * 0.14) * stageBrightnessFactor * dissolveAlpha;
+      poolMat.opacity =
+        (0.048 + softBreath * 0.15 + effectiveAudioLevel * 0.04) *
+        stageBrightnessFactor *
+        dissolveAlpha;
+    } else {
+      ledMat.opacity = 0;
+      poolMat.opacity = 0;
+    }
     backdropAura.material.opacity =
-      (0.034 + softBreath * 0.10 + audioLevel * 0.03) *
+      (0.034 + softBreath * 0.10 + effectiveAudioLevel * 0.03) *
       stageBrightnessFactor *
       (0.35 + 0.65 * dissolveAlpha);
     stageBox.frontBorderMat.opacity = 0.20 * stageBrightnessFactor;

@@ -128,7 +128,20 @@ const state = {
   nodes: [],
   sessions: [],
   quotaGroups: [],
-  planName: null,
+  planName: (() => {
+    try {
+      return window.localStorage.getItem('agy_holo_plan_name_v1') || null;
+    } catch {
+      return null;
+    }
+  })(),
+  planTier: (() => {
+    try {
+      return window.localStorage.getItem('agy_holo_plan_tier_v1') || null;
+    } catch {
+      return null;
+    }
+  })(),
   quotaSourceDevice: null,
   desktopAudio: null,
   selectedDevice: 'all',
@@ -175,6 +188,7 @@ const els = {
   deviceStatusPill: document.getElementById('deviceStatusPill'),
   connDot: document.getElementById('connDot'),
   connText: document.getElementById('connText'),
+  topPlanBadge: document.getElementById('topPlanBadge'),
   activeModelBadge: document.getElementById('activeModelBadge'),
   liveHookPill: document.getElementById('liveHookPill'),
   topQuickAskBtn: document.getElementById('topQuickAskBtn'),
@@ -474,6 +488,7 @@ function syncOverlayWalkAwayState() {
 function syncAllPreferenceControlsUI() {
   const charMeta = getCurrentCharacterMeta();
   els.activeModelBadge.textContent = `✨ ${charMeta.name}`;
+  syncPlanTierBadgesUI();
 
   els.prefCharVisible.checked = state.prefs.characterVisible !== false;
   if (els.prefPedestalVisible) {
@@ -1063,13 +1078,38 @@ function closeModelsDrawer() {
   syncOverlayWalkAwayState();
 }
 
-function renderQuotaGroups() {
-  if (state.planName) {
-    els.planNameBadge.textContent = state.planName;
-    els.planNameBadge.classList.remove('hidden');
-  } else {
-    els.planNameBadge.classList.add('hidden');
+function syncPlanTierBadgesUI() {
+  const rawName = String(state.planName || '').trim();
+  const isUltra =
+    state.planTier === 'ultra' || (rawName ? /\bultra\b/i.test(rawName) : false);
+
+  if (els.planNameBadge) {
+    if (rawName) {
+      els.planNameBadge.classList.toggle('tier-ultra', isUltra);
+      els.planNameBadge.textContent = isUltra ? '✦ ULTRA · Google AI Ultra' : rawName;
+      els.planNameBadge.title = rawName;
+      els.planNameBadge.classList.remove('hidden');
+    } else {
+      els.planNameBadge.classList.remove('tier-ultra');
+      els.planNameBadge.classList.add('hidden');
+    }
   }
+
+  if (els.topPlanBadge) {
+    if (rawName) {
+      els.topPlanBadge.classList.toggle('tier-ultra', isUltra);
+      els.topPlanBadge.textContent = isUltra ? '✦ ULTRA' : rawName;
+      els.topPlanBadge.title = `当前订阅等级：${rawName}`;
+      els.topPlanBadge.classList.remove('hidden');
+    } else {
+      els.topPlanBadge.classList.remove('tier-ultra');
+      els.topPlanBadge.classList.add('hidden');
+    }
+  }
+}
+
+function renderQuotaGroups() {
+  syncPlanTierBadgesUI();
 
   els.quotaSourceText.textContent = state.quotaSourceDevice
     ? `实时同步自 ${state.quotaSourceDevice}`
@@ -1363,7 +1403,16 @@ async function loadSessions(manual = false) {
     if (Array.isArray(data.quotaGroups) && data.quotaGroups.length > 0) {
       state.quotaGroups = data.quotaGroups;
     }
-    if (data.planName) state.planName = data.planName;
+    if (data.planName) {
+      state.planName = data.planName;
+      state.planTier =
+        data.planTier || (/\bultra\b/i.test(String(data.planName)) ? 'ultra' : 'standard');
+      try {
+        window.localStorage.setItem('agy_holo_plan_name_v1', state.planName);
+        window.localStorage.setItem('agy_holo_plan_tier_v1', state.planTier);
+      } catch {}
+    }
+    syncPlanTierBadgesUI();
     if (data.quotaSourceDevice) state.quotaSourceDevice = data.quotaSourceDevice;
     state.desktopAudio = data.desktopAudio || null;
 

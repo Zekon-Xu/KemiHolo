@@ -280,10 +280,13 @@ export interface AgyRecentConversationItem {
   isLocalDevice?: boolean;
 }
 
+export type AgyPlanTier = 'ultra' | 'teams' | 'pro' | 'free' | 'standard';
+
 export interface AgyHudStatusResponse {
   ok: boolean;
   lsConnected: boolean;
   planName?: string | null;
+  planTier?: AgyPlanTier | null;
   quotaGroups?: AgyQuotaGroupItem[];
   quotas: GeminiModelQuotaItem[];
   devices?: AgyDeviceNodeSummary[];
@@ -401,6 +404,8 @@ export interface AppSettings {
   calibration: CalibrationConfig;
   soundEnabled: boolean;
   audioReactive: boolean;
+  /** Saved audioReactive preference before pedestalVisible was turned OFF (restored when pedestalVisible turns back ON, default true) */
+  audioReactiveBeforePedestalOff?: boolean;
   dayNightAuto: boolean;
   dayNightOverride: 'auto' | 'day' | 'night';
   customModelUrl: string | null;
@@ -544,6 +549,8 @@ export interface AgyStatus {
   connected: boolean;
   lastEventAt: number | null;
   pluginInstalled: boolean;
+  planName?: string | null;
+  planTier?: AgyPlanTier | null;
 }
 
 export interface InitSnapshot {
@@ -742,7 +749,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   renderMode: 'swizzle',
   calibration: { ...DEFAULT_CALIBRATION },
   soundEnabled: true,
-  audioReactive: false,
+  audioReactive: true,
+  audioReactiveBeforePedestalOff: true,
   dayNightAuto: true,
   dayNightOverride: 'auto',
   dioramaEnabled: true,

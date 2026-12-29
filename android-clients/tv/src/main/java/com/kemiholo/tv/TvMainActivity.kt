@@ -96,6 +96,7 @@ class TvMainActivity : AppCompatActivity(),
 
     // Full-screen D-Pad Split HUD overlay views
     private lateinit var splitHudOverlay: FrameLayout
+    private lateinit var hudPlanBadge: TextView
     private lateinit var hudPlanText: TextView
     private lateinit var hudQuotasContainer: LinearLayout
     private lateinit var btnTabActive: Button
@@ -807,18 +808,38 @@ class TvMainActivity : AppCompatActivity(),
         val titleBlock = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         val hTitle = TextView(this).apply {
             text = "⚡ AGY 全设备实时额度 & 会话操控大屏看板"
             setTextColor(Color.parseColor("#F8FAFC"))
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
         }
+        hudPlanBadge = TextView(this).apply {
+            text = "✦ ULTRA"
+            visibility = View.GONE
+            setTextColor(Color.parseColor("#FEF08A"))
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(3), dp(10), dp(3))
+            background = makeGlassDrawable("#55D97706", "#CCFDE047", 999)
+        }
+        titleRow.addView(hTitle)
+        titleRow.addView(
+            hudPlanBadge,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(10)
+            }
+        )
         hudPlanText = TextView(this).apply {
             text = "方向键 ↑↓←→ 导航 · OK 选择 · 返回键 BACK 回到 3D 舞台"
             setTextColor(Color.parseColor("#7DD3FC"))
             textSize = 12.5f
         }
-        titleBlock.addView(hTitle)
+        titleBlock.addView(titleRow)
         titleBlock.addView(hudPlanText)
         header.addView(titleBlock, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
@@ -1037,6 +1058,7 @@ class TvMainActivity : AppCompatActivity(),
 
     private fun renderHudFromSnapshot(snap: HubDashboardSnapshot?) {
         if (snap == null || !snap.hubConnected) {
+            hudPlanBadge.visibility = View.GONE
             hudPlanText.text = if (!prefs.isHubConfigured) {
                 "当前处于离线全息舞台模式 · 点击右上角「⚙️ 服务器设置」连接后端中枢即可同步多设备额度与会话"
             } else {
@@ -1055,7 +1077,23 @@ class TvMainActivity : AppCompatActivity(),
         }
 
         val onlineCount = snap.nodes.count { it.online }
-        val planPart = snap.planName?.let { "套餐: $it · " }.orEmpty()
+        val rawPlan = snap.planName?.trim()?.takeIf { it.isNotEmpty() }
+        val isUltra = rawPlan?.contains("ultra", ignoreCase = true) == true
+        if (rawPlan != null) {
+            hudPlanBadge.visibility = View.VISIBLE
+            hudPlanBadge.text = if (isUltra) "✦ ULTRA" else rawPlan
+            hudPlanBadge.setTextColor(Color.parseColor(if (isUltra) "#FEF08A" else "#5EEAD4"))
+            hudPlanBadge.background = makeGlassDrawable(
+                if (isUltra) "#55D97706" else "#330D9488",
+                if (isUltra) "#CCFDE047" else "#882DD4BF",
+                999
+            )
+        } else {
+            hudPlanBadge.visibility = View.GONE
+        }
+        val planPart = rawPlan?.let {
+            if (isUltra) "✦ ULTRA ($it) · " else "套餐: $it · "
+        }.orEmpty()
         val donorPart = snap.quotaSourceDevice?.let { "额度来源: $it · " }.orEmpty()
         hudPlanText.text = "${planPart}${donorPart}${onlineCount}台 AGY 设备在线"
 
@@ -1911,7 +1949,10 @@ class TvMainActivity : AppCompatActivity(),
             "#00000000",
             999
         )
-        topStatusText.text = "KemiHolo 4K · ${onlineNodes}台设备在线 · ${activeCount}个活跃会话$subPart"
+        val planPart = snap.planName?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            if (it.contains("ultra", ignoreCase = true)) " · ✦ ULTRA" else " · $it"
+        }.orEmpty()
+        topStatusText.text = "KemiHolo 4K$planPart · ${onlineNodes}台设备在线 · ${activeCount}个活跃会话$subPart"
     }
 
     private fun makeTvButton(

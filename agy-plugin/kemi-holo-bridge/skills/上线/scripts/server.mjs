@@ -783,7 +783,56 @@ function cleanMessageText(text, maxLen = 1800) {
 // Live AGY Quota Summary (`RetrieveUserQuotaSummary` -> Gemini & Claude/GPT Weekly + 5h)
 // ============================================================================
 
-let cachedQuotaSnapshot = { planName: null, quotaGroups: [], fetchedAt: 0 };
+function classifyPlanTier(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  if (/\bultra\b/i.test(s)) return 'ultra';
+  if (/\b(team|teams|enterprise|business)\b/i.test(s) && !/^TEAMS_TIER_PRO$/i.test(s)) return 'teams';
+  if (/\bpro\b/i.test(s)) return 'pro';
+  if (/\bfree\b/i.test(s)) return 'free';
+  return 'standard';
+}
+
+function resolvePlanFromUserStatus(userStatus) {
+  if (!userStatus || typeof userStatus !== 'object') {
+    return { planName: null, planTier: null };
+  }
+  const tierId = String(userStatus.userTier?.id || '').trim();
+  const tierName = String(
+    userStatus.userTier?.name ||
+      userStatus.userTier?.tierName ||
+      userStatus.userTier?.description ||
+      ''
+  ).trim();
+  const legacyPlanName = String(userStatus.planStatus?.planInfo?.planName || '').trim();
+  const teamsTier = String(userStatus.planStatus?.planInfo?.teamsTier || '').trim();
+
+  if (
+    /\bultra\b/i.test(tierName) ||
+    /\bultra\b/i.test(tierId) ||
+    /\bultra\b/i.test(legacyPlanName)
+  ) {
+    return {
+      planName: tierName && /\bultra\b/i.test(tierName) ? tierName : 'Google AI Ultra',
+      planTier: 'ultra',
+    };
+  }
+  if (tierName) {
+    return {
+      planName: tierName,
+      planTier: classifyPlanTier(tierName) || classifyPlanTier(tierId) || 'standard',
+    };
+  }
+  if (legacyPlanName) {
+    return {
+      planName: legacyPlanName,
+      planTier: classifyPlanTier(legacyPlanName) || classifyPlanTier(teamsTier) || 'standard',
+    };
+  }
+  return { planName: null, planTier: null };
+}
+
+let cachedQuotaSnapshot = { planName: null, planTier: null, quotaGroups: [], fetchedAt: 0 };
 
 function formatResetCountdownZh(resetIso, nowMs) {
   if (!resetIso) return '满额待命';
@@ -855,8 +904,13 @@ async function getLocalQuotaSummary(force = false) {
   ]);
 
   let planName = cachedQuotaSnapshot.planName;
+  let planTier = cachedQuotaSnapshot.planTier;
   if (userRes.ok) {
-    planName = userRes.data?.userStatus?.planStatus?.planInfo?.planName || planName || null;
+    const resolved = resolvePlanFromUserStatus(userRes.data?.userStatus);
+    if (resolved.planName) {
+      planName = resolved.planName;
+      planTier = resolved.planTier;
+    }
   }
 
   const quotaGroups = [];
@@ -922,7 +976,7 @@ async function getLocalQuotaSummary(force = false) {
   }
 
   if (quotaGroups.length > 0 || planName) {
-    cachedQuotaSnapshot = { planName, quotaGroups, fetchedAt: nowMs };
+    cachedQuotaSnapshot = { planName, planTier, quotaGroups, fetchedAt: nowMs };
   }
   return cachedQuotaSnapshot;
 }
@@ -1956,6 +2010,7 @@ async function sendHeartbeatToHubs() {
       holoState: holo.holoState,
       desktopAudio: holo.desktopAudio || null,
       planName: quotaInfo.planName || null,
+      planTier: quotaInfo.planTier || classifyPlanTier(quotaInfo.planName) || null,
       quotaGroups: quotaInfo.quotaGroups || [],
       activeActivity:
         latestGlobalHook && formatActivityParts(latestGlobalHook)
@@ -2348,6 +2403,7 @@ async function handleApi(req, res, urlObj) {
       ok: true,
       deviceName: DEVICE_NAME,
       planName: quota.planName || null,
+      planTier: quota.planTier || classifyPlanTier(quota.planName) || null,
       quotaGroups: quota.quotaGroups || [],
       fetchedAt: quota.fetchedAt || Date.now(),
     });
@@ -2442,6 +2498,8 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 200, {
       ok: true,
       ts: Date.now(),
+      planName: quota.planName || null,
+      planTier: quota.planTier || classifyPlanTier(quota.planName) || null,
       onlineDevicesCount: 1,
       devices: [{ id: shortDev, name: shortDev, online: true }],
       petState,
@@ -2483,6 +2541,7 @@ async function handleApi(req, res, urlObj) {
       holoState: holo.holoState,
       desktopAudio: holo.desktopAudio || null,
       planName: quota.planName || null,
+      planTier: quota.planTier || classifyPlanTier(quota.planName) || null,
       quotaGroups: quota.quotaGroups || [],
     };
     return sendJson(res, 200, {
@@ -2496,6 +2555,7 @@ async function handleApi(req, res, urlObj) {
       holoState: holo.holoState,
       desktopAudio: holo.desktopAudio || null,
       planName: quota.planName || null,
+      planTier: quota.planTier || classifyPlanTier(quota.planName) || null,
       quotaGroups: quota.quotaGroups || [],
       nodes: [localNode],
       sessions: local.sessions,

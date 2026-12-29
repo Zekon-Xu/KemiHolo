@@ -11,7 +11,7 @@
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <title>AGY 3D Holo Stage · 全息伴侣与多端智能中枢</title>
-  <link rel="stylesheet" href="/styles.css?v=5.3" />
+  <link rel="stylesheet" href="/styles.css?v=5.4" />
 </head>
 <body>
   <!-- Custom Stage Background Layer (visible when backgroundMode is 'color' or 'image') -->
@@ -37,6 +37,7 @@
     <button id="deviceStatusPill" class="status-glass-pill" type="button" title="查看实时额度与多设备会话">
       <span id="connDot" class="dot dot-online"></span>
       <span id="connText">正在连接中枢…</span>
+      <span id="topPlanBadge" class="top-plan-mini hidden">✦ ULTRA</span>
       <span class="pill-sep">·</span>
       <span id="activeModelBadge" class="active-model-badge">✨ 流萤 3.0</span>
       <span id="liveHookPill" class="live-hook-mini hidden"></span>
@@ -488,6 +489,6 @@
   <!-- 60-FPS Pointer & Mobile Fingertip Particle Trail Overlay Canvas -->
   <canvas id="webCursorTrailCanvas" class="cursor-trail-canvas" aria-hidden="true"></canvas>
 
-  <script type="module" src="/app.js?v=5.3"></script>
+  <script type="module" src="/app.js?v=5.4"></script>
 </body>
 </html>

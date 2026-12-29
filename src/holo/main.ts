@@ -249,6 +249,10 @@ declare global {
         characterVisible: boolean;
         pedestalVisible: boolean;
         pedestalGroupVisible: boolean;
+        pedestalRingVisible: boolean;
+        auraRingVisible: boolean;
+        audioReactive: boolean;
+        audioReactiveBeforePedestalOff: boolean;
         backgroundMode: string;
         spectrumEnabled: boolean;
         spectrumSensitivity: number;
@@ -386,7 +390,9 @@ function bootstrapHoloRenderer(): void {
 
   const audioEngine = new HoloAudioEngine();
   audioEngine.setSoundEnabled(currentSettings.soundEnabled);
-  audioEngine.setAudioReactive(currentSettings.audioReactive);
+  audioEngine.setAudioReactive(
+    currentSettings.pedestalVisible !== false && Boolean(currentSettings.audioReactive)
+  );
   audioEngine.setSpectrumCaptureEnabled(currentSettings.spectrumEnabled !== false);
   audioEngine.setMusicMonitorEnabled(currentSettings.musicBarEnabled !== false);
   audioEngine.setSpectrumSensitivity(currentSettings.spectrumSensitivity ?? 1.0);
@@ -1716,9 +1722,14 @@ function bootstrapHoloRenderer(): void {
     if (!agyHudBodyEl) return;
     if (agyHudPlanEl) {
       if (agyHudData?.planName) {
-        agyHudPlanEl.textContent = agyHudData.planName;
-        agyHudPlanEl.style.display = 'inline-block';
+        const isUltra =
+          agyHudData.planTier === 'ultra' || /\bultra\b/i.test(agyHudData.planName);
+        agyHudPlanEl.classList.toggle('tier-ultra', isUltra);
+        agyHudPlanEl.textContent = isUltra ? '✦ ULTRA' : agyHudData.planName;
+        agyHudPlanEl.title = agyHudData.planName;
+        agyHudPlanEl.style.display = 'inline-flex';
       } else {
+        agyHudPlanEl.classList.remove('tier-ultra');
         agyHudPlanEl.style.display = 'none';
       }
     }
@@ -2474,7 +2485,9 @@ function bootstrapHoloRenderer(): void {
     closeContextMenu();
     const nextVisible = !(currentSettings.pedestalVisible !== false);
     patchHoloSettings({ pedestalVisible: nextVisible });
-    showShowcaseToast(nextVisible ? '💿 已显示角色脚下底座' : '💿 已隐藏角色脚下底座');
+    showShowcaseToast(
+      nextVisible ? '💿 已显示角色脚下底座' : '💿 已隐藏角色脚下底座（光环已一并关闭）'
+    );
   });
 
   ctxToggleSpectrumBtn?.addEventListener('click', (e) => {
@@ -2801,8 +2814,9 @@ function bootstrapHoloRenderer(): void {
     animController.setStudioLighting(currentSettings.studioLighting);
     activeAvatar?.setShadingMode?.(currentSettings.studioLighting.shadingMode ?? 'soft');
     stageEffects.setSceneBrightness(brightness);
+    const pedestalOn = currentSettings.pedestalVisible !== false;
     audioEngine.setSoundEnabled(currentSettings.soundEnabled);
-    audioEngine.setAudioReactive(currentSettings.audioReactive);
+    audioEngine.setAudioReactive(pedestalOn && Boolean(currentSettings.audioReactive));
 
     const specOn = currentSettings.spectrumEnabled !== false;
     stageEffects.setSpectrumEnabled(specOn);
@@ -3005,8 +3019,16 @@ function bootstrapHoloRenderer(): void {
       stageEffects.setDioramaEnabled(enabled);
     },
     setPedestalVisible: (visible: boolean) => {
-      currentSettings.pedestalVisible = Boolean(visible);
-      stageEffects.setPedestalVisible(currentSettings.pedestalVisible);
+      const nextVis = Boolean(visible);
+      if (!nextVis && currentSettings.pedestalVisible !== false) {
+        currentSettings.audioReactiveBeforePedestalOff = currentSettings.audioReactive;
+        currentSettings.audioReactive = false;
+      } else if (nextVis && currentSettings.pedestalVisible === false) {
+        currentSettings.audioReactive = currentSettings.audioReactiveBeforePedestalOff ?? true;
+      }
+      currentSettings.pedestalVisible = nextVis;
+      audioEngine.setAudioReactive(nextVis && Boolean(currentSettings.audioReactive));
+      stageEffects.setPedestalVisible(nextVis);
       syncWidgetOverlayUI();
     },
     setSpectrumEnabled: (enabled: boolean) => {
@@ -3326,6 +3348,10 @@ function bootstrapHoloRenderer(): void {
       characterVisible: currentSettings.characterVisible !== false,
       pedestalVisible: currentSettings.pedestalVisible !== false,
       pedestalGroupVisible: stageEffects.plinthGroup.visible,
+      pedestalRingVisible: stageEffects.pedestalRing.visible,
+      auraRingVisible: stageEffects.auraRing.visible,
+      audioReactive: Boolean(currentSettings.audioReactive),
+      audioReactiveBeforePedestalOff: currentSettings.audioReactiveBeforePedestalOff ?? true,
       backgroundMode: currentSettings.backgroundMode ?? 'default',
       spectrumEnabled: currentSettings.spectrumEnabled !== false,
       spectrumSensitivity: currentSettings.spectrumSensitivity ?? 1.0,

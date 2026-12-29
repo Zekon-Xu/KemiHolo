@@ -184,6 +184,30 @@ html, body {
   font-weight: 700;
 }
 
+.top-plan-mini {
+  display: inline-flex;
+  align-items: center;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.35px;
+  flex-shrink: 0;
+  background: rgba(45, 212, 191, 0.16);
+  border: 1px solid rgba(45, 212, 191, 0.42);
+  color: #5eead4;
+}
+
+.top-plan-mini.tier-ultra {
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.28), rgba(168, 85, 247, 0.36));
+  border-color: rgba(253, 224, 71, 0.85);
+  color: #fef08a;
+  text-shadow: 0 0 8px rgba(251, 191, 36, 0.55);
+  box-shadow:
+    0 0 11px rgba(251, 191, 36, 0.26),
+    inset 0 0 5px rgba(253, 224, 71, 0.2);
+}
+
 .live-hook-mini {
   padding: 2px 7px;
   border-radius: 999px;
@@ -893,13 +917,28 @@ body.overlay-panel-open .stage-bottom-bar {
 }
 
 .plan-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 11px;
-  font-weight: 700;
-  padding: 2px 8px;
+  font-weight: 750;
+  letter-spacing: 0.3px;
+  padding: 2.5px 9px;
   border-radius: 999px;
   background: rgba(45, 212, 191, 0.16);
   border: 1px solid rgba(45, 212, 191, 0.4);
   color: #5eead4;
+}
+
+.plan-badge.tier-ultra {
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.28), rgba(168, 85, 247, 0.36));
+  border-color: rgba(253, 224, 71, 0.85);
+  color: #fef08a;
+  font-weight: 800;
+  text-shadow: 0 0 8px rgba(251, 191, 36, 0.55);
+  box-shadow:
+    0 0 14px rgba(251, 191, 36, 0.28),
+    inset 0 0 6px rgba(253, 224, 71, 0.2);
 }
 
 .sheet-sub-time {
