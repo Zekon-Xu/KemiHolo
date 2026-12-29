@@ -628,74 +628,16 @@ class HubApiClient(private val prefs: HoloPrefsStore) {
     }
 
     /**
-     * Ultra-slim `< 180B` QUOTA JSON payload for Xiaomi Smart Band 9 Pro Single-Page Quota Edition:
-     * `{"type":"QUOTA","ok":1,"devs":3,"st":"idle","sub":0,"g5":92,"gw":84,"c5":100,"cw":95}`
+     * Ultra-slim `< 240B` QUOTA JSON payload for Xiaomi Smart Band 9 Pro Single-Page Quota Edition:
+     * `{"type":"QUOTA","ok":1,"devs":3,"st":"subagents","sub":2,"g5":37,"gw":56,"c5":100,"cw":33,"bat":86,"top":"[性能本] 裸眼3D显示器项目"}`
      */
     fun fetchBandQuotaFast(): JSONObject {
         val snap = fetchBandCompactSnapshotFast(includeArchived = false)
         return buildBandQuotaJsonFromSnapshot(snap)
     }
 
-    fun buildBandQuotaJsonFromSnapshot(snap: JSONObject): JSONObject {
-        val hubOk = snap.optBoolean("hubConnected", false)
-        val devicesArr = snap.optJSONArray("devices")
-        var onlineDevs = snap.optInt("onlineDevicesCount", -1)
-        if (onlineDevs < 0) {
-            onlineDevs = 0
-            if (devicesArr != null) {
-                for (i in 0 until devicesArr.length()) {
-                    if (devicesArr.optJSONObject(i)?.optBoolean("online", true) != false) {
-                        onlineDevs++
-                    }
-                }
-            }
-        }
-        val sub = snap.optInt("subagents", 0).coerceAtLeast(0)
-        val rawSt = snap.optString("petState", "idle").ifBlank { "idle" }
-        val st = if (sub > 0 && rawSt != "waiting_input" && rawSt != "error") "subagents" else rawSt
-
-        var g5 = 100
-        var gw = 100
-        var c5 = 100
-        var cw = 100
-        var gptPct = -1
-
-        val quotasArr = snap.optJSONArray("quotas")
-        if (quotasArr != null) {
-            for (i in 0 until quotasArr.length()) {
-                val q = quotasArr.optJSONObject(i) ?: continue
-                val nm = q.optString("name").lowercase()
-                when {
-                    nm.contains("gemini") -> {
-                        g5 = q.optInt("h5", 100).coerceIn(0, 100)
-                        gw = q.optInt("w", 100).coerceIn(0, 100)
-                    }
-                    nm.contains("claude") -> {
-                        c5 = q.optInt("h5", 100).coerceIn(0, 100)
-                        cw = q.optInt("w", 100).coerceIn(0, 100)
-                    }
-                    nm.contains("gpt") || nm.contains("openai") -> {
-                        gptPct = q.optInt("h5", q.optInt("w", 100)).coerceIn(0, 100)
-                    }
-                }
-            }
-        }
-
-        val out = JSONObject()
-            .put("type", "QUOTA")
-            .put("ok", if (hubOk) 1 else 0)
-            .put("devs", onlineDevs)
-            .put("st", st)
-            .put("sub", sub)
-            .put("g5", g5)
-            .put("gw", gw)
-            .put("c5", c5)
-            .put("cw", cw)
-        if (gptPct >= 0) {
-            out.put("gpt", gptPct)
-        }
-        return out
-    }
+    fun buildBandQuotaJsonFromSnapshot(snap: JSONObject): JSONObject =
+        Companion.buildBandQuotaJson(snap)
 
     /**
      * Builds the exact compact SNAPSHOT JSON payload for Xiaomi Smart Band 9 Pro `@system.interconnect`.
@@ -1019,6 +961,114 @@ class HubApiClient(private val prefs: HoloPrefsStore) {
             Regex("""\[KEMI_ROLE_CARD_START\][\s\S]*?\[KEMI_ROLE_CARD_END\]\s*""")
         private val ROLE_CARD_UNCLOSED_RE =
             Regex("""\[KEMI_ROLE_CARD_START\][\s\S]*$""")
+
+        private fun bandSessionPriority(rawSt: String?, sub: Int): Int {
+            val s = rawSt?.trim()?.lowercase().orEmpty()
+            return when {
+                s == "error" -> 70
+                s == "waiting_input" || s == "waiting" -> 60
+                s == "subagents" || s == "multi_agent" || sub > 0 -> 50
+                s == "working" || s == "coding" || s == "executing" || s == "running" || s == "output" -> 40
+                s == "thinking" -> 30
+                s == "celebrate" || s == "done" -> 20
+                else -> 10
+            }
+        }
+
+        fun buildBandQuotaJson(snap: JSONObject): JSONObject {
+            val hubOk = snap.optBoolean("hubConnected", false)
+            val devicesArr = snap.optJSONArray("devices")
+            var onlineDevs = snap.optInt("onlineDevicesCount", -1)
+            if (onlineDevs < 0) {
+                onlineDevs = 0
+                if (devicesArr != null) {
+                    for (i in 0 until devicesArr.length()) {
+                        if (devicesArr.optJSONObject(i)?.optBoolean("online", true) != false) {
+                            onlineDevs++
+                        }
+                    }
+                }
+            }
+            var sub = snap.optInt("subagents", 0).coerceAtLeast(0)
+            val rawSt = snap.optString("petState", "idle").ifBlank { "idle" }.lowercase()
+            var st = if (sub > 0 && rawSt != "waiting_input" && rawSt != "error") "subagents" else rawSt
+
+            val activeArr = snap.optJSONArray("active")
+            var bestSess: JSONObject? = null
+            var bestPrio = 10
+            if (activeArr != null) {
+                for (i in 0 until activeArr.length()) {
+                    val item = activeArr.optJSONObject(i) ?: continue
+                    val itemSub = item.optInt("sub", 0).coerceAtLeast(0)
+                    val itemSt = item.optString("st", "idle").lowercase()
+                    val prio = bandSessionPriority(itemSt, itemSub)
+                    if (prio > bestPrio || (bestSess == null && st != "idle")) {
+                        bestPrio = prio
+                        bestSess = item
+                    }
+                }
+            }
+
+            if (bestSess != null && bestPrio > 10 && st == "idle") {
+                val bSub = bestSess.optInt("sub", 0).coerceAtLeast(0)
+                val bSt = bestSess.optString("st", "idle").lowercase()
+                if (bSub > sub) sub = bSub
+                st = if (sub > 0 && bSt != "waiting_input" && bSt != "error") "subagents" else bSt
+            }
+
+            val topSummary = if (st != "idle" && bestSess != null) {
+                val rawDev = sanitizeForVelaFont(bestSess.optString("dev")).ifBlank { "主机" }.take(6)
+                val rawTitle = sanitizeForVelaFont(bestSess.optString("title")).ifBlank { "运行中任务" }
+                sanitizeForVelaFont("[$rawDev] $rawTitle").take(18).trim()
+            } else {
+                ""
+            }
+
+            var g5 = 100
+            var gw = 100
+            var c5 = 100
+            var cw = 100
+            var gptPct = -1
+
+            val quotasArr = snap.optJSONArray("quotas")
+            if (quotasArr != null) {
+                for (i in 0 until quotasArr.length()) {
+                    val q = quotasArr.optJSONObject(i) ?: continue
+                    val nm = q.optString("name").lowercase()
+                    when {
+                        nm.contains("gemini") -> {
+                            g5 = q.optInt("h5", 100).coerceIn(0, 100)
+                            gw = q.optInt("w", 100).coerceIn(0, 100)
+                        }
+                        nm.contains("claude") -> {
+                            c5 = q.optInt("h5", 100).coerceIn(0, 100)
+                            cw = q.optInt("w", 100).coerceIn(0, 100)
+                        }
+                        nm.contains("gpt") || nm.contains("openai") -> {
+                            gptPct = q.optInt("h5", q.optInt("w", 100)).coerceIn(0, 100)
+                        }
+                    }
+                }
+            }
+
+            val out = JSONObject()
+                .put("type", "QUOTA")
+                .put("ok", if (hubOk) 1 else 0)
+                .put("devs", onlineDevs)
+                .put("st", st)
+                .put("sub", sub)
+                .put("g5", g5)
+                .put("gw", gw)
+                .put("c5", c5)
+                .put("cw", cw)
+            if (topSummary.isNotBlank()) {
+                out.put("top", topSummary)
+            }
+            if (gptPct >= 0) {
+                out.put("gpt", gptPct)
+            }
+            return out
+        }
 
         fun stripRoleCardPrefix(raw: String?): String {
             if (raw.isNullOrBlank()) return ""

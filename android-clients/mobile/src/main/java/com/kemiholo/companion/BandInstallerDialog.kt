@@ -53,7 +53,7 @@ class BandInstallerDialog(
             titleLabel = "手环极简额度版 (Band 9 Pro 推荐)",
             assetPath = XiaomiBandDirectClient.BUNDLED_RPK_ASSET_PATH,
             exportFileName = "KemiHolo-Band9Pro-1.0.0.rpk",
-            subtitle = "单页秒开零卡顿 · 大字显示 Gemini/Claude 5h与周额度 · 一键语音发至手机端查看 · 零豆腐块乱码"
+            subtitle = "单页一屏完整呈现 · 醒目会话运行状态 + Gemini/Claude 5h与周额度 · 纯净长续航无语音 · 零豆腐块乱码"
         ),
         BundledRpkOption(
             editionId = XiaomiAuthKeyFetcher.RPK_EDITION_WATCH_FULL,

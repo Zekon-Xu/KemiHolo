@@ -1,33 +1,75 @@
 <template>
   <div class="page">
-    <!-- Row 1: Big HH:MM Clock + Battery + Keep-Screen-On Pill -->
-    <div class="top-row">
-      <text class="clock-hm" @click="onRefresh">{{clockHm}}</text>
-      <text class="bat-txt">{{batteryText}}</text>
-      <text class="aod-pill {{keepScreenOn ? 'aod-on' : 'aod-off'}}" @click="toggleKeepScreenOn">{{keepScreenOn ? '[常亮:开]' : '[常亮:关]'}}</text>
+    <!-- Zone 1: Top Clock + Date/Battery + Keep-Screen-On Pill -->
+    <div class="top-bar">
+      <div class="top-left" @click="onRefresh">
+        <text class="clock-hm">{{clockHm}}</text>
+        <text class="date-bat">{{dateBatText}}</text>
+      </div>
+      <div class="aod-btn {{keepScreenOn ? 'aod-on' : 'aod-off'}}" @click="toggleKeepScreenOn">
+        <text class="aod-txt {{keepScreenOn ? 'txt-aod-on' : 'txt-aod-off'}}">{{keepScreenOn ? '常亮:开' : '常亮:关'}}</text>
+      </div>
     </div>
 
-    <!-- Row 2: Compact 1-Line Plain Status Pill -->
-    <text class="status-pill {{statusClass}}" @click="onRefresh">{{statusLine}}</text>
-
-    <!-- Row 3: Main Centerpiece - Large Remaining Quotas Card -->
-    <div class="quota-card">
-      <text class="q-brand txt-cyan">Gemini</text>
-      <text class="q-sync">{{syncText}}</text>
-      <text class="q-nums">5小时: {{g5}}%   周额度: {{gw}}%</text>
-      <progress type="horizontal" percent="{{g5}}" class="q-bar {{g5Cls}}"></progress>
-      <progress type="horizontal" percent="{{gw}}" class="q-bar {{gwCls}}"></progress>
-
-      <text class="q-brand-c txt-violet">{{claudeTitle}}</text>
-      <text class="q-nums">5小时: {{c5}}%   周额度: {{cw}}%</text>
-      <progress type="horizontal" percent="{{c5}}" class="q-bar {{c5Cls}}"></progress>
-      <progress type="horizontal" percent="{{cw}}" class="q-bar {{cwCls}}"></progress>
+    <!-- Zone 2: Prominent Session Running Status Card -->
+    <div class="status-card {{statusCardCls}}" @click="onRefresh">
+      <div class="st-row-a">
+        <text class="st-title {{statusTxtCls}}">{{statusTitle}}</text>
+        <div class="st-badge">
+          <text class="st-badge-txt">{{onlineBadge}}</text>
+        </div>
+      </div>
+      <div class="st-row-b">
+        <text class="st-sub">{{statusSub}}</text>
+      </div>
     </div>
 
-    <!-- Row 4: Bottom 2 Clean Text Buttons (Zero Page Switching) -->
-    <div class="btn-row">
-      <text class="action-btn btn-refresh" @click="onRefresh">[刷新额度]</text>
-      <text class="action-btn {{voiceListening ? 'btn-voice-on' : 'btn-voice'}}" @click="onToggleVoice">{{voiceListening ? '[说完了 发送]' : '[语音发至手机]'}}</text>
+    <!-- Zone 3: Remaining Quotas Card (Pure Column/Row Divs, Zero Flex-Wrap) -->
+    <div class="quota-card" @click="onRefresh">
+      <!-- Gemini 5h & Weekly -->
+      <div class="q-block">
+        <div class="q-head">
+          <text class="q-brand txt-cyan">Gemini</text>
+          <text class="q-nums">5h: {{g5}}%  周: {{gw}}%</text>
+        </div>
+        <div class="q-bars">
+          <div class="bar-track">
+            <div class="bar-fill {{g5Cls}}" style="width: {{g5Px}}px;"></div>
+          </div>
+          <div class="bar-track">
+            <div class="bar-fill {{gwCls}}" style="width: {{gwPx}}px;"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="q-divider"></div>
+
+      <!-- Claude 5h & Weekly -->
+      <div class="q-block q-block-c">
+        <div class="q-head">
+          <text class="q-brand txt-violet">Claude</text>
+          <text class="q-nums">5h: {{c5}}%  周: {{cw}}%</text>
+        </div>
+        <div class="q-bars">
+          <div class="bar-track">
+            <div class="bar-fill {{c5Cls}}" style="width: {{c5Px}}px;"></div>
+          </div>
+          <div class="bar-track">
+            <div class="bar-fill {{cwCls}}" style="width: {{cwPx}}px;"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Footer Caption + Sync Time -->
+      <div class="q-foot">
+        <text class="q-foot-hint">{{footHintText}}</text>
+        <text class="q-foot-sync">{{syncText}}</text>
+      </div>
+    </div>
+
+    <!-- Zone 4: Single Clean Centered Refresh Button (Zero Voice Button) -->
+    <div class="btn-refresh" @click="onRefresh">
+      <text class="btn-refresh-txt">刷新状态与额度</text>
     </div>
   </div>
 </template>
@@ -38,83 +80,169 @@ import battery from '@system.battery'
 import { getBridge } from '../../common/bridge'
 
 const KEEP_ON_KEY = 'kemiholo_band_keep_on_v2'
+const BAR_MAX_PX = 132
+const WEEK_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
 
 function pad2(n) {
   return n < 10 ? `0${n}` : `${n}`
 }
 
-function barColorClass(pct, normalCls) {
-  if (pct <= 15) return 'bar-rose'
-  if (pct <= 35) return 'bar-amber'
+function calcBarPx(pct) {
+  const n = Number(pct)
+  if (isNaN(n) || n <= 0) return 0
+  if (n >= 100) return BAR_MAX_PX
+  return Math.max(8, Math.round((n / 100) * BAR_MAX_PX))
+}
+
+function barFillClass(pct, normalCls) {
+  if (pct <= 15) return 'fill-rose'
+  if (pct <= 35) return 'fill-amber'
   return normalCls
 }
 
-function resolveStatusInfo(st) {
-  if (st.voiceNotice) {
-    const tone = st.voiceTone || 'cyan'
-    return { text: st.voiceNotice, cls: `st-${tone}` }
+function buildDateBatLabel(now, batPct, charging) {
+  const mm = pad2(now.getMonth() + 1)
+  const dd = pad2(now.getDate())
+  const wk = WEEK_NAMES[now.getDay()] || ''
+  if (batPct >= 1 && batPct <= 100) {
+    return charging ? `充电 ${batPct}%` : `${mm}/${dd} ${batPct}%`
   }
-  if (!st.bleConnected && !st.syncHm) {
-    return { text: '未连手机 点刷新', cls: 'st-muted' }
+  return `${mm}/${dd} ${wk}`
+}
+
+function resolveSessionCard(st) {
+  const hasLink = !!(st.bleConnected || st.lastOkAt > 0)
+  if (!hasLink && !st.syncHm) {
+    return {
+      title: '待连手机',
+      badge: '待连接',
+      sub: '打开小米运动健康即可同步',
+      cardCls: 'sc-muted',
+      txtCls: 'txt-muted'
+    }
   }
-  if (!st.bleConnected && st.syncHm) {
-    return { text: '离线缓存 | 点刷新同步', cls: 'st-muted' }
+  if (!hasLink && st.syncHm) {
+    return {
+      title: '离线缓存',
+      badge: '离线',
+      sub: st.top || '轻触下方按钮同步最新状态',
+      cardCls: 'sc-muted',
+      txtCls: 'txt-muted'
+    }
   }
   if (!st.ok) {
-    return { text: '已连手机 | 中枢未配置', cls: 'st-amber' }
+    return {
+      title: '中枢未连',
+      badge: '已连手机',
+      sub: '请在手机端 KemiHolo 检查中枢',
+      cardCls: 'sc-amber',
+      txtCls: 'txt-amber'
+    }
   }
 
-  const devTail = st.devs > 0 ? `${st.devs}端在线` : '已连手机'
+  const badge = st.devs > 0 ? `${st.devs}端在线` : '已连手机'
   const raw = String(st.st || 'idle').toLowerCase()
   const sub = Number(st.sub) || 0
 
   if (raw === 'error') {
-    return { text: '状态: 会话异常 | 请看手机', cls: 'st-rose' }
+    return {
+      title: '会话异常!',
+      badge,
+      sub: st.top || '执行遇到报错 | 请在手机或电脑查看',
+      cardCls: 'sc-rose',
+      txtCls: 'txt-rose'
+    }
   }
   if (raw === 'waiting_input' || raw === 'waiting') {
-    return { text: '状态: 等待确认 | 请看手机', cls: 'st-amber' }
+    return {
+      title: '等待确认!',
+      badge,
+      sub: st.top || '任务等待批准或输入 | 请看手机',
+      cardCls: 'sc-amber',
+      txtCls: 'txt-amber'
+    }
   }
   if (raw === 'subagents' || raw === 'multi_agent' || sub > 0) {
     const n = sub > 0 ? sub : 1
-    return { text: `状态: 多代理 x${n} | ${devTail}`, cls: 'st-magenta' }
+    return {
+      title: `多代理 x${n}`,
+      badge,
+      sub: st.top || `${n} 个子智能体并发协作运行中`,
+      cardCls: 'sc-magenta',
+      txtCls: 'txt-magenta'
+    }
   }
   if (raw === 'thinking') {
-    return { text: `状态: 思考中 | ${devTail}`, cls: 'st-violet' }
+    return {
+      title: '思考推理中',
+      badge,
+      sub: st.top || '正在深度推理与规划执行方案',
+      cardCls: 'sc-violet',
+      txtCls: 'txt-violet-bright'
+    }
   }
   if (raw === 'working' || raw === 'coding' || raw === 'executing' || raw === 'running' || raw === 'output') {
-    return { text: `状态: 运行中 | ${devTail}`, cls: 'st-cyan' }
+    return {
+      title: '代码执行中',
+      badge,
+      sub: st.top || '正在生成代码与调用开发工具',
+      cardCls: 'sc-cyan',
+      txtCls: 'txt-cyan-bright'
+    }
   }
   if (raw === 'celebrate' || raw === 'done') {
-    return { text: `状态: 任务完成 | ${devTail}`, cls: 'st-emerald' }
+    return {
+      title: '任务完成',
+      badge,
+      sub: st.top || '本轮任务目标已顺利完成',
+      cardCls: 'sc-emerald',
+      txtCls: 'txt-emerald'
+    }
   }
-  return { text: `状态: 空闲待机 | ${devTail}`, cls: 'st-cyan' }
+  return {
+    title: '空闲待机',
+    badge,
+    sub: '当前无运行任务 | 全端待命',
+    cardCls: 'sc-cyan',
+    txtCls: 'txt-cyan-bright'
+  }
 }
 
 export default {
   private: {
     clockHm: '00:00',
-    batteryText: '电量 --%',
+    dateBatText: '01/01 周一',
+    localBatPct: -1,
+    localCharging: false,
+    remoteBatPct: -1,
+    remoteCharging: false,
     keepScreenOn: false,
-    statusLine: '未连手机 点刷新',
-    statusClass: 'st-muted',
-    syncText: '同步: 待刷新',
-    claudeTitle: 'Claude',
+    statusTitle: '待连手机',
+    onlineBadge: '待连接',
+    statusSub: '打开小米运动健康即可同步',
+    statusCardCls: 'sc-muted',
+    statusTxtCls: 'txt-muted',
+    footHintText: '左条:5小时  右条:周额度',
+    syncText: '待同步',
     g5: 100,
     gw: 100,
-    g5Cls: 'bar-cyan',
-    gwCls: 'bar-cyan',
+    g5Px: BAR_MAX_PX,
+    gwPx: BAR_MAX_PX,
+    g5Cls: 'fill-cyan',
+    gwCls: 'fill-cyan',
     c5: 100,
     cw: 100,
-    c5Cls: 'bar-violet',
-    cwCls: 'bar-violet',
-    voiceListening: false,
+    c5Px: BAR_MAX_PX,
+    cwPx: BAR_MAX_PX,
+    c5Cls: 'fill-violet',
+    cwCls: 'fill-violet',
     clockTimer: null,
     batTick: 0,
     unsub: null
   },
 
   onInit() {
-    this.updateClockIfChanged()
+    this.updateClockAndDate()
     this.refreshBattery()
     this.restoreKeepOnPref()
 
@@ -126,7 +254,7 @@ export default {
   },
 
   onShow() {
-    this.updateClockIfChanged()
+    this.updateClockAndDate()
     this.refreshBattery()
     this.startClockLoop()
 
@@ -151,8 +279,8 @@ export default {
   startClockLoop() {
     this.stopClockLoop()
     this.clockTimer = setInterval(() => {
-      this.updateClockIfChanged()
-      this.batTick = (this.batTick + 1) % 4
+      this.updateClockAndDate()
+      this.batTick = (this.batTick + 1) % 8
       if (this.batTick === 0) {
         this.refreshBattery()
       }
@@ -166,11 +294,17 @@ export default {
     }
   },
 
-  updateClockIfChanged() {
+  updateClockAndDate() {
     const now = new Date()
     const nextHm = `${pad2(now.getHours())}:${pad2(now.getMinutes())}`
     if (nextHm !== this.clockHm) {
       this.clockHm = nextHm
+    }
+    const effBat = this.localBatPct >= 1 ? this.localBatPct : this.remoteBatPct
+    const effChg = this.localBatPct >= 1 ? this.localCharging : this.remoteCharging
+    const nextLabel = buildDateBatLabel(now, effBat, effChg)
+    if (nextLabel !== this.dateBatText) {
+      this.dateBatText = nextLabel
     }
   },
 
@@ -180,14 +314,21 @@ export default {
         const self = this
         battery.getStatus({
           success(data) {
-            if (data && data.level !== undefined) {
-              const raw = Number(data.level)
-              if (!isNaN(raw)) {
-                const pct = raw <= 1 ? Math.round(raw * 100) : Math.round(raw)
-                const prefix = data.charging ? '充电 ' : '电量 '
-                const nextBat = `${prefix}${pct}%`
-                if (nextBat !== self.batteryText) {
-                  self.batteryText = nextBat
+            if (!data) return
+            const rawVal =
+              data.level !== undefined
+                ? data.level
+                : data.battery !== undefined
+                  ? data.battery
+                  : data.percent
+            if (rawVal !== undefined && rawVal !== null) {
+              const num = Number(rawVal)
+              if (!isNaN(num) && num > 0) {
+                const pct = num <= 1 ? Math.round(num * 100) : Math.round(num)
+                if (pct >= 1 && pct <= 100) {
+                  self.localBatPct = pct
+                  self.localCharging = !!(data.charging || data.isCharging)
+                  self.updateClockAndDate()
                 }
               }
             }
@@ -195,7 +336,7 @@ export default {
         })
       }
     } catch (e) {
-      // ignore
+      // ignore if unsupported on Band 9 Pro RTOS
     }
   },
 
@@ -235,49 +376,57 @@ export default {
   },
 
   applyBridgeState(st) {
-    const info = resolveStatusInfo(st)
-    if (info.text !== this.statusLine) this.statusLine = info.text
-    if (info.cls !== this.statusClass) this.statusClass = info.cls
+    if (st.bat >= 1 && st.bat <= 100) {
+      this.remoteBatPct = st.bat
+      this.remoteCharging = !!st.chg
+    }
+    this.updateClockAndDate()
 
-    const nextSync = st.syncHm ? `同步: ${st.syncHm}` : '同步: 待刷新'
+    const card = resolveSessionCard(st)
+    if (card.title !== this.statusTitle) this.statusTitle = card.title
+    if (card.badge !== this.onlineBadge) this.onlineBadge = card.badge
+    if (card.sub !== this.statusSub) this.statusSub = card.sub
+    if (card.cardCls !== this.statusCardCls) this.statusCardCls = card.cardCls
+    if (card.txtCls !== this.statusTxtCls) this.statusTxtCls = card.txtCls
+
+    const nextFoot = st.gpt >= 0 ? `左:5h 右:周 | GPT ${st.gpt}%` : '左条:5小时  右条:周额度'
+    if (nextFoot !== this.footHintText) this.footHintText = nextFoot
+
+    const nextSync = st.syncHm ? `同步 ${st.syncHm}` : '待同步'
     if (nextSync !== this.syncText) this.syncText = nextSync
-
-    const nextClaudeTitle = st.gpt >= 0 ? `Claude  |  GPT: ${st.gpt}%` : 'Claude'
-    if (nextClaudeTitle !== this.claudeTitle) this.claudeTitle = nextClaudeTitle
 
     if (st.g5 !== this.g5) this.g5 = st.g5
     if (st.gw !== this.gw) this.gw = st.gw
-    const nextG5Cls = barColorClass(st.g5, 'bar-cyan')
-    const nextGwCls = barColorClass(st.gw, 'bar-cyan')
+    const nextG5Px = calcBarPx(st.g5)
+    const nextGwPx = calcBarPx(st.gw)
+    if (nextG5Px !== this.g5Px) this.g5Px = nextG5Px
+    if (nextGwPx !== this.gwPx) this.gwPx = nextGwPx
+    const nextG5Cls = barFillClass(st.g5, 'fill-cyan')
+    const nextGwCls = barFillClass(st.gw, 'fill-cyan')
     if (nextG5Cls !== this.g5Cls) this.g5Cls = nextG5Cls
     if (nextGwCls !== this.gwCls) this.gwCls = nextGwCls
 
     if (st.c5 !== this.c5) this.c5 = st.c5
     if (st.cw !== this.cw) this.cw = st.cw
-    const nextC5Cls = barColorClass(st.c5, 'bar-violet')
-    const nextCwCls = barColorClass(st.cw, 'bar-violet')
+    const nextC5Px = calcBarPx(st.c5)
+    const nextCwPx = calcBarPx(st.cw)
+    if (nextC5Px !== this.c5Px) this.c5Px = nextC5Px
+    if (nextCwPx !== this.cwPx) this.cwPx = nextCwPx
+    const nextC5Cls = barFillClass(st.c5, 'fill-violet')
+    const nextCwCls = barFillClass(st.cw, 'fill-violet')
     if (nextC5Cls !== this.c5Cls) this.c5Cls = nextC5Cls
     if (nextCwCls !== this.cwCls) this.cwCls = nextCwCls
-
-    const nextListen = !!st.voiceListening
-    if (nextListen !== this.voiceListening) this.voiceListening = nextListen
   },
 
   onRefresh() {
     const bridge = getBridge(this)
     bridge.hapticTap('short')
-    this.updateClockIfChanged()
+    this.updateClockAndDate()
     this.refreshBattery()
     const ok = bridge.requestQuota(false)
     if (ok) {
-      bridge.toast('正在刷新额度...')
+      bridge.toast('正在刷新状态与额度...')
     }
-  },
-
-  onToggleVoice() {
-    const bridge = getBridge(this)
-    bridge.hapticTap('short')
-    bridge.togglePhoneVoice()
   }
 }
 </script>
@@ -287,239 +436,336 @@ export default {
   width: 336px;
   height: 480px;
   background-color: #000000;
-  padding-top: 12px;
-  padding-bottom: 14px;
-  padding-left: 12px;
-  padding-right: 12px;
   flex-direction: column;
-  justify-content: space-between;
+  align-items: center;
 }
 
-.top-row {
-  width: 312px;
-  height: 46px;
+.top-bar {
+  width: 304px;
+  height: 44px;
+  margin-top: 22px;
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
 }
 
+.top-left {
+  width: 204px;
+  height: 44px;
+  flex-direction: row;
+  align-items: center;
+}
+
 .clock-hm {
-  font-size: 36px;
+  font-size: 30px;
   font-weight: bold;
   color: #f8fafc;
   lines: 1;
 }
 
-.bat-txt {
-  font-size: 16px;
+.date-bat {
+  margin-left: 8px;
+  font-size: 15px;
   font-weight: bold;
   color: #94a3b8;
   lines: 1;
 }
 
-.aod-pill {
-  width: 96px;
+.aod-btn {
+  width: 88px;
   height: 34px;
   border-radius: 17px;
-  font-size: 16px;
-  font-weight: bold;
-  text-align: center;
-  line-height: 32px;
   border-width: 1px;
   border-style: solid;
-  lines: 1;
+  justify-content: center;
+  align-items: center;
 }
 
 .aod-on {
   background-color: #082f49;
   border-color: #38bdf8;
-  color: #7dd3fc;
 }
 
 .aod-off {
   background-color: #0c1322;
   border-color: #1e293b;
+}
+
+.aod-txt {
+  font-size: 15px;
+  font-weight: bold;
+  lines: 1;
+}
+
+.txt-aod-on {
+  color: #7dd3fc;
+}
+
+.txt-aod-off {
   color: #94a3b8;
 }
 
-.status-pill {
-  width: 312px;
-  height: 42px;
-  border-radius: 14px;
-  font-size: 18px;
+.status-card {
+  width: 304px;
+  height: 86px;
+  margin-top: 10px;
+  border-radius: 20px;
+  border-width: 2px;
+  border-style: solid;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+
+.sc-cyan {
+  background-color: #07192b;
+  border-color: #0ea5e9;
+}
+
+.sc-violet {
+  background-color: #170d2e;
+  border-color: #a855f7;
+}
+
+.sc-magenta {
+  background-color: #220b2c;
+  border-color: #e879f9;
+}
+
+.sc-amber {
+  background-color: #271705;
+  border-color: #f59e0b;
+}
+
+.sc-rose {
+  background-color: #2a0a14;
+  border-color: #f43f5e;
+}
+
+.sc-emerald {
+  background-color: #062417;
+  border-color: #22c55e;
+}
+
+.sc-muted {
+  background-color: #0c1322;
+  border-color: #1e293b;
+}
+
+.st-row-a {
+  width: 276px;
+  height: 32px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.st-title {
+  font-size: 22px;
   font-weight: bold;
-  text-align: center;
-  line-height: 38px;
+  lines: 1;
+}
+
+.st-badge {
+  height: 24px;
   padding-left: 8px;
   padding-right: 8px;
-  border-width: 1px;
-  border-style: solid;
+  border-radius: 12px;
+  background-color: #0f172a;
+  justify-content: center;
+  align-items: center;
+}
+
+.st-badge-txt {
+  font-size: 14px;
+  font-weight: bold;
+  color: #cbd5e1;
+  lines: 1;
+}
+
+.st-row-b {
+  width: 276px;
+  height: 22px;
+  margin-top: 6px;
+  flex-direction: row;
+  align-items: center;
+}
+
+.st-sub {
+  width: 276px;
+  font-size: 15px;
+  color: #cbd5e1;
   lines: 1;
   text-overflow: ellipsis;
 }
 
-.st-cyan {
-  background-color: #07192b;
-  border-color: #0ea5e9;
-  color: #7dd3fc;
-}
-
-.st-violet {
-  background-color: #170d2e;
-  border-color: #a855f7;
-  color: #d8b4fe;
-}
-
-.st-magenta {
-  background-color: #220b2c;
-  border-color: #e879f9;
-  color: #f0abfc;
-}
-
-.st-amber {
-  background-color: #271705;
-  border-color: #f59e0b;
-  color: #fcd34d;
-}
-
-.st-rose {
-  background-color: #2a0a14;
-  border-color: #f43f5e;
-  color: #fda4af;
-}
-
-.st-emerald {
-  background-color: #062417;
-  border-color: #22c55e;
-  color: #86efac;
-}
-
-.st-muted {
-  background-color: #0c1322;
-  border-color: #1e293b;
-  color: #94a3b8;
-}
-
 .quota-card {
-  width: 312px;
-  height: 268px;
+  width: 304px;
+  height: 214px;
+  margin-top: 10px;
   background-color: #0b1220;
   border-width: 2px;
   border-style: solid;
   border-color: #1e293b;
-  border-radius: 22px;
-  padding-top: 14px;
-  padding-bottom: 16px;
-  padding-left: 14px;
-  padding-right: 14px;
+  border-radius: 20px;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+
+.q-block {
+  width: 276px;
+  height: 62px;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.q-block-c {
+  margin-top: 10px;
+}
+
+.q-divider {
+  width: 276px;
+  height: 1px;
+  margin-top: 10px;
+  background-color: #1e293b;
+}
+
+.q-head {
+  width: 276px;
+  height: 28px;
   flex-direction: row;
-  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
 }
 
 .q-brand {
-  width: 120px;
-  font-size: 21px;
+  font-size: 20px;
   font-weight: bold;
-  lines: 1;
-}
-
-.q-sync {
-  width: 156px;
-  font-size: 16px;
-  color: #94a3b8;
-  text-align: right;
-  lines: 1;
-}
-
-.q-brand-c {
-  width: 280px;
-  font-size: 21px;
-  font-weight: bold;
-  margin-top: 14px;
   lines: 1;
 }
 
 .q-nums {
-  width: 280px;
-  font-size: 23px;
+  font-size: 18px;
   font-weight: bold;
   color: #f8fafc;
-  margin-top: 5px;
-  margin-bottom: 7px;
   lines: 1;
 }
 
-.q-bar {
-  width: 135px;
-  height: 12px;
-  stroke-width: 12px;
-  layer-color: #1e293b;
-}
-
-.bar-cyan {
-  color: #38bdf8;
-}
-
-.bar-violet {
-  color: #a78bfa;
-}
-
-.bar-amber {
-  color: #fbbf24;
-}
-
-.bar-rose {
-  color: #fb7185;
-}
-
-.btn-row {
-  width: 312px;
-  height: 62px;
+.q-bars {
+  width: 276px;
+  height: 14px;
+  margin-top: 8px;
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
 }
 
-.action-btn {
-  height: 60px;
-  border-radius: 18px;
-  font-size: 19px;
+.bar-track {
+  width: 132px;
+  height: 12px;
+  background-color: #1e293b;
+  border-radius: 6px;
+  flex-direction: row;
+  align-items: center;
+}
+
+.bar-fill {
+  height: 12px;
+  border-radius: 6px;
+}
+
+.fill-cyan {
+  background-color: #38bdf8;
+}
+
+.fill-violet {
+  background-color: #a78bfa;
+}
+
+.fill-amber {
+  background-color: #fbbf24;
+}
+
+.fill-rose {
+  background-color: #fb7185;
+}
+
+.q-foot {
+  width: 276px;
+  height: 20px;
+  margin-top: 12px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.q-foot-hint {
+  font-size: 13px;
+  color: #64748b;
+  lines: 1;
+}
+
+.q-foot-sync {
+  font-size: 13px;
   font-weight: bold;
-  text-align: center;
-  line-height: 56px;
-  border-width: 2px;
-  border-style: solid;
+  color: #94a3b8;
   lines: 1;
 }
 
 .btn-refresh {
-  width: 140px;
+  width: 304px;
+  height: 50px;
+  margin-top: 12px;
+  border-radius: 18px;
   background-color: #0c192c;
+  border-width: 2px;
+  border-style: solid;
   border-color: #38bdf8;
+  justify-content: center;
+  align-items: center;
+}
+
+.btn-refresh-txt {
+  font-size: 19px;
+  font-weight: bold;
   color: #e0f2fe;
-}
-
-.btn-voice {
-  width: 162px;
-  background-color: #1a1038;
-  border-color: #a855f7;
-  color: #f3e8ff;
-}
-
-.btn-voice-on {
-  width: 162px;
-  background-color: #064e3b;
-  border-color: #34d399;
-  color: #ecfdf5;
+  lines: 1;
 }
 
 .txt-cyan {
   color: #38bdf8;
 }
 
+.txt-cyan-bright {
+  color: #7dd3fc;
+}
+
 .txt-violet {
   color: #c084fc;
+}
+
+.txt-violet-bright {
+  color: #d8b4fe;
+}
+
+.txt-magenta {
+  color: #f0abfc;
+}
+
+.txt-amber {
+  color: #fcd34d;
+}
+
+.txt-rose {
+  color: #fda4af;
+}
+
+.txt-emerald {
+  color: #86efac;
+}
+
+.txt-muted {
+  color: #94a3b8;
 }
 </style>

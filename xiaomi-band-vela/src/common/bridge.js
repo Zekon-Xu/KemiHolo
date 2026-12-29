@@ -4,7 +4,7 @@ import storage from '@system.storage'
 import prompt from '@system.prompt'
 import brightness from '@system.brightness'
 
-const STORAGE_QUOTA_KEY = 'kemiholo_quota_lite_v2'
+const STORAGE_QUOTA_KEY = 'kemiholo_quota_lite_v3'
 
 function pad2(n) {
   return n < 10 ? `0${n}` : `${n}`
@@ -52,19 +52,20 @@ export function sanitizeVelaText(raw) {
 function createLiteBridge() {
   const state = {
     bleConnected: false,
+    lastOkAt: 0,
     ok: false,
     devs: 0,
     st: 'idle',
     sub: 0,
+    top: '',
     g5: 100,
     gw: 100,
     c5: 100,
     cw: 100,
     gpt: -1,
-    syncHm: '',
-    voiceListening: false,
-    voiceNotice: '',
-    voiceTone: ''
+    bat: -1,
+    chg: false,
+    syncHm: ''
   }
 
   let conn = null
@@ -73,8 +74,20 @@ function createLiteBridge() {
   const listeners = {}
   const lastHapticAt = {}
   let celebrateTimer = null
-  let voiceNoticeTimer = null
-  let voiceSafetyTimer = null
+  let pendingFailTimer = null
+
+  function clearPendingFailTimer() {
+    if (pendingFailTimer) {
+      clearTimeout(pendingFailTimer)
+      pendingFailTimer = null
+    }
+  }
+
+  function markLinkAlive() {
+    clearPendingFailTimer()
+    state.bleConnected = true
+    state.lastOkAt = Date.now()
+  }
 
   function notify() {
     const keys = Object.keys(listeners)
@@ -128,11 +141,13 @@ function createLiteBridge() {
           devs: state.devs,
           st: state.st,
           sub: state.sub,
+          top: state.top,
           g5: state.g5,
           gw: state.gw,
           c5: state.c5,
           cw: state.cw,
           gpt: state.gpt,
+          bat: state.bat,
           syncHm: state.syncHm
         })
       })
@@ -154,11 +169,15 @@ function createLiteBridge() {
               state.devs = Number(c.devs) || 0
               state.st = String(c.st || 'idle')
               state.sub = Number(c.sub) || 0
+              state.top = sanitizeVelaText(c.top || '')
               state.g5 = clampPct(c.g5, 100)
               state.gw = clampPct(c.gw, 100)
               state.c5 = clampPct(c.c5, 100)
               state.cw = clampPct(c.cw, 100)
               state.gpt = typeof c.gpt === 'number' ? c.gpt : -1
+              if (typeof c.bat === 'number' && c.bat >= 1 && c.bat <= 100) {
+                state.bat = Math.round(c.bat)
+              }
               state.syncHm = String(c.syncHm || '')
               notify()
             }
@@ -178,50 +197,40 @@ function createLiteBridge() {
       celebrateTimer = null
       if (state.st === 'celebrate' || state.st === 'done') {
         state.st = state.sub > 0 ? 'subagents' : 'idle'
+        if (state.st === 'idle') state.top = ''
         persistCache()
         notify()
       }
     }, 5500)
   }
 
-  function setTransientVoiceNotice(text, tone, durationMs) {
-    if (voiceNoticeTimer) {
-      clearTimeout(voiceNoticeTimer)
-      voiceNoticeTimer = null
-    }
-    state.voiceNotice = text
-    state.voiceTone = tone || ''
-    notify()
-    if (durationMs > 0) {
-      voiceNoticeTimer = setTimeout(() => {
-        voiceNoticeTimer = null
-        state.voiceNotice = ''
-        state.voiceTone = ''
-        notify()
-      }, durationMs)
-    }
-  }
-
-  function clearVoiceSafetyTimer() {
-    if (voiceSafetyTimer) {
-      clearTimeout(voiceSafetyTimer)
-      voiceSafetyTimer = null
-    }
-  }
-
   function applyQuota(msg) {
-    state.bleConnected = true
+    markLinkAlive()
     state.ok = msg.ok === undefined ? true : (Number(msg.ok) === 1 || msg.ok === true)
     state.devs = Math.max(0, Number(msg.devs) || 0)
     state.sub = Math.max(0, Number(msg.sub) || 0)
     const rawSt = String(msg.st || 'idle').toLowerCase()
     state.st = state.sub > 0 && rawSt !== 'waiting_input' && rawSt !== 'error' ? 'subagents' : rawSt
+    state.top = msg.top ? sanitizeVelaText(msg.top) : ''
     state.g5 = clampPct(msg.g5, state.g5)
     state.gw = clampPct(msg.gw, state.gw)
     state.c5 = clampPct(msg.c5, state.c5)
     state.cw = clampPct(msg.cw, state.cw)
     if (msg.gpt !== undefined && msg.gpt !== null && Number(msg.gpt) >= 0) {
       state.gpt = clampPct(msg.gpt, -1)
+    } else {
+      state.gpt = -1
+    }
+    if (msg.bat !== undefined && msg.bat !== null) {
+      const b = Number(msg.bat)
+      if (!isNaN(b) && b >= 1 && b <= 100) {
+        state.bat = Math.round(b)
+      }
+    }
+    if (msg.chg !== undefined && msg.chg !== null) {
+      state.chg = Number(msg.chg) === 1 || msg.chg === true
+    } else {
+      state.chg = false
     }
     state.syncHm = nowHm()
     if (state.st === 'celebrate' || state.st === 'done') {
@@ -252,49 +261,39 @@ function createLiteBridge() {
         }
       }
     }
+    let top = ''
+    if (Array.isArray(msg.active) && msg.active.length > 0) {
+      const first = msg.active[0] || {}
+      if (first.title) {
+        const dv = sanitizeVelaText(first.dev || '主机')
+        top = `[${dv}] ${sanitizeVelaText(first.title)}`.slice(0, 18)
+      }
+    }
     applyQuota({
       ok: msg.hubConnected !== false ? 1 : 0,
       devs: typeof msg.onlineDevicesCount === 'number' ? msg.onlineDevicesCount : (Array.isArray(msg.devices) ? msg.devices.length : 0),
       st: msg.petState || 'idle',
       sub: Number(msg.subagents) || 0,
+      top,
       g5,
       gw,
       c5,
       cw,
-      gpt
+      gpt,
+      bat: msg.bat,
+      chg: msg.chg
     })
   }
 
-  function applyVoiceReply(msg) {
-    state.bleConnected = true
-    const st = String(msg.st || '').toLowerCase()
-    if (st === 'listening') {
-      state.voiceListening = true
-      setTransientVoiceNotice('手机收音中...', 'cyan', 0)
-      return
-    }
-    clearVoiceSafetyTimer()
-    state.voiceListening = false
-    if (st === 'sent') {
-      hapticTap('short')
-      setTransientVoiceNotice('已发至手机端查看', 'emerald', 4000)
-    } else if (st === 'unlock') {
-      hapticTap('short')
-      setTransientVoiceNotice('请解锁手机屏幕说话', 'amber', 5000)
-    } else if (st === 'perm') {
-      hapticTap('short')
-      setTransientVoiceNotice('请在手机授权麦克风', 'amber', 5000)
-    } else {
-      setTransientVoiceNotice('手机未听清 请重试', 'rose', 4000)
-    }
-  }
-
   function applyHapticAlert(msg) {
-    state.bleConnected = true
+    markLinkAlive()
     const ev = String(msg.event || 'celebrate').toLowerCase()
     const now = Date.now()
     if (ev === 'celebrate' || ev === 'error' || ev === 'waiting_input') {
       state.st = ev
+      if (msg.title) {
+        state.top = sanitizeVelaText(msg.title).slice(0, 18)
+      }
       if (ev === 'celebrate') {
         scheduleCelebrateReset()
       }
@@ -330,22 +329,12 @@ function createLiteBridge() {
     const tp = String(msg.type || '').toUpperCase()
     if (tp === 'QUOTA') {
       applyQuota(msg)
-    } else if (tp === 'V') {
-      applyVoiceReply(msg)
     } else if (tp === 'HAPTIC_ALERT') {
       applyHapticAlert(msg)
     } else if (tp === 'SNAPSHOT') {
       applyLegacySnapshot(msg)
-    } else if (tp === 'VOICE_STATE') {
-      if (msg.listening) {
-        applyVoiceReply({ st: 'listening' })
-      } else if (msg.final) {
-        applyVoiceReply({ st: 'sent' })
-      } else if (msg.error) {
-        applyVoiceReply({ st: String(msg.error).indexOf('权限') >= 0 ? 'unlock' : 'err' })
-      }
     } else if (tp === 'PONG') {
-      state.bleConnected = true
+      markLinkAlive()
       notify()
     }
   }
@@ -357,61 +346,74 @@ function createLiteBridge() {
       if (!options.silent) toast('请确认小米运动健康已连接')
       return false
     }
+
+    const sendAt = Date.now()
+
+    function handleFinalFail(errData, errCode) {
+      clearPendingFailTimer()
+      pendingFailTimer = setTimeout(() => {
+        pendingFailTimer = null
+        if (state.lastOkAt >= sendAt) {
+          return
+        }
+        if (state.lastOkAt === 0 && state.bleConnected) {
+          state.bleConnected = false
+          notify()
+        }
+        if (!options.silent) {
+          toast('请打开小米运动健康与KemiHolo')
+        }
+        if (typeof options.onFail === 'function') {
+          options.onFail(errData, errCode)
+        }
+      }, 1500)
+    }
+
+    function sendStringFallback() {
+      try {
+        conn.send({
+          data: JSON.stringify(payload),
+          success() {
+            const wasOff = !state.bleConnected
+            markLinkAlive()
+            if (wasOff) notify()
+            if (typeof options.onSuccess === 'function') options.onSuccess()
+          },
+          fail(errData, errCode) {
+            handleFinalFail(errData, errCode)
+          }
+        })
+      } catch (e2) {
+        handleFinalFail(e2, -1)
+      }
+    }
+
     try {
       conn.send({
-        data: JSON.stringify(payload),
+        data: payload,
         success() {
-          if (!state.bleConnected) {
-            state.bleConnected = true
-            notify()
-          }
+          const wasOff = !state.bleConnected
+          markLinkAlive()
+          if (wasOff) notify()
           if (typeof options.onSuccess === 'function') options.onSuccess()
         },
-        fail() {
-          if (!options.silent) toast('未连手机 请开小米运动健康')
-          if (typeof options.onFail === 'function') options.onFail()
+        fail(errData, errCode) {
+          if (Number(errCode) === 202 || typeof payload === 'object') {
+            sendStringFallback()
+          } else {
+            handleFinalFail(errData, errCode)
+          }
         }
       })
       return true
     } catch (e) {
-      if (!options.silent) toast('蓝牙通道未就绪')
-      return false
+      sendStringFallback()
+      return true
     }
   }
 
   function requestQuota(silent) {
     return sendRaw({ cmd: 'GET_QUOTA' }, { silent: silent !== false })
-  }
-
-  function togglePhoneVoice() {
-    if (state.voiceListening) {
-      clearVoiceSafetyTimer()
-      state.voiceListening = false
-      setTransientVoiceNotice('正在识别发送...', 'cyan', 5000)
-      return sendRaw({ cmd: 'VOICE_PTT_STOP', phoneOnly: 1 }, { silent: true })
-    }
-
-    state.voiceListening = true
-    setTransientVoiceNotice('手机收音中...', 'cyan', 0)
-    clearVoiceSafetyTimer()
-    voiceSafetyTimer = setTimeout(() => {
-      voiceSafetyTimer = null
-      if (state.voiceListening) {
-        state.voiceListening = false
-        setTransientVoiceNotice('收音超时 请重试', 'amber', 3500)
-      }
-    }, 24000)
-
-    return sendRaw(
-      { cmd: 'VOICE_PTT_START', phoneOnly: 1, autoSend: 1 },
-      {
-        onFail() {
-          clearVoiceSafetyTimer()
-          state.voiceListening = false
-          setTransientVoiceNotice('未连手机 点刷新', 'rose', 4000)
-        }
-      }
-    )
   }
 
   function init() {
@@ -423,17 +425,23 @@ function createLiteBridge() {
       conn = interconnect.instance()
       if (conn) {
         conn.onopen = () => {
-          state.bleConnected = true
+          markLinkAlive()
           notify()
           requestQuota(true)
         }
         conn.onclose = () => {
-          state.bleConnected = false
-          notify()
+          // Mi Fitness XMS closes idle transient sessions between packets;
+          // preserve active sync state once any message has succeeded.
+          if (state.lastOkAt === 0 && state.bleConnected) {
+            state.bleConnected = false
+            notify()
+          }
         }
         conn.onerror = () => {
-          state.bleConnected = false
-          notify()
+          if (state.lastOkAt === 0 && state.bleConnected) {
+            state.bleConnected = false
+            notify()
+          }
         }
         conn.onmessage = evt => {
           const payload = evt && evt.data !== undefined ? evt.data : evt
@@ -442,8 +450,8 @@ function createLiteBridge() {
         if (typeof conn.getReadyState === 'function') {
           conn.getReadyState({
             success(res) {
-              if (res && Number(res.status) === 1) {
-                state.bleConnected = true
+              if (res && (Number(res.status) === 1 || Number(res) === 1)) {
+                markLinkAlive()
                 notify()
                 requestQuota(true)
               }
@@ -471,7 +479,6 @@ function createLiteBridge() {
     init,
     subscribe,
     requestQuota,
-    togglePhoneVoice,
     hapticTap,
     toast,
     setKeepScreenOn

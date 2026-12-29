@@ -25,6 +25,7 @@ import com.xiaomi.xms.wearable.auth.Permission
 import com.xiaomi.xms.wearable.message.OnMessageReceivedListener
 import com.xiaomi.xms.wearable.node.DataItem
 import com.xiaomi.xms.wearable.node.DataQueryResult
+import com.xiaomi.xms.wearable.node.DataSubscribeResult
 import com.xiaomi.xms.wearable.node.Node
 import com.xiaomi.xms.wearable.service.OnServiceConnectionListener
 import org.json.JSONArray
@@ -37,6 +38,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -73,8 +75,19 @@ class VelaInterconnectGateway(
     private val speechHelper = NativeSpeechHelper(context.applicationContext)
     private val connectedBandNodes = ConcurrentHashMap<String, String>() // nodeId -> nodeName
     private val listenerConfirmedNodes = ConcurrentHashMap.newKeySet<String>()
+    private val nodeBatteryMap = ConcurrentHashMap<String, Int>()
+    private val nodeChargingMap = ConcurrentHashMap<String, Boolean>()
     private val lastHapticAtByEvent = ConcurrentHashMap<String, Long>()
     private val running = AtomicBoolean(false)
+
+    @Volatile
+    private var latestBandBatteryPct: Int = -1
+
+    @Volatile
+    private var latestBandCharging: Boolean = false
+
+    @Volatile
+    private var lastBatteryQueryAtMs: Long = 0L
 
     val directClient = XiaomiBandDirectClient(context.applicationContext)
 
@@ -101,7 +114,7 @@ class VelaInterconnectGateway(
         directClient.messageListener = object : XiaomiBandDirectClient.InterconnectMessageListener {
             override fun onDirectSessionReady(deviceName: String, mac: String) {
                 ioExecutor.execute {
-                    val quota = hubClient.fetchBandQuotaFast()
+                    val quota = enrichWithBandBattery(hubClient.fetchBandQuotaFast(), null)
                     directClient.sendDirectInterconnectJson(quota.toString())
                 }
             }
@@ -162,7 +175,10 @@ class VelaInterconnectGateway(
             listenerConfirmedNodes.add(nodeId)
         }
         ioExecutor.execute {
-            handleBandCommand(parsed) { replyJson ->
+            if (!nodeId.isNullOrBlank()) {
+                refreshBandBatteryIfStale(nodeId, waitIfUnknown = latestBandBatteryPct !in 1..100)
+            }
+            handleBandCommand(parsed, nodeId) { replyJson ->
                 if (!nodeId.isNullOrBlank()) {
                     sendToSingleBandNode(nodeId, replyJson.toString())
                 } else {
@@ -217,6 +233,7 @@ class VelaInterconnectGateway(
             val nodeApi = Wearable.getNodeApi(context)
             for (nodeId in connectedBandNodes.keys) {
                 nodeApi.unsubscribe(nodeId, DataItem.ITEM_CONNECTION)
+                nodeApi.unsubscribe(nodeId, DataItem.ITEM_CHARGING)
                 msgApi.removeListener(nodeId) {}
             }
         } catch (_: Throwable) {
@@ -330,13 +347,14 @@ class VelaInterconnectGateway(
                             registerMessageListenerImmediate(firstId)
                             subscribeConnectionDataItemSafe(firstId, firstName)
                             ioExecutor.execute {
-                                val quota = hubClient.fetchBandQuotaFast()
+                                refreshBandBatteryIfStale(firstId, waitIfUnknown = true)
+                                val quota = enrichWithBandBattery(hubClient.fetchBandQuotaFast(), firstId)
                                 sendToSingleBandNode(firstId, quota.toString())
                             }
                             mainHandler.post {
                                 onResult(
                                     true,
-                                    "🟢 已与《小米运动健康》建立共存互联通道 ($firstName)！权限与双向监听已就绪，手环端点击 [刷新额度] 即可秒同步。"
+                                    "🟢 已与《小米运动健康》建立共存互联通道 ($firstName)！权限与双向监听已就绪，手环端点击 [刷新状态与额度] 即可秒同步。"
                                 )
                             }
                         }
@@ -351,7 +369,9 @@ class VelaInterconnectGateway(
                                         xmsPermissionGranted = true
                                         registerMessageListenerImmediate(firstId)
                                         ioExecutor.execute {
-                                            sendToSingleBandNode(firstId, hubClient.fetchBandQuotaFast().toString())
+                                            refreshBandBatteryIfStale(firstId, waitIfUnknown = true)
+                                            val quota = enrichWithBandBattery(hubClient.fetchBandQuotaFast(), firstId)
+                                            sendToSingleBandNode(firstId, quota.toString())
                                         }
                                         mainHandler.post {
                                             onResult(
@@ -527,7 +547,8 @@ class VelaInterconnectGateway(
                 if (status != null && status.isSuccess) {
                     listenerConfirmedNodes.add(nodeId)
                     ioExecutor.execute {
-                        val quota = hubClient.fetchBandQuotaFast()
+                        refreshBandBatteryIfStale(nodeId, waitIfUnknown = latestBandBatteryPct !in 1..100)
+                        val quota = enrichWithBandBattery(hubClient.fetchBandQuotaFast(), nodeId)
                         sendToSingleBandNode(nodeId, quota.toString())
                     }
                 }
@@ -548,6 +569,7 @@ class VelaInterconnectGateway(
 
                 override fun onFailure(status: Status?) {}
             })
+            refreshBandBatteryIfStale(nodeId, waitIfUnknown = false)
             nodeApi.subscribe(nodeId, DataItem.ITEM_CONNECTION) { _, _, subResult ->
                 if (subResult != null && subResult.connectedStatus == 0) {
                     connectedBandNodes.remove(nodeId)
@@ -557,10 +579,76 @@ class VelaInterconnectGateway(
                     if (!listenerConfirmedNodes.contains(nodeId)) {
                         registerMessageListenerImmediate(nodeId)
                     }
+                    refreshBandBatteryIfStale(nodeId, waitIfUnknown = false)
+                }
+            }
+            nodeApi.subscribe(nodeId, DataItem.ITEM_CHARGING) { _, _, subResult ->
+                if (subResult != null) {
+                    val isChg = subResult.chargingStatus == DataSubscribeResult.RESULT_CHARGING_START
+                    nodeChargingMap[nodeId] = isChg
+                    latestBandCharging = isChg
+                    refreshBandBatteryIfStale(nodeId, waitIfUnknown = false, force = true)
                 }
             }
         } catch (_: Throwable) {
         }
+    }
+
+    private fun refreshBandBatteryIfStale(
+        nodeId: String,
+        waitIfUnknown: Boolean,
+        force: Boolean = false
+    ) {
+        if (nodeId.isBlank()) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val cached = nodeBatteryMap[nodeId] ?: latestBandBatteryPct
+        if (!force && cached in 1..100 && now - lastBatteryQueryAtMs < 30_000L) {
+            return
+        }
+        lastBatteryQueryAtMs = now
+        val latch = if (waitIfUnknown && cached !in 1..100) CountDownLatch(1) else null
+        try {
+            val nodeApi = Wearable.getNodeApi(context)
+            nodeApi.query(nodeId, DataItem.ITEM_BATTERY, object : BaseApi.Callback<DataQueryResult> {
+                override fun onSuccess(res: DataQueryResult?) {
+                    val pct = res?.battery ?: -1
+                    if (pct in 1..100) {
+                        nodeBatteryMap[nodeId] = pct
+                        latestBandBatteryPct = pct
+                    }
+                    latch?.countDown()
+                }
+
+                override fun onFailure(status: Status?) {
+                    latch?.countDown()
+                }
+            })
+            nodeApi.query(nodeId, DataItem.ITEM_CHARGING, object : BaseApi.Callback<DataQueryResult> {
+                override fun onSuccess(res: DataQueryResult?) {
+                    if (res != null) {
+                        nodeChargingMap[nodeId] = res.isCharging
+                        latestBandCharging = res.isCharging
+                    }
+                }
+
+                override fun onFailure(status: Status?) {}
+            })
+            latch?.await(180, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            latch?.countDown()
+        }
+    }
+
+    private fun enrichWithBandBattery(pkt: JSONObject, nodeId: String?): JSONObject {
+        val bat = (if (!nodeId.isNullOrBlank()) nodeBatteryMap[nodeId] else null) ?: latestBandBatteryPct
+        val chg = (if (!nodeId.isNullOrBlank()) nodeChargingMap[nodeId] else null) ?: latestBandCharging
+        if (bat in 1..100 && !pkt.has("bat")) {
+            pkt.put("bat", bat)
+        }
+        if (chg && !pkt.has("chg")) {
+            pkt.put("chg", 1)
+        }
+        return pkt
     }
 
     private fun ensurePermissionsAndSubscribeNode(
@@ -624,27 +712,39 @@ class VelaInterconnectGateway(
 
     /**
      * Core Xiaomi Smart Band 9 Pro & Smartwatch Vela `@system.interconnect` protocol processor.
-     * Supports ultra-slim `GET_QUOTA` (`< 180B` `QUOTA`) + foreground `PHONE_VOICE_TOGGLE` / `VOICE_PTT_START`
-     * (`< 80B` `V` status -> opens & submits directly on Phone APK!), plus full 5-page Smartwatch commands.
+     * Supports ultra-slim `GET_QUOTA` (`< 240B` `QUOTA` with active `top` summary & `NodeApi` battery `%`),
+     * plus full 5-page Smartwatch commands (`GET_SNAPSHOT`, `GET_THREAD`, `VOICE_PTT_*`, etc.).
      */
-    fun handleBandCommand(cmdJson: JSONObject, emitToBand: (JSONObject) -> Unit) {
+    fun handleBandCommand(
+        cmdJson: JSONObject,
+        sourceNodeId: String? = null,
+        emitToBand: (JSONObject) -> Unit
+    ) {
         val cmd = cmdJson.optString("cmd").trim().uppercase()
         if (cmd.isBlank()) return
         lastCommandSummary = cmd
 
+        val effNodeId = sourceNodeId?.takeIf { it.isNotBlank() } ?: connectedBandNodes.keys.firstOrNull()
+        if (!effNodeId.isNullOrBlank() && (cmd == "GET_QUOTA" || cmd == "GET_SNAPSHOT" || cmd == "PING")) {
+            refreshBandBatteryIfStale(effNodeId, waitIfUnknown = latestBandBatteryPct !in 1..100)
+        }
+
         when (cmd) {
             "GET_QUOTA" -> {
-                val quota = hubClient.fetchBandQuotaFast()
+                val quota = enrichWithBandBattery(hubClient.fetchBandQuotaFast(), effNodeId)
                 emitToBand(quota)
             }
 
             "PING" -> {
                 if (cmdJson.optBoolean("lite", false)) {
-                    val quota = hubClient.fetchBandQuotaFast()
+                    val quota = enrichWithBandBattery(hubClient.fetchBandQuotaFast(), effNodeId)
                     quota.put("pongTs", cmdJson.optLong("ts", System.currentTimeMillis()))
                     emitToBand(quota)
                 } else {
-                    val snap = hubClient.fetchBandCompactSnapshotFast(includeArchived = true)
+                    val snap = enrichWithBandBattery(
+                        hubClient.fetchBandCompactSnapshotFast(includeArchived = true),
+                        effNodeId
+                    )
                     snap.put("pongTs", cmdJson.optLong("ts", System.currentTimeMillis()))
                     emitToBand(snap)
                 }
@@ -652,7 +752,10 @@ class VelaInterconnectGateway(
 
             "GET_SNAPSHOT" -> {
                 val includeArch = cmdJson.optBoolean("includeArchived", true)
-                val snap = hubClient.fetchBandCompactSnapshotFast(includeArchived = includeArch)
+                val snap = enrichWithBandBattery(
+                    hubClient.fetchBandCompactSnapshotFast(includeArchived = includeArch),
+                    effNodeId
+                )
                 emitToBand(snap)
             }
 

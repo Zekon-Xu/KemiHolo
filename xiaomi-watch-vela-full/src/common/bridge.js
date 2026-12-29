@@ -134,6 +134,9 @@ function normalizeQuotas(list) {
 function createBridgeInstance() {
   const state = {
     bleConnected: false,
+    lastBleOkAt: 0,
+    bat: -1,
+    chg: false,
     online: false,
     hubConnected: false,
     onlineDevicesCount: 0,
@@ -167,6 +170,20 @@ function createBridgeInstance() {
   const lastHapticByType = {}
   let celebrateReturnTimer = null
   let lastWaitingInputAt = 0
+  let pendingSendFailTimer = null
+
+  function clearPendingSendFail() {
+    if (pendingSendFailTimer) {
+      clearTimeout(pendingSendFailTimer)
+      pendingSendFailTimer = null
+    }
+  }
+
+  function markBleAlive() {
+    clearPendingSendFail()
+    state.bleConnected = true
+    state.lastBleOkAt = Date.now()
+  }
 
   function clearCelebrateAutoReturn() {
     if (celebrateReturnTimer) {
@@ -255,6 +272,7 @@ function createBridgeInstance() {
         archived: state.archived.slice(0, 20),
         activeCount: state.activeCount,
         archivedCount: state.archivedCount,
+        bat: state.bat,
         lastSyncTs: state.lastSyncTs
       }
       storage.set({
@@ -305,6 +323,9 @@ function createBridgeInstance() {
               state.archived = Array.isArray(cached.archived) ? cached.archived : []
               state.activeCount = typeof cached.activeCount === 'number' ? cached.activeCount : state.active.length
               state.archivedCount = typeof cached.archivedCount === 'number' ? cached.archivedCount : state.archived.length
+              if (typeof cached.bat === 'number' && cached.bat >= 1 && cached.bat <= 100) {
+                state.bat = Math.round(cached.bat)
+              }
               state.cacheHydrated = true
               notify('CACHE_HYDRATED')
             }
@@ -343,7 +364,7 @@ function createBridgeInstance() {
   }
 
   function applyQuotaPacket(msg) {
-    state.bleConnected = true
+    markBleAlive()
     const ok = Number(msg.ok) === 1 || msg.ok === true
     state.hubConnected = ok
     state.online = ok
@@ -373,6 +394,17 @@ function createBridgeInstance() {
         w: clampPct(msg.cw !== undefined ? msg.cw : state.quotas[1].w)
       }
     ]
+    if (msg.bat !== undefined && msg.bat !== null) {
+      const b = Number(msg.bat)
+      if (!isNaN(b) && b >= 1 && b <= 100) {
+        state.bat = Math.round(b)
+      }
+    }
+    if (msg.chg !== undefined && msg.chg !== null) {
+      state.chg = Number(msg.chg) === 1 || msg.chg === true
+    } else {
+      state.chg = false
+    }
     state.lastSyncTs = Date.now()
     persistSnapshotCache()
     notify('QUOTA', msg)
@@ -397,7 +429,18 @@ function createBridgeInstance() {
 
   function applySnapshot(msg) {
     const now = Date.now()
-    state.bleConnected = true
+    markBleAlive()
+    if (msg.bat !== undefined && msg.bat !== null) {
+      const b = Number(msg.bat)
+      if (!isNaN(b) && b >= 1 && b <= 100) {
+        state.bat = Math.round(b)
+      }
+    }
+    if (msg.chg !== undefined && msg.chg !== null) {
+      state.chg = Number(msg.chg) === 1 || msg.chg === true
+    } else {
+      state.chg = false
+    }
     state.online = msg.online !== undefined ? !!msg.online : true
     state.hubConnected = msg.hubConnected !== undefined ? !!msg.hubConnected : !!msg.online
     state.quotas = normalizeQuotas(msg.quotas)
@@ -471,7 +514,7 @@ function createBridgeInstance() {
   }
 
   function applyThread(msg) {
-    state.bleConnected = true
+    markBleAlive()
     const convId = String(msg.convId || '')
     if (!convId) return
     const rawMsgs = Array.isArray(msg.msgs) ? msg.msgs : []
@@ -502,7 +545,7 @@ function createBridgeInstance() {
   }
 
   function applyVoiceState(msg) {
-    state.bleConnected = true
+    markBleAlive()
     const prevFinal = state.voice.final
     state.voice = {
       listening: !!msg.listening,
@@ -518,7 +561,7 @@ function createBridgeInstance() {
   }
 
   function applyCompactVoiceStatus(msg) {
-    state.bleConnected = true
+    markBleAlive()
     const st = String(msg.st || '')
     if (st === 'listening') {
       state.voice = {
@@ -550,7 +593,7 @@ function createBridgeInstance() {
   }
 
   function applyHapticAlert(msg) {
-    state.bleConnected = true
+    markBleAlive()
     const ev = String(msg.event || 'celebrate').toLowerCase()
     const now = Date.now()
     if (ev === 'waiting_input') {
@@ -603,7 +646,7 @@ function createBridgeInstance() {
     } else if (msgType === 'HAPTIC_ALERT') {
       applyHapticAlert(msg)
     } else if (msgType === 'PONG') {
-      state.bleConnected = true
+      markBleAlive()
       notify('PONG', msg)
     }
   }
@@ -615,38 +658,81 @@ function createBridgeInstance() {
     }
     if (!conn) {
       if (!options.silent) {
-        toast('等待手机端 KemiHolo 连接...')
+        toast('请确认小米运动健康已连接')
       }
       return false
     }
+
+    const sendAt = Date.now()
+
+    function handleDelayedFail(errData, errCode) {
+      clearPendingSendFail()
+      pendingSendFailTimer = setTimeout(() => {
+        pendingSendFailTimer = null
+        if (state.lastBleOkAt >= sendAt) {
+          return
+        }
+        if (state.lastBleOkAt === 0 && state.bleConnected) {
+          state.bleConnected = false
+          notify('BLE_CLOSE')
+        }
+        if (!options.silent) {
+          toast('请确认小米运动健康与手机KemiHolo已开启')
+        }
+        if (typeof options.onFail === 'function') {
+          options.onFail(errData, errCode)
+        }
+      }, 1600)
+    }
+
+    function sendStringFallback() {
+      try {
+        conn.send({
+          data: JSON.stringify(payload),
+          success() {
+            const wasOff = !state.bleConnected
+            markBleAlive()
+            if (wasOff) {
+              notify('BLE_OPEN')
+            }
+            if (typeof options.onSuccess === 'function') {
+              options.onSuccess()
+            }
+          },
+          fail(errData, errCode) {
+            handleDelayedFail(errData, errCode)
+          }
+        })
+      } catch (e2) {
+        handleDelayedFail(e2, -1)
+      }
+    }
+
     try {
-      const encoded = JSON.stringify(payload)
       conn.send({
-        data: encoded,
+        data: payload,
         success() {
-          if (!state.bleConnected) {
-            state.bleConnected = true
+          const wasOff = !state.bleConnected
+          markBleAlive()
+          if (wasOff) {
             notify('BLE_OPEN')
           }
           if (typeof options.onSuccess === 'function') {
             options.onSuccess()
           }
         },
-        fail(err) {
-          if (!options.silent) {
-            toast('蓝牙发送失败，请确认小米运动健康已连接')
-          }
-          if (typeof options.onFail === 'function') {
-            options.onFail(err)
+        fail(errData, errCode) {
+          if (Number(errCode) === 202 || typeof payload === 'object') {
+            sendStringFallback()
+          } else {
+            handleDelayedFail(errData, errCode)
           }
         }
       })
       return true
     } catch (e) {
-      if (!options.silent) {
-        toast('蓝牙通道未就绪')
-      }
-      return false
+      sendStringFallback()
+      return true
     }
   }
 
@@ -848,18 +934,22 @@ function createBridgeInstance() {
       conn = interconnect.instance()
       if (conn) {
         conn.onopen = () => {
-          state.bleConnected = true
+          markBleAlive()
           notify('BLE_OPEN')
           ping()
           requestSnapshot(true)
         }
         conn.onclose = () => {
-          state.bleConnected = false
-          notify('BLE_CLOSE')
+          if (state.lastBleOkAt === 0 && state.bleConnected) {
+            state.bleConnected = false
+            notify('BLE_CLOSE')
+          }
         }
         conn.onerror = () => {
-          state.bleConnected = false
-          notify('BLE_ERROR')
+          if (state.lastBleOkAt === 0 && state.bleConnected) {
+            state.bleConnected = false
+            notify('BLE_ERROR')
+          }
         }
         conn.onmessage = evt => {
           const payload = evt && evt.data !== undefined ? evt.data : evt
@@ -868,8 +958,8 @@ function createBridgeInstance() {
         if (typeof conn.getReadyState === 'function') {
           conn.getReadyState({
             success(res) {
-              if (res && Number(res.status) === 1) {
-                state.bleConnected = true
+              if (res && (Number(res.status) === 1 || Number(res) === 1)) {
+                markBleAlive()
                 notify('BLE_OPEN')
                 ping()
                 requestSnapshot(true)

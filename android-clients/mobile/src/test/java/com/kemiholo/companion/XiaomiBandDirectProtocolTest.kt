@@ -55,24 +55,53 @@ class XiaomiBandDirectProtocolTest {
             assertTrue("Unexpected char U+${c.toString(16)} in sanitized output", valid)
         }
 
-        // Verify ultra-slim <180B QUOTA packet size and fields
-        val quotaJson = JSONObject()
-            .put("type", "QUOTA")
-            .put("ok", 1)
-            .put("devs", 3)
-            .put("st", "subagents")
-            .put("sub", 2)
-            .put("g5", 92)
-            .put("gw", 84)
-            .put("c5", 100)
-            .put("cw", 95)
-        val wireBytes = quotaJson.toString().toByteArray(Charsets.UTF_8)
-        assertTrue("Expected QUOTA packet < 180B, got ${wireBytes.size}B", wireBytes.size < 180)
+        // Verify HubApiClient.buildBandQuotaJson populates sanitized 18-char `top` when active & omits when idle
+        val activeSnap = JSONObject()
+            .put("hubConnected", true)
+            .put("onlineDevicesCount", 3)
+            .put("petState", "thinking")
+            .put("subagents", 2)
+            .put(
+                "quotas",
+                JSONArray()
+                    .put(JSONObject().put("name", "Gemini").put("h5", 37).put("w", 56))
+                    .put(JSONObject().put("name", "Claude").put("h5", 100).put("w", 33))
+            )
+            .put(
+                "active",
+                JSONArray()
+                    .put(JSONObject().put("dev", "迷你机").put("title", "闲置会话").put("st", "idle").put("sub", 0))
+                    .put(JSONObject().put("dev", "性能本").put("title", "🪐 裸眼3D显示器项目 · 手环重构").put("st", "subagents").put("sub", 2))
+            )
+        val builtActiveQuota = HubApiClient.buildBandQuotaJson(activeSnap).put("bat", 86).put("chg", 1)
+        assertEquals("subagents", builtActiveQuota.optString("st"))
+        assertEquals(2, builtActiveQuota.optInt("sub"))
+        assertEquals("[性能本] 裸眼3D显示器项目 |", builtActiveQuota.optString("top"))
+        assertTrue(builtActiveQuota.optString("top").length <= 18)
+        val builtActiveBytes = builtActiveQuota.toString().toByteArray(Charsets.UTF_8)
+        assertTrue("Expected active QUOTA < 240B, got ${builtActiveBytes.size}B", builtActiveBytes.size < 240)
+
+        val idleSnap = JSONObject()
+            .put("hubConnected", true)
+            .put("onlineDevicesCount", 2)
+            .put("petState", "idle")
+            .put("subagents", 0)
+            .put(
+                "active",
+                JSONArray().put(JSONObject().put("dev", "AI196").put("title", "历史会话").put("st", "idle").put("sub", 0))
+            )
+        val builtIdleQuota = HubApiClient.buildBandQuotaJson(idleSnap)
+        assertEquals("idle", builtIdleQuota.optString("st"))
+        assertFalse("Idle QUOTA should omit top field", builtIdleQuota.has("top"))
 
         val voiceTiny = JSONObject().put("type", "V").put("st", "listening").toString().toByteArray(Charsets.UTF_8)
         assertTrue("Expected V packet < 80B, got ${voiceTiny.size}B", voiceTiny.size < 80)
 
-        // Verify VelaInterconnectGateway incoming parser handles GET_QUOTA and PHONE_VOICE_TOGGLE
+        // Verify VelaInterconnectGateway incoming parser handles raw Object, wrapped Object, and String GET_QUOTA
+        val parsedRawObj = VelaInterconnectGateway.parseIncomingBandJson("""{"cmd":"GET_QUOTA"}""")
+        assertEquals("GET_QUOTA", parsedRawObj?.optString("cmd"))
+        val parsedWrappedObj = VelaInterconnectGateway.parseIncomingBandJson("""{"data":{"cmd":"GET_QUOTA"}}""")
+        assertEquals("GET_QUOTA", parsedWrappedObj?.optString("cmd"))
         val parsedQuotaCmd = VelaInterconnectGateway.parseIncomingBandJson("""{"data":"{\"cmd\":\"GET_QUOTA\"}"}""")
         assertNotNull(parsedQuotaCmd)
         assertEquals("GET_QUOTA", parsedQuotaCmd?.optString("cmd"))

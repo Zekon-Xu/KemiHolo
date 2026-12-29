@@ -23,8 +23,12 @@
         <div class="dev-selector-pill" @click="cycleMonitoredDevice">
           <text class="dev-selector-txt">设备: {{selectedDevLabel}} v</text>
         </div>
-        <text class="hero-sub-pill" if="{{heroSubagents > 0}}">x{{heroSubagents}} 协同</text>
-        <text class="hero-cnt-pill" if="{{heroSubagents <= 0}}">{{heroActiveCount}} 活跃</text>
+        <div class="hero-sub-box" if="{{heroSubagents > 0}}">
+          <text class="hero-sub-txt">x{{heroSubagents}} 协同</text>
+        </div>
+        <div class="hero-cnt-box" if="{{heroSubagents <= 0}}">
+          <text class="hero-cnt-txt">{{heroActiveCount}} 活跃</text>
+        </div>
       </div>
       <div class="hero-body" @click="openActiveSessions">
         <text class="hero-badge {{heroTextClass}}">{{petBadge}}</text>
@@ -139,6 +143,10 @@ export default {
     clockHm: '00:00',
     dateWeekText: '01/01 周一',
     batteryText: '',
+    localBatPct: -1,
+    localCharging: false,
+    remoteBatPct: -1,
+    remoteCharging: false,
     keepScreenOn: false,
     bleOnline: false,
     bleShortText: '待连接',
@@ -238,20 +246,36 @@ export default {
     }
   },
 
+  updateBatteryDisplay() {
+    const pct = this.localBatPct >= 1 ? this.localBatPct : this.remoteBatPct
+    const chg = this.localBatPct >= 1 ? this.localCharging : this.remoteCharging
+    const nextTxt = pct >= 1 && pct <= 100 ? ` | ${chg ? '充电' : '电量'}${pct}%` : ''
+    if (nextTxt !== this.batteryText) {
+      this.batteryText = nextTxt
+    }
+  },
+
   refreshBattery() {
     try {
       if (battery && typeof battery.getStatus === 'function') {
         const self = this
         battery.getStatus({
           success(data) {
-            if (data && data.level !== undefined) {
-              const raw = Number(data.level)
-              if (!isNaN(raw)) {
+            if (!data) return
+            const rawVal =
+              data.level !== undefined
+                ? data.level
+                : data.battery !== undefined
+                  ? data.battery
+                  : data.percent
+            if (rawVal !== undefined && rawVal !== null) {
+              const raw = Number(rawVal)
+              if (!isNaN(raw) && raw > 0) {
                 const pct = raw <= 1 ? Math.round(raw * 100) : Math.round(raw)
-                const tag = data.charging ? '充电' : '电量'
-                const nextTxt = ` | ${tag}${pct}%`
-                if (nextTxt !== self.batteryText) {
-                  self.batteryText = nextTxt
+                if (pct >= 1 && pct <= 100) {
+                  self.localBatPct = pct
+                  self.localCharging = !!(data.charging || data.isCharging)
+                  self.updateBatteryDisplay()
                 }
               }
             }
@@ -325,7 +349,13 @@ export default {
   },
 
   syncState(st) {
-    const connected = !!(st.bleConnected && (st.online || st.hubConnected || st.lastSyncTs > 0))
+    if (st.bat >= 1 && st.bat <= 100) {
+      this.remoteBatPct = st.bat
+      this.remoteCharging = !!st.chg
+    }
+    this.updateBatteryDisplay()
+
+    const connected = !!(st.bleConnected || st.lastBleOkAt > 0 || st.lastSyncTs > 0)
     this.bleOnline = connected
     const devCnt = Number(st.onlineDevicesCount) || 0
     this.bleShortText = connected ? `在线 ${devCnt}端` : '待连接'
@@ -689,29 +719,37 @@ export default {
   lines: 1;
 }
 
-.hero-sub-pill {
-  font-size: 15px;
-  font-weight: bold;
-  color: #f0abfc;
+.hero-sub-box {
+  height: 24px;
   background-color: #3b0764;
   padding-left: 8px;
   padding-right: 8px;
-  padding-top: 2px;
-  padding-bottom: 2px;
   border-radius: 10px;
+  justify-content: center;
+  align-items: center;
+}
+
+.hero-sub-txt {
+  font-size: 15px;
+  font-weight: bold;
+  color: #f0abfc;
   lines: 1;
 }
 
-.hero-cnt-pill {
-  font-size: 15px;
-  font-weight: bold;
-  color: #7dd3fc;
+.hero-cnt-box {
+  height: 24px;
   background-color: #0c253d;
   padding-left: 8px;
   padding-right: 8px;
-  padding-top: 2px;
-  padding-bottom: 2px;
   border-radius: 10px;
+  justify-content: center;
+  align-items: center;
+}
+
+.hero-cnt-txt {
+  font-size: 15px;
+  font-weight: bold;
+  color: #7dd3fc;
   lines: 1;
 }
 
